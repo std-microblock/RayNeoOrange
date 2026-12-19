@@ -4,10 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["legacy-hud"]
+legacy-hud = [
+    "dep:orange-display",
+    "dep:orange-gpu",
+    "dep:embedded-graphics",
+    "dep:embedded-graphics-core",
+    "dep:heapless",
+]
+
 [dependencies]
-orange-display.workspace = true
-orange-gpu = { workspace = true }
-embedded-graphics.workspace = true
-embedded-graphics-core.workspace = true
-heapless.workspace = true
+orange-anim = { workspace = true }
+orange-icons = { workspace = true }
 libm.workspace = true
+
+orange-display = { workspace = true, optional = true }
+orange-gpu = { workspace = true, optional = true }
+embedded-graphics = { workspace = true, optional = true }
+embedded-graphics-core = { workspace = true, optional = true }
+heapless = { workspace = true, optional = true }
