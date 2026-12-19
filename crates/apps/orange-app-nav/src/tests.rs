@@ -990,7 +990,7 @@ fn mock_backend_renders_immersive_3d_shanghai_demo_with_all_elements() {
     assert!(texts.contains(&"全家便利店"), "missing 全家便利店 in {texts:?}");
     assert!(texts.contains(&"星巴克"), "missing 星巴克 in {texts:?}");
 
-    // 4. Crisp ego arrow & soft edge fade (30, 30, 56, 24)
+    // 4. Crisp ego arrow & soft edge fade (30, 30, 64, 24)
     assert!(
         backend
             .cmds
@@ -1006,11 +1006,11 @@ fn mock_backend_renders_immersive_3d_shanghai_demo_with_all_elements() {
                 DrawCmd::EdgeFade(l, r, t, b)
                     if (*l - 30.0).abs() < 0.1
                         && (*r - 30.0).abs() < 0.1
-                        && (*t - 56.0).abs() < 0.1
+                        && (*t - 64.0).abs() < 0.1
                         && (*b - 24.0).abs() < 0.1
             )
         })
-        .expect("expected apply_edge_fade(30, 30, 56, 24)");
+        .expect("expected apply_edge_fade(30, 30, 64, 24)");
 
     // 5. Top focal turn header (drawn AFTER edge fade on depth::ELEVATED)
     let turn_icon_idx = backend

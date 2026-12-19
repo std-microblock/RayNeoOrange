@@ -16,7 +16,7 @@ use orange_protocol::nav::{
 };
 use orange_ui::{
     RectF, RenderBackend, StereoPainter, TextAlign, VIEWPORT_CX, VIEWPORT_W, VisualProps, depth,
-    draw_hairline_divider, luma,
+    luma,
 };
 
 use crate::format::{
@@ -35,6 +35,39 @@ const ROUTE_SUBDIV_STEP_M: f32 = 6.5;
 
 /// Floating height (meters) of POI diamond markers above the ground plane.
 const POI_FLOAT_Y_M: f32 = 4.2;
+
+/// Bottom screen-Y cutoff for the glowing route ribbon so it emanates cleanly from the
+/// ego arrow (`cy = 178`) without extending downward behind the bottom ETA bar (`y = 207`).
+const ROUTE_MAX_SCREEN_Y: f32 = 184.0;
+
+/// Clip a projected screen-space segment to `sy <= max_y` so route geometry never bleeds
+/// into the bottom ETA typography band.
+#[inline]
+fn clip_segment_bottom_y(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    max_y: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    if y0 > max_y && y1 > max_y {
+        return None;
+    }
+    if y0 <= max_y && y1 <= max_y {
+        return Some((x0, y0, x1, y1));
+    }
+    let dy = y1 - y0;
+    if libm::fabsf(dy) <= 1e-5 {
+        return None;
+    }
+    let t = clamp01((max_y - y0) / dy);
+    let cx = lerp(x0, x1, t);
+    if y0 > max_y {
+        Some((cx, max_y, x1, y1))
+    } else {
+        Some((x0, y0, cx, max_y))
+    }
+}
 
 /// Snapshots of animated visual parameters passed into render functions.
 #[derive(Debug, Clone, Copy)]
@@ -131,12 +164,13 @@ pub fn render_immersive_3d<B: RenderBackend>(
     });
 
     // 6. Soft horizon & border waveguide fade BEFORE crisp foreground HUD typography!
-    // Exact (30.0, 30.0, 56.0, 24.0) in settled Immersive3D (`imm_alpha == 1.0`).
+    // Exact (30.0, 30.0, 64.0, 24.0) in settled Immersive3D (`imm_alpha == 1.0`) so distant
+    // 3D building silhouettes melt smoothly into open sky well below the top turn header.
     if imm_alpha > 0.04 {
         painter.apply_edge_fade(
             30.0 * imm_alpha,
             30.0 * imm_alpha,
-            56.0 * imm_alpha,
+            64.0 * imm_alpha,
             24.0 * imm_alpha,
         );
     }
@@ -160,7 +194,7 @@ pub fn render_immersive_3d<B: RenderBackend>(
         p.draw_text(
             eta_line.as_str(),
             VIEWPORT_CX,
-            205.0,
+            207.0,
             13,
             luma::TEXT,
             225,
@@ -432,6 +466,11 @@ fn draw_glowing_route<B: RenderBackend>(
         let p0 = world_pts[idx];
         let p1 = world_pts[idx + 1];
         if let Some((s0, s1)) = cam.project_segment_world((p0.0, 0.05, p0.1), (p1.0, 0.05, p1.1)) {
+            let Some((ax, ay, bx, by)) =
+                clip_segment_bottom_y(s0.sx, s0.sy, s1.sx, s1.sy, ROUTE_MAX_SCREEN_Y)
+            else {
+                continue;
+            };
             let z_mid = 0.5 * (s0.z_cam + s1.z_cam);
             let fog = cam.fog_attenuation(z_mid);
             if fog <= 0.02 {
@@ -446,7 +485,7 @@ fn draw_glowing_route<B: RenderBackend>(
                 0.0
             };
             painter.with_abs_depth(d_px, |p| {
-                p.stroke_line(s0.sx, s0.sy, s1.sx, s1.sy, glow_w, true, luma::SUBTLE, glow_alpha);
+                p.stroke_line(ax, ay, bx, by, glow_w, true, luma::SUBTLE, glow_alpha);
             });
         }
     }
@@ -457,6 +496,11 @@ fn draw_glowing_route<B: RenderBackend>(
         let p0 = world_pts[idx];
         let p1 = world_pts[idx + 1];
         if let Some((s0, s1)) = cam.project_segment_world((p0.0, 0.08, p0.1), (p1.0, 0.08, p1.1)) {
+            let Some((ax, ay, bx, by)) =
+                clip_segment_bottom_y(s0.sx, s0.sy, s1.sx, s1.sy, ROUTE_MAX_SCREEN_Y)
+            else {
+                continue;
+            };
             let z_mid = 0.5 * (s0.z_cam + s1.z_cam);
             let fog = cam.fog_attenuation(z_mid);
             if fog <= 0.02 {
@@ -484,8 +528,8 @@ fn draw_glowing_route<B: RenderBackend>(
                 0.0
             };
             painter.with_abs_depth(d_px, |p| {
-                p.stroke_line(s0.sx, s0.sy, s1.sx, s1.sy, mid_w, true, luma::DIM, mid_alpha);
-                p.stroke_line(s0.sx, s0.sy, s1.sx, s1.sy, core_w, true, core_luma, core_alpha);
+                p.stroke_line(ax, ay, bx, by, mid_w, true, luma::DIM, mid_alpha);
+                p.stroke_line(ax, ay, bx, by, core_w, true, core_luma, core_alpha);
             });
         }
     }
@@ -660,7 +704,9 @@ fn draw_ego_arrow<B: RenderBackend>(
     });
 }
 
-/// Draw the top focal turn guidance block (`Icon::NavTurnRight` + `"200米"` + `"右转进入 复兴中路"`).
+/// Draw the sleek single-row top focal turn header:
+/// `[Turn Arrow Icon]  197米  右转进入 复兴中路` centered cleanly at `y = 24..34`
+/// with distance (`22px` bright) and instruction (`14px`) aligned cleanly along the baseline.
 fn draw_top_focal_turn_header<B: RenderBackend>(
     painter: &mut StereoPainter<'_, B>,
     summary: &NavSummary,
@@ -669,48 +715,38 @@ fn draw_top_focal_turn_header<B: RenderBackend>(
     let dist_str = format_dist_zh(summary.dist_to_turn_m);
     let instr_str = format_instruction(summary);
 
-    let icon_sz = 32.0f32;
-    let gap = 12.0f32;
+    let icon_sz = 24.0f32;
+    let gap_icon = 10.0f32;
+    let gap_mid = 12.0f32;
     let (dist_w, _) = painter.measure_text(dist_str.as_str(), 22);
-    let (instr_w, _) = painter.measure_text(instr_str.as_str(), 15);
-    let text_col_w = if dist_w > instr_w { dist_w } else { instr_w };
-    let total_w = (icon_sz + gap + text_col_w).min(VIEWPORT_W - 48.0);
+    let (instr_w, _) = painter.measure_text(instr_str.as_str(), 14);
+    let total_w = (icon_sz + gap_icon + dist_w + gap_mid + instr_w).min(VIEWPORT_W - 44.0);
     let start_x = VIEWPORT_CX - total_w * 0.5;
 
     let icon_cx = start_x + icon_sz * 0.5;
-    let icon_cy = 27.0;
-    let text_x = start_x + icon_sz + gap;
+    let icon_cy = 27.5;
+    let dist_x = start_x + icon_sz + gap_icon;
+    let instr_x = dist_x + dist_w + gap_mid;
 
     painter.draw_icon(icon, icon_cx, icon_cy, icon_sz, 0.0, luma::BRIGHT, 255);
     painter.draw_text(
         dist_str.as_str(),
-        text_x,
-        18.0,
+        dist_x,
+        27.5,
         22,
         luma::BRIGHT,
         255,
         TextAlign::Left,
     );
+    // Offset +3.0 px vertically so `14px` instruction aligns cleanly along the `22px` baseline.
     painter.draw_text(
         instr_str.as_str(),
-        text_x,
-        39.0,
-        15,
+        instr_x,
+        30.5,
+        14,
         luma::TEXT,
-        235,
+        240,
         TextAlign::Left,
-    );
-
-    // Subtle de-cardified optical anchor hairline underneath (no enclosing box!).
-    let line_half = (total_w * 0.42).clamp(64.0, 150.0);
-    draw_hairline_divider(
-        painter,
-        VIEWPORT_CX - line_half,
-        52.0,
-        VIEWPORT_CX + line_half,
-        52.0,
-        luma::SUBTLE,
-        85,
     );
 }
 

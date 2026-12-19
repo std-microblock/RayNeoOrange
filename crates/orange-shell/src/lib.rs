@@ -1051,7 +1051,7 @@ impl OrangeShell {
 
             if show_active_content {
                 let qp_dim = if self.quick_panel.is_visible() {
-                    orange_anim::lerp(1.0, 0.28, self.quick_panel.open_progress())
+                    orange_anim::lerp(1.0, 0.06, self.quick_panel.open_progress())
                 } else {
                     1.0
                 };

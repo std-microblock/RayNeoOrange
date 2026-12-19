@@ -33,8 +33,9 @@ pub const FOG_START_M: f32 = 34.0;
 pub const FOG_END_M: f32 = 108.0;
 
 /// Aesthetic vertical scale applied to real-world building heights so roofs & street canyons
-/// read cleanly inside the wide `540 × 220` waveguide aspect ratio.
-pub const BUILDING_HEIGHT_SCALE: f32 = 0.44;
+/// read cleanly inside the wide `540 × 220` waveguide aspect ratio without intruding into the
+/// top turn header band.
+pub const BUILDING_HEIGHT_SCALE: f32 = 0.38;
 
 /// Maximum binocular depth plane (`px`) assigned to 3D city geometry so the world always
 /// remains comfortably behind the `depth::ELEVATED` (`4.0`) focal turn header.
@@ -96,7 +97,7 @@ pub struct Camera3D {
     pub focal_px: f32,
     /// Optical horizontal principal point (`270.0`).
     pub cx: f32,
-    /// Optical vertical principal point (`136.0`).
+    /// Optical vertical principal point (`148.0`), lowering the 3D skyline cleanly below the top HUD.
     pub cy: f32,
     /// Half inter-pupillary world baseline in meters for authentic binocular 3D shift.
     pub stereo_half_base_m: f32,
@@ -130,11 +131,11 @@ impl Camera3D {
             pos_x_m: lateral_x,
             pos_y_m: 16.0,
             pos_z_m: -22.0,
-            pitch_rad: 25.0 * (PI / 180.0),
+            pitch_rad: 23.0 * (PI / 180.0),
             yaw_rad,
-            focal_px: 255.0,
+            focal_px: 240.0,
             cx: VIEWPORT_CX,
-            cy: 136.0,
+            cy: 148.0,
             stereo_half_base_m: 0.42,
             focus_z_m: 92.0,
             eye_sign: clamp(eye_sign, -1.0, 1.0),

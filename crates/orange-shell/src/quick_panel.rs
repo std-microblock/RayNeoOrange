@@ -19,7 +19,7 @@ use orange_icons::Icon;
 use orange_protocol::system::WakeMode;
 use orange_ui::{
     GridLayout, HitTable, ImuPointer, RectF, RenderBackend, StateHasher, StereoPainter, TextAlign,
-    VIEWPORT_CX, VIEWPORT_CY, VisualProps, WidgetId, depth, luma,
+    VIEWPORT_CX, VIEWPORT_CY, VIEWPORT_H, VIEWPORT_W, VisualProps, WidgetId, depth, luma,
 };
 
 /// Brightness cycle presets mapped to `0..=255` (`40%`, `70%`, `95%`).
@@ -447,21 +447,22 @@ impl QuickPanel {
             self.populate_hits(hits);
         }
 
+        // Full-viewport translucent optical dark scrim behind the floating icon grid so the
+        // underlying app melts completely away with zero ghosting behind centered icons.
+        painter.with_abs_depth(depth::CHROME, |bg| {
+            bg.fill_rect(
+                RectF::new(0.0, 0.0, VIEWPORT_W, VIEWPORT_H),
+                0.0,
+                luma::BG,
+                luma::scale_alpha(232, open_p),
+            );
+        });
+
         let panel_scale = lerp(0.88, 1.0, open_p);
         let root_props = VisualProps::scaled_around(VIEWPORT_CX, VIEWPORT_CY, panel_scale)
             .with_opacity(open_p);
 
         painter.with_layer(root_props, |p| {
-            // Subtle atmospheric dark scrim behind the floating icon grid so icons pop over any app
-            p.with_abs_depth(depth::CHROME, |bg| {
-                bg.fill_rect(
-                    RectF::new(28.0, 10.0, 484.0, 200.0),
-                    16.0,
-                    luma::BG,
-                    luma::scale_alpha(195, open_p),
-                );
-            });
-
             // Minimal header whisper + subtle horizontal hairline
             p.with_abs_depth(depth::SURFACE, |hdr| {
                 hdr.draw_text(
@@ -485,7 +486,7 @@ impl QuickPanel {
                 );
             });
 
-            // 3 × 2 floating icon-first grid (NO heavy card boxes!)
+            // 3 × 2 borderless floating icon-first grid (strictly de-cardified!)
             let grid = Self::grid();
             for action in QuickAction::ALL {
                 let cell = grid.cell_index(action.index());
@@ -494,58 +495,75 @@ impl QuickPanel {
                 let hover = pointer.hover_factor(anim, wid);
                 self.hover_factors[action.index()] = hover;
 
-                // Simultaneous hover parallax lift (`depth::SURFACE` -> `depth::HOVER`) + scale
-                let item_props = ImuPointer::hover_visual_props(hover, depth::SURFACE, cx, cy);
+                // Strong binocular hover parallax lift (`depth::SURFACE` -> `depth::HOVER`) + crisp scale
+                let item_scale = lerp(1.0, 1.10, hover);
+                let item_depth = lerp(depth::SURFACE, depth::HOVER, hover);
+                let item_props = VisualProps::scaled_around(cx, cy, item_scale)
+                    .with_depth(item_depth);
 
                 p.with_layer(item_props, |cell_p| {
-                    // Subtle hairline highlight ONLY when hovered (de-cardified optical feel!)
+                    let icon_cy = cy - 15.0;
+
+                    // Sleek borderless optical focus treatment ONLY when hovered:
+                    // subtle circular halo behind the floating icon + glowing bottom accent hairline.
                     if hover > 0.04 {
-                        let wash_alpha = luma::scale_alpha(44, hover);
-                        cell_p.fill_linear_grad_rect(
-                            cell.inset(4.0, 2.0),
-                            10.0,
-                            (cell.x, cell.y),
-                            (cell.x, cell.bottom()),
-                            luma::FAINT,
+                        // Soft inner ambient optical glow behind the floating icon
+                        cell_p.fill_circle(
+                            cx,
+                            icon_cy,
+                            lerp(14.0, 18.0, hover),
                             luma::SUBTLE,
-                            0,
-                            wash_alpha,
+                            luma::scale_alpha(40, hover),
                         );
 
-                        let border_alpha = luma::scale_alpha(170, hover);
-                        cell_p.stroke_rect(
-                            cell.inset(4.0, 2.0),
-                            10.0,
-                            1.0,
-                            luma::TEXT,
-                            border_alpha,
+                        // Delicate thin circular halo ring framing the icon
+                        let halo_luma = luma::lerp_luma(luma::DIM, luma::TEXT, hover);
+                        cell_p.stroke_circle(
+                            cx,
+                            icon_cy,
+                            lerp(20.5, 18.5, hover),
+                            1.15,
+                            halo_luma,
+                            luma::scale_alpha(185, hover),
                         );
 
-                        // Glowing active bottom optical hairline expanding from center
-                        let line_w = lerp(22.0, cell.w * 0.52, hover);
+                        // Crisp glowing bottom optical accent hairline expanding from center
+                        let accent_y = cell.bottom() - 1.5;
+                        let glow_w = lerp(18.0, 56.0, hover);
+                        let core_w = lerp(16.0, 48.0, hover);
                         cell_p.stroke_line(
-                            cx - line_w * 0.5,
-                            cell.bottom() - 2.5,
-                            cx + line_w * 0.5,
-                            cell.bottom() - 2.5,
-                            1.4,
+                            cx - glow_w * 0.5,
+                            accent_y,
+                            cx + glow_w * 0.5,
+                            accent_y,
+                            2.6,
+                            true,
+                            luma::DIM,
+                            luma::scale_alpha(90, hover),
+                        );
+                        cell_p.stroke_line(
+                            cx - core_w * 0.5,
+                            accent_y,
+                            cx + core_w * 0.5,
+                            accent_y,
+                            1.5,
                             true,
                             luma::BRIGHT,
                             luma::scale_alpha(255, hover),
                         );
                     }
 
-                    // Glowing vector icon from `orange-icons`
+                    // Floating brightened vector icon from `orange-icons`
                     let base_icon_luma = if action.is_accent_on(sys) {
-                        luma::TEXT
+                        165
                     } else {
-                        luma::DIM
+                        105
                     };
                     let icon_luma = ImuPointer::hover_luma(hover, base_icon_luma, luma::BRIGHT);
                     cell_p.draw_icon(
                         action.icon(sys),
                         cx,
-                        cy - 13.0,
+                        icon_cy,
                         24.0,
                         0.0,
                         icon_luma,
@@ -553,11 +571,11 @@ impl QuickPanel {
                     );
 
                     // Crisp minimal label
-                    let label_luma = ImuPointer::hover_luma(hover, luma::TEXT, luma::BRIGHT);
+                    let label_luma = ImuPointer::hover_luma(hover, 165, luma::BRIGHT);
                     cell_p.draw_text(
                         action.label(),
                         cx,
-                        cy + 11.0,
+                        cy + 12.0,
                         13,
                         label_luma,
                         250,
@@ -566,7 +584,7 @@ impl QuickPanel {
 
                     // Live value caption underneath
                     let value = action.value_text(sys);
-                    let value_luma = ImuPointer::hover_luma(hover, luma::DIM, luma::TEXT);
+                    let value_luma = ImuPointer::hover_luma(hover, 115, luma::TEXT);
                     cell_p.draw_text(
                         value.as_str(),
                         cx,

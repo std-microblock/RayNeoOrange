@@ -657,14 +657,14 @@ impl HubApp {
             // Delicate thin optical halo ring around focused floating icon (NO card boxes!)
             if tr.focus_01 > 0.08 && reveal_01 > 0.25 {
                 let halo_t = smoothstep(0.08, 0.95, tr.focus_01) * reveal_01;
-                let halo_r = lerp(24.5, 21.5, tr.focus_01);
+                let halo_r = lerp(23.5, 20.5, tr.focus_01);
                 let halo_luma = luma::lerp_luma(luma::SUBTLE, luma::TEXT, tr.focus_01);
                 let halo_alpha = luma::scale_alpha(155, halo_t);
-                p.stroke_circle(0.0, -7.0, halo_r, 1.1, halo_luma, halo_alpha);
+                p.stroke_circle(0.0, -9.0, halo_r, 1.1, halo_luma, halo_alpha);
             }
 
             // Borderless floating vector icon (30 px base -> ~24.6..35.4 px across spring range)
-            p.draw_icon(icon, 0.0, -7.0, APP_ICON_BASE_SIZE, 0.0, icon_luma, 255);
+            p.draw_icon(icon, 0.0, -9.0, APP_ICON_BASE_SIZE, 0.0, icon_luma, 255);
 
             // Crisp Chinese label beneath icon
             if label_alpha > 0 {
@@ -683,7 +683,7 @@ impl HubApp {
             if !subtitle.is_empty() && tr.focus_01 > 0.20 && reveal_01 > 0.35 {
                 let sub_t = smoothstep(0.20, 0.85, tr.focus_01) * reveal_01;
                 let sub_alpha = luma::scale_alpha(215, sub_t);
-                p.draw_text(subtitle, 0.0, 35.0, 10, luma::DIM, sub_alpha, TextAlign::Center);
+                p.draw_text(subtitle, 0.0, 33.5, 10, luma::DIM, sub_alpha, TextAlign::Center);
             }
         });
 
@@ -702,16 +702,22 @@ impl HubApp {
         if strength <= 0.04 {
             return;
         }
-        let w = lerp(118.0, 102.0, strength);
-        let h = lerp(96.0, 84.0, strength);
+        // Frame icon + halo + label + subtitle symmetrically with generous breathing room.
+        let w = lerp(136.0, 122.0, strength);
+        let h = lerp(114.0, 104.0, strength);
         let alpha = luma::scale_alpha(190, strength);
         let bracket_luma = luma::lerp_luma(luma::DIM, luma::TEXT, strength);
-        painter.with_abs_depth(APP_DEPTH_FOCUS, |p| {
+        let reticle_props = VisualProps::IDENTITY
+            .with_depth(APP_DEPTH_FOCUS - painter.current().depth)
+            .with_offset(0.0, 4.5);
+        painter.with_layer(reticle_props, |p| {
             draw_center_focus_brackets(p, w, h, bracket_luma, alpha);
         });
     }
 
-    /// Render whisper-subtle spatial constellation dots near the bottom edge (hidden in airy light_home).
+    /// Render whisper-subtle spatial constellation dots near the bottom edge when resting on
+    /// the center clock (fades smoothly away as the camera pans toward surrounding apps so
+    /// peripheral icons never collide with the indicator).
     fn render_spatial_dots<B: RenderBackend>(
         &self,
         painter: &mut StereoPainter<'_, B>,
@@ -720,11 +726,24 @@ impl HubApp {
         if reveal_01 <= 0.25 {
             return;
         }
-        let vis = smoothstep(0.25, 0.85, reveal_01);
+        let (px, py) = self.camera.pan();
+        let center_vis = 1.0 - smoothstep(12.0, 62.0, libm::hypotf(px, py));
+        let vis = smoothstep(0.25, 0.85, reveal_01) * center_vis;
+        if vis <= 0.04 {
+            return;
+        }
+        // Extra collision guard: hide if any peripheral node projects into the bottom zone.
+        for node in HUB_NODES.iter().skip(1) {
+            let tr = self.camera.project_item(node.world_x, node.world_y, 0.0);
+            if tr.is_visible() && tr.screen_y > 185.0 {
+                return;
+            }
+        }
+
         let gap = 10.0;
         let total_w = gap * ((HUB_NODE_COUNT - 1) as f32);
         let start_x = VIEWPORT_CX - total_w * 0.5;
-        let y = 199.0;
+        let y = 212.0;
 
         painter.with_abs_depth(depth::CHROME, |p| {
             for idx in 0..HUB_NODE_COUNT {
@@ -738,10 +757,10 @@ impl HubApp {
                         1.8,
                         true,
                         luma::BRIGHT,
-                        luma::scale_alpha(200, vis),
+                        luma::scale_alpha(235, vis),
                     );
                 } else {
-                    p.fill_circle(x, y, 1.2, luma::SUBTLE, luma::scale_alpha(145, vis));
+                    p.fill_circle(x, y, 1.3, luma::DIM, luma::scale_alpha(190, vis));
                 }
             }
         });
