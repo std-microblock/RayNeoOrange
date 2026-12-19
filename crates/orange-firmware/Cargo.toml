@@ -17,7 +17,19 @@ orange-hal.workspace = true
 orange-boot.workspace = true
 orange-display.workspace = true
 orange-gpu = { workspace = true }
-orange-ui.workspace = true
+orange-anim.workspace = true
+orange-icons.workspace = true
+orange-font.workspace = true
+orange-protocol.workspace = true
+orange-ui = { path = "../orange-ui", default-features = false }
+orange-app-sdk.workspace = true
+orange-shell.workspace = true
+orange-gpu-backend.workspace = true
+orange-app-hub.workspace = true
+orange-app-nav.workspace = true
+orange-app-reader.workspace = true
+orange-app-music.workspace = true
+orange-app-settings.workspace = true
 orange-bt.workspace = true
 orange-imu.workspace = true
 orange-sensors.workspace = true
@@ -29,3 +41,4 @@ embassy-sync.workspace = true
 critical-section.workspace = true
 cortex-m.workspace = true
 heapless.workspace = true
+libm.workspace = true

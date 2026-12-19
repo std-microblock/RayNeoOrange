@@ -1,44 +1,64 @@
 #![no_std]
 #![no_main]
 
-use core::cell::RefCell;
+mod app_set;
+mod events;
+mod font_loader;
+
+use core::cell::UnsafeCell;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
-use critical_section::Mutex;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use embassy_executor::{Executor, Spawner};
 use embassy_futures::join::join;
 use embassy_futures::select::{Either, select};
 use embassy_futures::yield_now;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
+use libm::fabsf;
+use orange_app_sdk::{AppId, AppRegistry};
 use orange_boot as _; // Links BES v5 header, vector table, SP805 watchdog, MPU, ITCM analog_boot, panic handler
 use orange_bt::{BleAppEvent, BtController, BtState, DiagProvider, rnlink};
-use orange_display::{DisplayController, DistancePreset, Eye, take_stereo_buffers};
-use orange_gpu::{DitherMode, Gpu25DCanvas};
+use orange_display::{
+    DisplayController, Eye, MARGIN_LEFT_BYTES, STRIDE, take_stereo_buffers,
+};
+use orange_font::TtfFont;
+use orange_gpu::{DitherMode, Gpu25DCanvas, GpuError, GpuFrameStats};
+use orange_gpu_backend::Gc265Backend;
 use orange_hal::i2c::I2cBus;
 use orange_hal::log_println;
 use orange_imu::{
-    HeadGesture, HeadUpDetector, ImuDriver, ImuKind, MountMatrix, SimMotionProfile,
-    SpatialStabilizer, StabilizerConfig,
+    GestureConfig, GestureEngine, GestureEvent, ImuDriver, ImuKind, MountMatrix, SimMotionProfile,
+    SpatialStabilizer, StabilizerConfig, WakeMode as ImuWakeMode,
 };
-use orange_sensors::{InputEvent, SensorHub};
-use orange_ui::{HudState, PAGE_COUNT, render_hud_eye_gpu_async};
+use orange_protocol::music::MusicMessage;
+use orange_protocol::notify::NotifyMessage;
+use orange_protocol::reader::ReaderMessage;
+use orange_protocol::system::SystemMessage;
+use orange_protocol::AppPayload;
+use orange_sensors::{InputEvent, SensorHub, is_button_pressed};
+use orange_shell::{HardwareSetting, OrangeShell, PowerState, ShellInput, ShellOutbound};
+use orange_ui::StereoPainter;
+
+use crate::app_set::OrangeAppSet;
+use crate::events::{
+    BLE_OUTBOUND_CH, BleOutbound, FAST_OTA_ACTIVE, IMU_NEED_MOTION_ATOMIC, IMU_WHO_AM_I,
+    OS_EVENT_CH, OsEvent, SCREEN_ACTIVE_ATOMIC, TAP_SENS_ATOMIC, TEMPLE_OPEN_ATOMIC,
+    WAKE_ANGLE_ATOMIC, WAKE_MODE_ATOMIC, distance_preset_from_u8, post_ble_outbound,
+    post_os_event, snapshot_diag, update_diag,
+};
+use crate::font_loader::{
+    FirmwareFontData, GraphicsBuffers, init_graphics_buffers, mount_offline_font,
+};
 
 /// Automatic trial rollback timeout (`None` = disabled / unlimited runtime).
-///
-/// Safety note: `OrangeBootMux` still burns the one-shot NOR trial latch (`0x30B5E000`) on entry,
-/// and the 8s SP805 watchdog + 16-region MPU (NOR read-only) + BLE `0xF3 EndTrial` remain active,
-/// so any hardware reset (10s button hold), remote `end_trial`, crash, or watchdog reset returns
-/// immediately to Stock `1.0.8.13`.
 /// Feature `test-short-trial` enables a 2.5 s timeout ONLY for automated Renode rollback tests.
 #[cfg(not(feature = "test-short-trial"))]
 const TRIAL_DURATION_MS: Option<u64> = None;
 #[cfg(feature = "test-short-trial")]
 const TRIAL_DURATION_MS: Option<u64> = Some(2_500);
 
-/// Critical low-battery threshold (%) at which RayNeoOrange cleanly rolls back to Stock
-/// so unattended glasses never over-discharge.
+/// Critical low-battery threshold (%) at which RayNeoOrange cleanly rolls back to Stock.
 const CRITICAL_LOW_BATTERY_PCT: u8 = 10;
 
 /// Maximum Rust payload staged in DTCM RAM for 5-second BLE Fast Rust OTA (`512 KiB`,
@@ -50,69 +70,27 @@ const FAST_OTA_WIN_HINT: usize = 8;
 /// Build identifier surfaced in `0x09 kind=1 OsVersion` and `0xF3 kind=3 BootStatus`.
 const ORANGE_OS_VERSION: &str = match option_env!("ORANGE_OS_VERSION") {
     Some(v) => v,
-    None => "RayNeoOrange 0.1.0-fast",
+    None => "RayNeoOrange 0.2.0",
 };
 
-static mut EXECUTOR: core::mem::MaybeUninit<Executor> = core::mem::MaybeUninit::uninit();
+/// Hold duration (ms) before the smooth 0.85s Long-Press Exit Charge Ring engages.
+const HOLD_CHARGE_DELAY_MS: u64 = 220;
+
+static mut EXECUTOR: MaybeUninit<Executor> = MaybeUninit::uninit();
 static mut FAST_OTA_BUF: [u8; FAST_OTA_MAX_RAM_BYTES] = [0u8; FAST_OTA_MAX_RAM_BYTES];
-static FAST_OTA_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Shared HUD state protected by single-core critical section.
-static HUD_STATE: Mutex<RefCell<HudState>> = Mutex::new(RefCell::new(HudState {
-    hour: 0,
-    minute: 0,
-    second: 0,
-    year: 2026,
-    month: 1,
-    day: 1,
-    battery_left_pct: 0,
-    battery_right_pct: 0,
-    battery_mv: 0,
-    ble_connected: false,
-    ble_ready: false,
-    ble_status: "INIT",
-    crown_pos: 0,
-    active_page: 0,
-    imu_pitch_deg: 0.0,
-    imu_roll_deg: 0.0,
-    imu_yaw_deg: 0.0,
-    stabilizer_dx: 0,
-    stabilizer_dy: 0,
-    stabilizer_dx_f32: 0.0,
-    stabilizer_dy_f32: 0.0,
-    distance_mode: DistancePreset::Medium,
-    temple_open: true,
-    light_lux: 250,
-    gpu_hw: false,
-    gpu_chip_id: 0,
-    gpu_freq_mhz: 0,
-    gpu_last_build_us: 0,
-    gpu_last_us: 0,
-    gpu_last_pack_us: 0,
-    disp_last_scan_us: 0,
-    gpu_last_draws: 0,
-    fps_x10: 0,
-    frame_total_us: 0,
-}));
+struct StaticApps(UnsafeCell<MaybeUninit<OrangeAppSet>>);
+unsafe impl Sync for StaticApps {}
 
-static BRIGHTNESS_LEVEL: AtomicU16 = AtomicU16::new(200);
-static IMU_WHO_AM_I: AtomicU8 = AtomicU8::new(0);
-static IMU_PROFILE_TOGGLE: AtomicBool = AtomicBool::new(false);
-static UI_DIRTY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+struct StaticShell(UnsafeCell<MaybeUninit<OrangeShell>>);
+unsafe impl Sync for StaticShell {}
 
-fn update_hud(f: impl FnOnce(&mut HudState)) {
-    critical_section::with(|cs| {
-        let mut s = HUD_STATE.borrow(cs).borrow_mut();
-        f(&mut s);
-    });
-}
-
-fn snapshot_hud() -> HudState {
-    critical_section::with(|cs| *HUD_STATE.borrow(cs).borrow())
-}
+static OS_APPS_SLOT: StaticApps = StaticApps(UnsafeCell::new(MaybeUninit::uninit()));
+static OS_SHELL_SLOT: StaticShell = StaticShell(UnsafeCell::new(MaybeUninit::uninit()));
+static OS_RUNTIME_TAKEN: AtomicBool = AtomicBool::new(false);
 
 // ============================================================================
-// BLE 0xF3 Remote Diagnostics & Fast Rust OTA Provider
+// BLE 0xF3 Remote Diagnostics & Fast Rust OTA Provider (100% Preserved)
 // ============================================================================
 #[derive(Default)]
 struct FastOtaState {
@@ -142,7 +120,7 @@ impl DiagProvider for OrangeDiagProvider {
     }
 
     fn battery_level_pct(&self) -> u8 {
-        let st = snapshot_hud();
+        let st = snapshot_diag();
         if st.battery_left_pct > 0 {
             st.battery_left_pct
         } else {
@@ -188,12 +166,14 @@ impl DiagProvider for OrangeDiagProvider {
     }
 
     fn write_telemetry_json(&mut self, out: &mut heapless::String<384>) {
-        let st = snapshot_hud();
+        let st = snapshot_diag();
         let _ = write!(
             out,
-            "{{\"up_ms\":{},\"page\":{},\"crown\":{},\"bat_l\":{},\"bat_r\":{},\"mv\":{},\"dist\":\"{}\",\"disp_px\":{},\"temple_open\":{},\"lux\":{},\"imu_p\":{:.1},\"imu_r\":{:.1},\"fps\":{}.{},\"frame_us\":{},\"gpu_hw\":{},\"gpu_id\":{},\"build_us\":{},\"gpu_us\":{},\"pack_us\":{},\"scan_us\":{},\"gpu_draws\":{}}}",
+            "{{\"up_ms\":{},\"app\":{},\"page\":{},\"pwr\":{},\"crown\":{},\"bat_l\":{},\"bat_r\":{},\"mv\":{},\"dist\":\"{}\",\"disp_px\":{},\"temple_open\":{},\"lux\":{},\"imu_p\":{:.1},\"imu_r\":{:.1},\"fps\":{}.{},\"frame_us\":{},\"gpu_hw\":{},\"gpu_id\":{},\"build_us\":{},\"gpu_us\":{},\"pack_us\":{},\"scan_us\":{},\"gpu_draws\":{},\"font\":{}}}",
             orange_hal::time::now_ms(),
-            st.active_page,
+            st.active_app,
+            st.active_app,
+            st.power_state,
             st.crown_pos,
             st.battery_left_pct,
             st.battery_right_pct,
@@ -213,7 +193,8 @@ impl DiagProvider for OrangeDiagProvider {
             st.gpu_last_us,
             st.gpu_last_pack_us,
             st.disp_last_scan_us,
-            st.gpu_last_draws
+            st.gpu_last_draws,
+            st.font_ready
         );
     }
 
@@ -235,7 +216,7 @@ impl DiagProvider for OrangeDiagProvider {
             let _ = write!(out, "{{\"ok\":0,\"err\":\"bad_size\",\"max\":{}}}", max_sz);
             return;
         }
-        let bat = snapshot_hud().battery_left_pct;
+        let bat = snapshot_diag().battery_left_pct;
         if bat > 0 && bat < 20 {
             let _ = write!(out, "{{\"ok\":0,\"err\":\"low_battery\",\"bat\":{}}}", bat);
             return;
@@ -298,14 +279,12 @@ impl DiagProvider for OrangeDiagProvider {
             }
             false
         } else if offset < self.ota.received {
-            // Benign duplicate packet (e.g. retransmit): reply with current cursor if requested.
             if want_ack {
                 let _ = write!(out, "{{\"ok\":1,\"next\":{}}}", self.ota.received);
                 return true;
             }
             false
         } else {
-            // Out-of-order gap (Write-Without-Response packet dropped): immediately rewind peer.
             let _ = write!(out, "{{\"ok\":0,\"next\":{}}}", self.ota.received);
             true
         }
@@ -360,7 +339,7 @@ impl DiagProvider for OrangeDiagProvider {
 }
 
 // ============================================================================
-// Task 1: Watchdog & Optional Trial / Low-Battery Safety Guard
+// Task 1: Watchdog, Trial / Low-Battery Safety Guard & 1 Hz [SYS] Telemetry
 // ============================================================================
 #[embassy_executor::task]
 async fn watchdog_task() {
@@ -391,7 +370,7 @@ async fn watchdog_task() {
             }
         }
 
-        let st = snapshot_hud();
+        let st = snapshot_diag();
         if st.battery_left_pct > 0 && st.battery_left_pct <= CRITICAL_LOW_BATTERY_PCT {
             log_println!(
                 "[TRIAL] critical low battery ({}%) -> clean reset to stock fallback",
@@ -400,44 +379,167 @@ async fn watchdog_task() {
             orange_boot::end_trial_and_rollback();
         }
 
-        let rem_s = match TRIAL_DURATION_MS {
-            Some(dur) => orange_boot::trial_remaining_ms(dur) / 1000,
-            None => 0,
-        };
-        let mut gpu_tag: heapless::String<48> = heapless::String::new();
-        if st.gpu_hw {
-            let _ = write!(
-                gpu_tag,
-                "HW(b={} g={} p={} s={})",
-                st.gpu_last_build_us, st.gpu_last_us, st.gpu_last_pack_us, st.disp_last_scan_us
+        // Compact 1 Hz [SYS] log (watchdog fed at 2 Hz).
+        if (beat & 1) == 0 {
+            let pwr_str = match st.power_state {
+                0 => "OFF",
+                1 => "GLANCE",
+                _ => "ACT",
+            };
+            let app_str = match AppId::from_u8(st.active_app) {
+                Some(AppId::Hub) => "Hub",
+                Some(AppId::Nav) => "Nav",
+                Some(AppId::Reader) => "Rdr",
+                Some(AppId::Music) => "Mus",
+                Some(AppId::Settings) => "Set",
+                None => "?",
+            };
+            let mut gpu_tag: heapless::String<44> = heapless::String::new();
+            if st.gpu_hw {
+                let _ = write!(
+                    gpu_tag,
+                    "HW(b={} g={} p={} s={})",
+                    st.gpu_last_build_us, st.gpu_last_us, st.gpu_last_pack_us, st.disp_last_scan_us
+                );
+            } else {
+                let _ = gpu_tag.push_str("OFF");
+            }
+            log_println!(
+                "[SYS] up={}ms app={} pwr={} dist={} bat={}%/{}% ble={} imu=({:.1},{:.1}) fps={}.{} font={} gpu={}",
+                orange_hal::time::now_ms(),
+                app_str,
+                pwr_str,
+                st.distance_mode.short_label(),
+                st.battery_left_pct,
+                st.battery_right_pct,
+                st.ble_status,
+                st.imu_pitch_deg,
+                st.imu_roll_deg,
+                st.fps_x10 / 10,
+                st.fps_x10 % 10,
+                if st.font_ready { "TTF" } else { "ASC" },
+                gpu_tag.as_str(),
             );
-        } else {
-            let _ = gpu_tag.push_str("CPU");
         }
-        log_println!(
-            "[SYS] beat={} up={}ms rem={}s page={} dist={} bat={}%/{}% ble={} imu=({:.1},{:.1}) fps={}.{} gpu={}",
-            beat,
-            orange_hal::time::now_ms(),
-            rem_s,
-            st.active_page,
-            st.distance_mode.short_label(),
-            st.battery_left_pct,
-            st.battery_right_pct,
-            st.ble_status,
-            st.imu_pitch_deg,
-            st.imu_roll_deg,
-            st.fps_x10 / 10,
-            st.fps_x10 % 10,
-            gpu_tag.as_str(),
-        );
+
         beat = beat.wrapping_add(1);
         Timer::after(Duration::from_millis(500)).await;
     }
 }
 
 // ============================================================================
-// Task 2: Real BT Radio Core, BLE GATT 0xB81D Server & 0xF3 Log Service
+// Task 2: Cancel-Safe Bidirectional BLE 0xB81D, orange-protocol & 0xF3 Diag
 // ============================================================================
+fn sync_bt_diag_state(bt: &BtController) {
+    let st = bt.state();
+    update_diag(|s| {
+        s.ble_connected = st == BtState::Connected;
+        s.ble_status = match st {
+            BtState::Connected => "CONN",
+            BtState::Advertising => "ADV",
+            BtState::ControllerReady => "HCI",
+            BtState::Uninitialized => "OFF",
+        };
+    });
+}
+
+async fn handle_ble_app_event(ev: BleAppEvent, diag: &mut OrangeDiagProvider) {
+    match ev {
+        BleAppEvent::Connected { handle } => {
+            log_println!("[BT] BLE connected handle=0x{:04X}", handle);
+            post_os_event(OsEvent::BleConnected(true));
+        }
+        BleAppEvent::Disconnected { handle, reason } => {
+            diag.abort_ota();
+            log_println!(
+                "[BT] BLE disconnected handle=0x{:04X} reason=0x{:02X}",
+                handle,
+                reason
+            );
+            post_os_event(OsEvent::BleConnected(false));
+        }
+        BleAppEvent::Registered { phone_id } => {
+            log_println!(
+                "[BT] RNLink guest registered phone={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                phone_id[0],
+                phone_id[1],
+                phone_id[2],
+                phone_id[3],
+                phone_id[4],
+                phone_id[5]
+            );
+            post_os_event(OsEvent::BleConnected(true));
+        }
+        BleAppEvent::DiagRequest(kind) => {
+            log_println!("[BT] 0xF3 diag served: {:?}", kind);
+        }
+        BleAppEvent::EndTrialRequested => {
+            log_println!("[BT] 0xF3 EndTrial requested by companion -> rolling back in 250ms");
+            Timer::after(Duration::from_millis(250)).await;
+            orange_boot::end_trial_and_rollback();
+        }
+        BleAppEvent::FastOtaCommitReady { size, crc32 } => {
+            log_println!(
+                "[OTA] Fast Rust OTA verified ({} B, CRC=0x{:08X}) -> flashing NOR in 200ms",
+                size,
+                crc32
+            );
+            Timer::after(Duration::from_millis(200)).await;
+            let src_ptr = core::ptr::addr_of!(FAST_OTA_BUF) as *const u8;
+            unsafe {
+                orange_boot::fast_ota::commit_and_reboot(src_ptr, size, crc32);
+            }
+        }
+        BleAppEvent::AppMessage { business, payload } => match business {
+            rnlink::Business::System => match SystemMessage::decode(payload.as_slice()) {
+                Ok(msg) => post_os_event(OsEvent::SystemMsg(msg)),
+                Err(e) => log_println!("[BT] 0x0F decode err {:?} ({}B)", e, payload.len()),
+            },
+            rnlink::Business::Notification => match NotifyMessage::decode(payload.as_slice()) {
+                Ok(msg) => post_os_event(OsEvent::NotifyMsg(msg)),
+                Err(e) => log_println!("[BT] 0x15 decode err {:?} ({}B)", e, payload.len()),
+            },
+            rnlink::Business::NativeAppData => match AppPayload::decode(payload.as_slice()) {
+                Ok(msg) => post_os_event(OsEvent::AppMsg(msg)),
+                Err(e) => log_println!("[BT] 0xF1 decode err {:?} ({}B)", e, payload.len()),
+            },
+            other => {
+                log_println!("[BT] RNLink msg biz={:?} len={}B", other, payload.len());
+            }
+        },
+    }
+}
+
+async fn send_ble_outbound(bt: &mut BtController, msg: BleOutbound) {
+    if FAST_OTA_ACTIVE.load(Ordering::Relaxed) || !bt.is_notifications_enabled() {
+        return;
+    }
+    let mut buf = [0u8; 64];
+    let (biz, encoded) = match msg {
+        BleOutbound::GlassesStatus(st) => (
+            rnlink::Business::System,
+            SystemMessage::GlassesStatus(st).encode(&mut buf),
+        ),
+        BleOutbound::MusicControl(ctrl) => (
+            rnlink::Business::NativeAppData,
+            MusicMessage::Control(ctrl).encode(&mut buf),
+        ),
+        BleOutbound::ReaderProgress(prog) => (
+            rnlink::Business::NativeAppData,
+            ReaderMessage::Progress(prog).encode(&mut buf),
+        ),
+        BleOutbound::RequestReaderChunk { book_id, offset } => (
+            rnlink::Business::NativeAppData,
+            ReaderMessage::RequestChunk { book_id, offset }.encode(&mut buf),
+        ),
+    };
+    if let Ok(len) = encoded {
+        if let Err(e) = bt.send_rnlink_frame(biz, false, &buf[..len]).await {
+            log_println!("[BT] outbound send err {:?} (biz={:?})", e, biz);
+        }
+    }
+}
+
 #[embassy_executor::task]
 async fn bluetooth_task() {
     log_println!(
@@ -457,43 +559,15 @@ async fn bluetooth_task() {
                 info.manufacturer as u32,
                 info.hci_revision as u32,
             );
-            let status_str = match bt.state() {
-                BtState::Advertising => "ADV",
-                BtState::Connected => "CONN",
-                BtState::ControllerReady => "HCI",
-                BtState::Uninitialized => "OFF",
-            };
             log_println!(
-                "[BT] online | hci_ver={} mfg=0x{:04X} adv={} state={}",
+                "[BT] online | hci_ver={} mfg=0x{:04X} adv={} state={:?}",
                 info.hci_version,
                 info.manufacturer,
                 info.ble_advertising,
-                status_str
+                bt.state()
             );
-
-            let mut frame_buf = [0u8; 64];
-            if let Ok(len) = rnlink::encode_data_frame(
-                1,
-                rnlink::Business::Telemetry,
-                false,
-                b"ORANGE-OK",
-                &mut frame_buf,
-            ) && let Ok((decoded, _)) = rnlink::decode_frame(&frame_buf[..len])
-            {
-                log_println!(
-                    "[BT] RNLink codec loopback OK | biz={:?} seq={} payload={}B",
-                    decoded.business,
-                    decoded.sequence,
-                    decoded.payload.len()
-                );
-            }
-
-            update_hud(|s| {
-                s.ble_ready = true;
-                s.ble_connected = bt.state() == BtState::Connected;
-                s.ble_status = status_str;
-            });
-            UI_DIRTY.signal(());
+            update_diag(|s| s.ble_ready = true);
+            sync_bt_diag_state(&bt);
         }
         Err(e) => {
             let (ecode, detail) = match e {
@@ -508,91 +582,79 @@ async fn bluetooth_task() {
             };
             orange_boot::record_flight_slot(0xC0, 0x5333_3045, ecode, detail, 0);
             log_println!("[BT] init error: {:?}", e);
-            update_hud(|s| {
+            update_diag(|s| {
                 s.ble_ready = false;
                 s.ble_status = "ERR";
             });
-            UI_DIRTY.signal(());
         }
     }
 
     let mut diag = OrangeDiagProvider::default();
     loop {
-        if let Some(ev) = bt.poll_ble_step(&mut diag).await {
-            match ev {
-                BleAppEvent::Connected { handle } => {
-                    log_println!("[BT] BLE connected handle=0x{:04X}", handle);
+        // Cancel-safe split: neither `wait_rx_packet()` nor `BLE_OUTBOUND_CH.receive()` performs TX
+        // or mutates controller state; both branches finish completely outside `select`.
+        match select(bt.wait_rx_packet(), BLE_OUTBOUND_CH.receive()).await {
+            Either::First(pkt) => {
+                if let Some(ev) = bt.handle_rx_packet(pkt, &mut diag).await {
+                    handle_ble_app_event(ev, &mut diag).await;
                 }
-                BleAppEvent::Disconnected { handle, reason } => {
-                    diag.abort_ota();
-                    log_println!(
-                        "[BT] BLE disconnected handle=0x{:04X} reason=0x{:02X}",
-                        handle,
-                        reason
-                    );
+                while let Some(ev) = bt.pop_pending_event() {
+                    handle_ble_app_event(ev, &mut diag).await;
                 }
-                BleAppEvent::Registered { phone_id } => {
-                    log_println!(
-                        "[BT] RNLink guest registered phone={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                        phone_id[0],
-                        phone_id[1],
-                        phone_id[2],
-                        phone_id[3],
-                        phone_id[4],
-                        phone_id[5]
-                    );
-                }
-                BleAppEvent::DiagRequest(kind) => {
-                    log_println!("[BT] 0xF3 diag served: {:?}", kind);
-                }
-                BleAppEvent::EndTrialRequested => {
-                    log_println!("[BT] 0xF3 EndTrial requested by companion -> rolling back in 250ms");
-                    Timer::after(Duration::from_millis(250)).await;
-                    orange_boot::end_trial_and_rollback();
-                }
-                BleAppEvent::FastOtaCommitReady { size, crc32 } => {
-                    log_println!(
-                        "[OTA] Fast Rust OTA verified ({} B, CRC=0x{:08X}) -> flashing NOR in 200ms",
-                        size,
-                        crc32
-                    );
-                    Timer::after(Duration::from_millis(200)).await;
-                    let src_ptr = core::ptr::addr_of!(FAST_OTA_BUF) as *const u8;
-                    unsafe {
-                        orange_boot::fast_ota::commit_and_reboot(src_ptr, size, crc32);
-                    }
-                }
-                BleAppEvent::AppMessage { business, payload } => {
-                    log_println!(
-                        "[BT] RNLink msg biz={:?} len={}B",
-                        business,
-                        payload.len()
-                    );
-                }
+                sync_bt_diag_state(&bt);
             }
-            let st = bt.state();
-            update_hud(|s| {
-                s.ble_connected = st == BtState::Connected;
-                s.ble_status = match st {
-                    BtState::Connected => "CONN",
-                    BtState::Advertising => "ADV",
-                    BtState::ControllerReady => "HCI",
-                    BtState::Uninitialized => "OFF",
-                };
-            });
-            UI_DIRTY.signal(());
+            Either::Second(out_msg) => {
+                send_ble_outbound(&mut bt, out_msg).await;
+            }
         }
     }
 }
 
 // ============================================================================
-// Task 3: 6-Axis IMU & 3DoF Spring-Damped Spatial Stabilizer (50 Hz)
+// Task 3: 200 Hz 6-Axis IMU, SpatialStabilizer & Unified GestureEngine
 // ============================================================================
+#[inline]
+fn imu_wake_mode_from_u8(v: u8) -> ImuWakeMode {
+    match v {
+        0 => ImuWakeMode::Off,
+        2 => ImuWakeMode::HeadDown,
+        _ => ImuWakeMode::HeadUp,
+    }
+}
+
+#[inline]
+fn wrap_delta_deg(a: f32, b: f32) -> f32 {
+    let mut d = a - b;
+    while d >= 180.0 {
+        d -= 360.0;
+    }
+    while d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+fn build_gesture_config(wake_mode_u8: u8, wake_angle_u8: u8, tap_sens_u8: u8) -> GestureConfig {
+    let (tap_g, tap_jerk) = match tap_sens_u8 {
+        0 => (1.05, 125.0), // Low (anti-false-trigger)
+        2 => (0.52, 65.0),  // High (sensitive)
+        _ => (0.75, 90.0),  // Medium (default)
+    };
+    GestureConfig {
+        wake_mode: imu_wake_mode_from_u8(wake_mode_u8),
+        wake_angle_deg: (wake_angle_u8.clamp(12, 32)) as f32,
+        tap_threshold_g: tap_g,
+        tap_jerk_threshold_g_per_s: tap_jerk,
+        ..GestureConfig::default()
+    }
+}
+
 #[embassy_executor::task]
 async fn imu_task() {
-    Timer::after(Duration::from_millis(2_500)).await;
+    Timer::after(Duration::from_millis(1_200)).await;
     orange_boot::watchdog_feed();
-    let mut imu = ImuDriver::probe_or_simulated(I2cBus::Bus1, SimMotionProfile::WalkingJitter);
+
+    let imu = ImuDriver::probe_or_simulated(I2cBus::Bus1, SimMotionProfile::Stationary);
     IMU_WHO_AM_I.store(imu.who_am_i(), Ordering::Relaxed);
     orange_boot::set_boot_stage(40);
     log_println!(
@@ -617,84 +679,129 @@ async fn imu_task() {
             MountMatrix::from_euler_deg(euler[0], euler[1], euler[2]),
         ))
     };
-    let mut headup = HeadUpDetector::default();
-    let mut last_profile_flag = false;
+
+    let mut synced_wake = WAKE_MODE_ATOMIC.load(Ordering::Relaxed);
+    let mut synced_angle = WAKE_ANGLE_ATOMIC.load(Ordering::Relaxed);
+    let mut synced_tap = TAP_SENS_ATOMIC.load(Ordering::Relaxed);
+    let mut gestures = GestureEngine::new(build_gesture_config(
+        synced_wake,
+        synced_angle,
+        synced_tap,
+    ));
+
     let mut last_sample_us = orange_hal::time::now_us();
-    let mut prev_sig_pitch: f32 = 0.0;
-    let mut prev_sig_roll: f32 = 0.0;
-    let mut prev_sig_yaw: f32 = 0.0;
+    let mut last_motion_post_us = last_sample_us;
+    let mut last_diag_us = last_sample_us;
+    let mut prev_yaw: f32 = 0.0;
+    let mut prev_pitch: f32 = 0.0;
+    let mut prev_roll: f32 = 0.0;
 
     loop {
-        let want_nod = IMU_PROFILE_TOGGLE.load(Ordering::Relaxed);
-        if want_nod != last_profile_flag {
-            last_profile_flag = want_nod;
-            let prof = if want_nod {
-                SimMotionProfile::HeadNodDemo
-            } else {
-                SimMotionProfile::WalkingJitter
-            };
-            imu.simulated_mut()
-                .set_profile(prof, orange_hal::time::now_us());
-            log_println!("[IMU] switched sim profile -> {:?}", prof);
+        // Dynamically synchronize GestureEngine thresholds from live OS setting atomics.
+        let wm = WAKE_MODE_ATOMIC.load(Ordering::Relaxed);
+        let wa = WAKE_ANGLE_ATOMIC.load(Ordering::Relaxed);
+        let ts = TAP_SENS_ATOMIC.load(Ordering::Relaxed);
+        if wm != synced_wake || wa != synced_angle || ts != synced_tap {
+            synced_wake = wm;
+            synced_angle = wa;
+            synced_tap = ts;
+            gestures.set_config(build_gesture_config(wm, wa, ts));
         }
 
         let now_us = orange_hal::time::now_us();
-        let dt_s = ((now_us.wrapping_sub(last_sample_us) as f32) * 1e-6).clamp(0.002, 0.05);
+        let dt_s = ((now_us.wrapping_sub(last_sample_us) as f32) * 1e-6).clamp(0.001, 0.05);
         last_sample_us = now_us;
 
         if let Ok(raw) = imu.read_sample() {
             let (att, _hud_off) = stabilizer.update(raw, dt_s);
+            let body = stabilizer.last_body_sample();
 
-            if let Some(gesture) = headup.update_from_sample(att, &stabilizer.last_body_sample()) {
-                match gesture {
-                    HeadGesture::HeadUp => log_println!("[IMU] gesture: HEAD UP (wake)"),
-                    HeadGesture::HeadDown => log_println!("[IMU] gesture: HEAD DOWN"),
+            if let Some(gev) = gestures.update_with_dt(att, &body, dt_s) {
+                match gev {
+                    GestureEvent::Wake => {
+                        log_println!("[IMU] gesture: Wake");
+                        post_os_event(OsEvent::WakeGesture);
+                    }
+                    GestureEvent::ShakeSleep => {
+                        log_println!("[IMU] gesture: ShakeSleep");
+                        post_os_event(OsEvent::ShakeSleep);
+                    }
+                    GestureEvent::NodConfirm => {
+                        log_println!("[IMU] gesture: NodConfirm");
+                        post_os_event(OsEvent::NodConfirm);
+                    }
+                    GestureEvent::TempleTap => {
+                        log_println!("[IMU] gesture: TempleTap");
+                        post_os_event(OsEvent::TempleTap);
+                    }
                 }
             }
 
-            let active_page = critical_section::with(|cs| {
-                let mut s = HUD_STATE.borrow(cs).borrow_mut();
-                s.imu_pitch_deg = att.pitch_deg;
-                s.imu_roll_deg = att.roll_deg;
-                s.imu_yaw_deg = att.yaw_deg;
-                s.stabilizer_dx = 0;
-                s.stabilizer_dy = 0;
-                s.stabilizer_dx_f32 = 0.0;
-                s.stabilizer_dy_f32 = 0.0;
-                s.active_page
-            });
-
-            // Only wake display loop on attitude changes when viewing IMU or Diagnostics pages
-            let page = active_page % PAGE_COUNT;
-            if (page == orange_ui::PAGE_IMU || page == orange_ui::PAGE_DIAG)
-                && ((att.pitch_deg - prev_sig_pitch).abs() >= 0.2
-                    || (att.roll_deg - prev_sig_roll).abs() >= 0.2
-                    || (att.yaw_deg - prev_sig_yaw).abs() >= 0.3)
+            // Emit ImuMotion ONLY when active app / Quick Panel needs it AND attitude changed > 0.08 deg.
+            if IMU_NEED_MOTION_ATOMIC.load(Ordering::Relaxed)
+                && now_us.wrapping_sub(last_motion_post_us) >= 15_000
             {
-                prev_sig_pitch = att.pitch_deg;
-                prev_sig_roll = att.roll_deg;
-                prev_sig_yaw = att.yaw_deg;
-                UI_DIRTY.signal(());
+                let dyaw = fabsf(wrap_delta_deg(att.yaw_deg, prev_yaw));
+                let dpitch = fabsf(att.pitch_deg - prev_pitch);
+                let droll = fabsf(wrap_delta_deg(att.roll_deg, prev_roll));
+                if dyaw >= 0.08 || dpitch >= 0.08 || droll >= 0.08 {
+                    let motion_dt_s =
+                        ((now_us.wrapping_sub(last_motion_post_us) as f32) * 1e-6).clamp(0.005, 0.1);
+                    prev_yaw = att.yaw_deg;
+                    prev_pitch = att.pitch_deg;
+                    prev_roll = att.roll_deg;
+                    last_motion_post_us = now_us;
+                    post_os_event(OsEvent::ImuMotion {
+                        yaw_deg: att.yaw_deg,
+                        pitch_deg: att.pitch_deg,
+                        roll_deg: att.roll_deg,
+                        yaw_rate_dps: body.gz_dps,
+                        pitch_rate_dps: body.gx_dps,
+                        dt_s: motion_dt_s,
+                    });
+                }
+            }
+
+            // Keep diagnostics snapshot fresh at ~10 Hz without lock churn.
+            if now_us.wrapping_sub(last_diag_us) >= 100_000 {
+                last_diag_us = now_us;
+                update_diag(|s| {
+                    s.imu_pitch_deg = att.pitch_deg;
+                    s.imu_roll_deg = att.roll_deg;
+                    s.imu_yaw_deg = att.yaw_deg;
+                });
             }
         }
 
-        Timer::after(Duration::from_millis(20)).await;
+        // 200 Hz (5 ms) when active or wake-enabled; throttle to 50 Hz (20 ms) when temples folded
+        // or when screen is asleep with pitch-wake disabled.
+        let temple_open = TEMPLE_OPEN_ATOMIC.load(Ordering::Relaxed);
+        let screen_active = SCREEN_ACTIVE_ATOMIC.load(Ordering::Relaxed);
+        let wake_enabled = synced_wake != 0;
+        let poll_ms = if temple_open && (screen_active || wake_enabled) {
+            5
+        } else {
+            20
+        };
+        Timer::after(Duration::from_millis(poll_ms)).await;
     }
 }
 
 // ============================================================================
-// Task 4: Crown, Button, Temple Hall, Batteries, LED, Ambient Light, RTC
+// Task 4: Optical Crown, Button/Long-Press Hold, Hall, Dual Batteries & RTC
 // ============================================================================
 #[embassy_executor::task]
 async fn sensors_task() {
-    Timer::after(Duration::from_millis(3_500)).await;
+    Timer::after(Duration::from_millis(1_600)).await;
     orange_boot::watchdog_feed();
+
     let mut hub = SensorHub::init_all();
     orange_boot::watchdog_feed();
     let _ = hub.set_status_led_rgb(48, 16, 0);
 
     let telem = hub.read_telemetry();
     orange_boot::set_boot_stage(50);
+
     let crown_id = telem.crown_ids.map(|c| c.2 as u32).unwrap_or(0);
     let crown_bus_tag: u32 = match hub.crown().map(|c| c.bus()) {
         Some(I2cBus::Bus0) => 0x10,
@@ -702,7 +809,9 @@ async fn sensors_task() {
         Some(_) => 0x30,
         None => 0x00,
     };
-    let pmu_id1 = orange_sensors::read_pmu_ids().map(|(_, id1)| id1 as u32).unwrap_or(0);
+    let pmu_id1 = orange_sensors::read_pmu_ids()
+        .map(|(_, id1)| id1 as u32)
+        .unwrap_or(0);
     let imu_id = IMU_WHO_AM_I.load(Ordering::Relaxed) as u32;
     orange_boot::record_flight_slot(
         0xE0,
@@ -729,107 +838,441 @@ async fn sensors_task() {
         telem.ambient_lux
     );
 
-    apply_telemetry(&telem);
-    UI_DIRTY.signal(());
+    let mut last_bat_l = telem.batteries.left.soc_pct;
+    let mut last_bat_r = telem.batteries.right.soc_pct;
+    let mut last_temple_open = !telem.temple_folded;
+    let mut last_minute = telem.rtc.minute;
+    TEMPLE_OPEN_ATOMIC.store(last_temple_open, Ordering::Relaxed);
+    update_diag(|s| {
+        s.battery_left_pct = last_bat_l;
+        s.battery_right_pct = last_bat_r;
+        s.battery_mv = telem.batteries.min_voltage_mv();
+        s.temple_open = last_temple_open;
+        s.light_lux = telem.ambient_lux;
+    });
+    post_os_event(OsEvent::TelemetryUpdate {
+        rtc: telem.rtc,
+        bat_l: last_bat_l,
+        bat_r: last_bat_r,
+        bat_mv: telem.batteries.min_voltage_mv(),
+        lux: telem.ambient_lux,
+        temple_open: last_temple_open,
+    });
+
+    // Live button hold state driving the smooth 0.85s Long-Press Exit Charge Ring.
+    let mut press_start_ms: Option<u64> = None;
+    let mut hold_active = false;
+    let mut last_hold_tick_ms: u64 = 0;
+    let mut suppress_next_click = false;
+    let mut last_telem_ms = orange_hal::time::now_ms();
 
     loop {
+        let now_ms = orange_hal::time::now_ms();
+        let pressed_now = is_button_pressed();
+
+        if pressed_now {
+            match press_start_ms {
+                None => {
+                    press_start_ms = Some(now_ms);
+                    last_hold_tick_ms = now_ms;
+                    suppress_next_click = false;
+                }
+                Some(start_ms) => {
+                    if now_ms.saturating_sub(start_ms) >= HOLD_CHARGE_DELAY_MS {
+                        if !hold_active {
+                            hold_active = true;
+                            suppress_next_click = true;
+                            last_hold_tick_ms = now_ms;
+                            post_os_event(OsEvent::CrownHoldUpdate {
+                                holding: true,
+                                dt_s: 0.025,
+                            });
+                        } else if now_ms.saturating_sub(last_hold_tick_ms) >= 20 {
+                            let dt_s = ((now_ms - last_hold_tick_ms) as f32 * 1e-3).clamp(0.01, 0.1);
+                            last_hold_tick_ms = now_ms;
+                            post_os_event(OsEvent::CrownHoldUpdate {
+                                holding: true,
+                                dt_s,
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            if hold_active {
+                hold_active = false;
+                post_os_event(OsEvent::CrownHoldUpdate {
+                    holding: false,
+                    dt_s: 0.0,
+                });
+            }
+            press_start_ms = None;
+        }
+
+        let wait_ms = if pressed_now || hold_active { 25 } else { 500 };
+
         match select(
             hub.wait_input_events(),
-            Timer::after(Duration::from_millis(250)),
+            Timer::after(Duration::from_millis(wait_ms)),
         )
         .await
         {
             Either::First(events) => {
                 for ev in events {
-                    handle_input_event(ev);
+                    match ev {
+                        InputEvent::CrownRotate(steps) => {
+                            update_diag(|s| s.crown_pos = s.crown_pos.saturating_add(steps as i32));
+                            post_os_event(OsEvent::CrownRotate(steps));
+                        }
+                        InputEvent::ButtonClick => {
+                            if suppress_next_click {
+                                suppress_next_click = false;
+                            } else {
+                                post_os_event(OsEvent::CrownShortPress);
+                            }
+                        }
+                        InputEvent::ButtonDoubleClick => {
+                            suppress_next_click = false;
+                            post_os_event(OsEvent::CrownDoubleClick);
+                        }
+                        InputEvent::ButtonLongPress => {
+                            // Handled smoothly by live `CrownHoldUpdate` 0.85s Charge Ring.
+                        }
+                        InputEvent::TempleOpened => {
+                            log_println!("[INPUT] TempleOpened");
+                            last_temple_open = true;
+                            TEMPLE_OPEN_ATOMIC.store(true, Ordering::Relaxed);
+                            update_diag(|s| s.temple_open = true);
+                            post_os_event(OsEvent::TempleFolded(false));
+                        }
+                        InputEvent::TempleClosed => {
+                            log_println!("[INPUT] TempleClosed");
+                            last_temple_open = false;
+                            TEMPLE_OPEN_ATOMIC.store(false, Ordering::Relaxed);
+                            update_diag(|s| s.temple_open = false);
+                            post_os_event(OsEvent::TempleFolded(true));
+                        }
+                    }
                 }
-                UI_DIRTY.signal(());
             }
-            Either::Second(()) => {
-                let telem = hub.read_telemetry();
-                apply_telemetry(&telem);
-                UI_DIRTY.signal(());
+            Either::Second(()) => {}
+        }
+
+        let cur_ms = orange_hal::time::now_ms();
+        if !pressed_now && !hold_active && cur_ms.saturating_sub(last_telem_ms) >= 1_000 {
+            last_telem_ms = cur_ms;
+            let t = hub.read_telemetry();
+            let bat_l = t.batteries.left.soc_pct;
+            let bat_r = t.batteries.right.soc_pct;
+            let bat_mv = t.batteries.min_voltage_mv();
+            let temple_open = !t.temple_folded;
+
+            TEMPLE_OPEN_ATOMIC.store(temple_open, Ordering::Relaxed);
+            update_diag(|s| {
+                s.battery_left_pct = bat_l;
+                s.battery_right_pct = bat_r;
+                s.battery_mv = bat_mv;
+                s.temple_open = temple_open;
+                s.light_lux = t.ambient_lux;
+            });
+
+            // Avoid waking display_ui_task while asleep unless temple state changed.
+            let changed = bat_l != last_bat_l
+                || bat_r != last_bat_r
+                || temple_open != last_temple_open
+                || t.rtc.minute != last_minute;
+            let screen_on = SCREEN_ACTIVE_ATOMIC.load(Ordering::Relaxed);
+            if temple_open != last_temple_open || (screen_on && changed) {
+                last_bat_l = bat_l;
+                last_bat_r = bat_r;
+                last_temple_open = temple_open;
+                last_minute = t.rtc.minute;
+                post_os_event(OsEvent::TelemetryUpdate {
+                    rtc: t.rtc,
+                    bat_l,
+                    bat_r,
+                    bat_mv,
+                    lux: t.ambient_lux,
+                    temple_open,
+                });
             }
         }
     }
 }
 
-fn apply_telemetry(t: &orange_sensors::SensorTelemetry) {
-    update_hud(|s| {
-        s.year = t.rtc.year;
-        s.month = t.rtc.month;
-        s.day = t.rtc.day;
-        s.hour = t.rtc.hour;
-        s.minute = t.rtc.minute;
-        s.second = t.rtc.second;
-        s.battery_left_pct = t.batteries.left.soc_pct;
-        s.battery_right_pct = t.batteries.right.soc_pct;
-        s.battery_mv = t.batteries.min_voltage_mv();
-        s.temple_open = !t.temple_folded;
-        s.light_lux = t.ambient_lux;
-    });
-}
-
-fn handle_input_event(ev: InputEvent) {
+// ============================================================================
+// Task 5: OrangeShell, 5 OS Apps, GC265 Backend & Dirty-Driven Power-Saving Loop
+// ============================================================================
+fn apply_os_event(
+    ev: OsEvent,
+    shell: &mut OrangeShell,
+    apps: &mut OrangeAppSet,
+    phone_clock_synced: &mut bool,
+) {
     match ev {
-        InputEvent::CrownRotate(steps) => {
-            update_hud(|s| {
-                s.crown_pos = s.crown_pos.saturating_add(steps as i32);
-                let next =
-                    ((s.active_page as i32 + steps as i32).rem_euclid(PAGE_COUNT as i32)) as u8;
-                s.active_page = next;
-            });
-            let st = snapshot_hud();
-            log_println!(
-                "[INPUT] CrownRotate({}) -> page={} crown_pos={}",
-                steps,
-                st.active_page,
-                st.crown_pos
+        OsEvent::CrownRotate(steps) => shell.handle_input(ShellInput::CrownRotate(steps), apps),
+        OsEvent::CrownShortPress => shell.handle_input(ShellInput::CrownShortPress, apps),
+        OsEvent::CrownDoubleClick => shell.handle_input(ShellInput::CrownDoubleClick, apps),
+        OsEvent::CrownHoldUpdate { holding, dt_s } => {
+            shell.handle_input(ShellInput::CrownHoldProgress { holding, dt_s }, apps);
+        }
+        OsEvent::TempleFolded(folded) => {
+            shell.handle_input(ShellInput::TempleFolded(folded), apps);
+        }
+        OsEvent::WakeGesture => shell.handle_input(ShellInput::WakeGesture, apps),
+        OsEvent::ShakeSleep => shell.handle_input(ShellInput::ShakeSleep, apps),
+        OsEvent::NodConfirm => shell.handle_input(ShellInput::NodConfirm, apps),
+        OsEvent::TempleTap => shell.handle_input(ShellInput::TempleTap, apps),
+        OsEvent::ImuMotion {
+            yaw_deg,
+            pitch_deg,
+            roll_deg,
+            yaw_rate_dps,
+            pitch_rate_dps,
+            dt_s,
+        } => {
+            shell.handle_input(
+                ShellInput::ImuMotion {
+                    yaw_deg,
+                    pitch_deg,
+                    roll_deg,
+                    yaw_rate_dps,
+                    pitch_rate_dps,
+                    dt_s,
+                },
+                apps,
             );
         }
-        InputEvent::ButtonClick => {
-            update_hud(|s| {
-                s.distance_mode = s.distance_mode.next();
-            });
-            let st = snapshot_hud();
-            log_println!(
-                "[INPUT] ButtonClick -> distance={} ({} px disparity)",
-                st.distance_mode.label(),
-                st.distance_mode.disparity_px()
-            );
+        OsEvent::BleConnected(connected) => {
+            shell.system_mut().ble_connected = connected;
+            if connected {
+                post_ble_outbound(BleOutbound::GlassesStatus(shell.glasses_status()));
+            }
         }
-        InputEvent::ButtonDoubleClick => {
-            let prev = IMU_PROFILE_TOGGLE.fetch_xor(true, Ordering::Relaxed);
-            log_println!("[INPUT] ButtonDoubleClick -> imu_nod_demo={}", !prev);
+        OsEvent::SystemMsg(msg) => {
+            if matches!(msg, SystemMessage::ClockSync(_)) {
+                *phone_clock_synced = true;
+            }
+            shell.on_system_message(msg, apps);
         }
-        InputEvent::ButtonLongPress => {
-            let cur = BRIGHTNESS_LEVEL.load(Ordering::Relaxed);
-            let next = match cur {
-                0..=100 => 180,
-                101..=210 => 255,
-                _ => 90,
-            };
-            BRIGHTNESS_LEVEL.store(next, Ordering::Relaxed);
-            log_println!("[INPUT] ButtonLongPress -> brightness={}", next);
-        }
-        InputEvent::TempleOpened => {
-            log_println!("[INPUT] TempleOpened");
-            update_hud(|s| s.temple_open = true);
-        }
-        InputEvent::TempleClosed => {
-            log_println!("[INPUT] TempleClosed");
-            update_hud(|s| s.temple_open = false);
+        OsEvent::NotifyMsg(msg) => shell.on_notify_message(msg),
+        OsEvent::AppMsg(payload) => shell.on_app_payload(&payload, apps),
+        OsEvent::TelemetryUpdate {
+            rtc,
+            bat_l,
+            bat_r,
+            bat_mv,
+            lux,
+            temple_open,
+        } => {
+            if bat_mv > 0 {
+                update_diag(|s| s.battery_mv = bat_mv);
+            }
+            let prev_open = shell.system().temple_open;
+            if temple_open != prev_open {
+                shell.handle_input(ShellInput::TempleFolded(!temple_open), apps);
+            }
+            let sys = shell.system_mut();
+            if bat_l > 0 {
+                sys.battery_left_pct = bat_l;
+            }
+            if bat_r > 0 {
+                sys.battery_right_pct = bat_r;
+            }
+            sys.ambient_lux = lux;
+            if !*phone_clock_synced
+                && rtc.year >= 2020
+                && (1..=12).contains(&rtc.month)
+                && (1..=31).contains(&rtc.day)
+                && rtc.hour < 24
+                && rtc.minute < 60
+                && rtc.second < 60
+            {
+                sys.year = rtc.year;
+                sys.month = rtc.month;
+                sys.day = rtc.day;
+                sys.weekday = rtc.weekday;
+                sys.hour = rtc.hour;
+                sys.minute = rtc.minute;
+                sys.second = rtc.second;
+            }
         }
     }
 }
 
-// ============================================================================
-// Task 5: Dual-Eye Display & HUD Rendering Loop
-// ============================================================================
+fn apply_hardware_setting(setting: HardwareSetting, display: &mut DisplayController) {
+    match setting {
+        HardwareSetting::Brightness(b) => {
+            display.set_brightness(b);
+        }
+        HardwareSetting::DistancePreset(p) => {
+            let preset = distance_preset_from_u8(p);
+            display.set_distance(preset);
+            update_diag(|s| s.distance_mode = preset);
+        }
+        HardwareSetting::WakeMode(mode) => {
+            WAKE_MODE_ATOMIC.store(mode.to_u8(), Ordering::Relaxed);
+        }
+        HardwareSetting::WakeAngleDeg(angle) => {
+            WAKE_ANGLE_ATOMIC.store(angle.clamp(12, 32), Ordering::Relaxed);
+        }
+        HardwareSetting::TapSensitivity(sens) => {
+            TAP_SENS_ATOMIC.store(sens.min(2), Ordering::Relaxed);
+        }
+        HardwareSetting::ParallaxPct(_) | HardwareSetting::LightHome(_) => {}
+        HardwareSetting::All(all) => {
+            display.set_brightness(all.brightness);
+            let preset = distance_preset_from_u8(all.distance_preset);
+            display.set_distance(preset);
+            update_diag(|s| s.distance_mode = preset);
+            WAKE_MODE_ATOMIC.store(all.wake_mode.to_u8(), Ordering::Relaxed);
+            WAKE_ANGLE_ATOMIC.store(all.wake_angle_deg.clamp(12, 32), Ordering::Relaxed);
+            TAP_SENS_ATOMIC.store(all.tap_sensitivity.min(2), Ordering::Relaxed);
+        }
+    }
+}
+
+async fn dispatch_shell_outbound(shell: &mut OrangeShell, display: &mut DisplayController) {
+    for ev in shell.drain_outbound() {
+        match ev {
+            ShellOutbound::HandoffEndedByGlasses => {
+                log_println!("[SHELL] handoff ended by glasses");
+            }
+            ShellOutbound::SendMusicControl(ctrl) => {
+                post_ble_outbound(BleOutbound::MusicControl(ctrl));
+            }
+            ShellOutbound::SendReaderProgress(prog) => {
+                post_ble_outbound(BleOutbound::ReaderProgress(prog));
+            }
+            ShellOutbound::RequestReaderChunk { book_id, offset } => {
+                post_ble_outbound(BleOutbound::RequestReaderChunk { book_id, offset });
+            }
+            ShellOutbound::PushGlassesStatus(st) => {
+                post_ble_outbound(BleOutbound::GlassesStatus(st));
+            }
+            ShellOutbound::ApplyHardwareSetting(setting) => {
+                apply_hardware_setting(setting, display);
+            }
+            ShellOutbound::RequestStockRollback => {
+                log_println!("[SHELL] Stock OS rollback confirmed -> resetting in 150ms");
+                Timer::after(Duration::from_millis(150)).await;
+                orange_boot::end_trial_and_rollback();
+            }
+        }
+    }
+}
+
+/// Render a single stereoscopic eye into `gpu`'s command buffer using [`Gc265Backend`].
+fn record_eye_commands(
+    gpu: &mut Gpu25DCanvas,
+    gfx: &mut GraphicsBuffers,
+    font_ref: Option<&TtfFont>,
+    font_data: Option<&FirmwareFontData>,
+    shell: &mut OrangeShell,
+    apps: &mut OrangeAppSet,
+    eye_sign: f32,
+) -> bool {
+    gpu.begin_frame(0.0, 0.0);
+    let gen_before = gfx.atlas.dirty_generation();
+    let had_overflow = gpu.record(|rec| {
+        let mut backend = Gc265Backend::new(
+            rec,
+            gfx.atlas,
+            gfx.atlas_bus_addr,
+            gfx.radial_mask_src,
+            gfx.edge_fade_src,
+        )
+        .with_optional_font(font_ref, font_data);
+        let mut painter = StereoPainter::new(&mut backend);
+        shell.render_eye(&mut painter, eye_sign, apps);
+        backend.had_overflow()
+    });
+    if gfx.atlas.dirty_generation() != gen_before {
+        // Ensure freshly rasterized DTCM A8 glyphs are globally visible on SysBus before GPU submit.
+        cortex_m::asm::dsb();
+    }
+    had_overflow
+}
+
+/// Render both stereoscopic eyes via GC265 GPU and present them over LCDC QSPI.
+#[allow(clippy::too_many_arguments)]
+async fn render_and_present_stereo_frame(
+    gpu: &mut Gpu25DCanvas,
+    display: &mut DisplayController,
+    fb_left: &mut orange_display::Gray4Canvas,
+    fb_right: &mut orange_display::Gray4Canvas,
+    gfx: &mut GraphicsBuffers,
+    font_ref: Option<&TtfFont>,
+    font_data: Option<&FirmwareFontData>,
+    shell: &mut OrangeShell,
+    apps: &mut OrangeAppSet,
+) -> Result<(GpuFrameStats, u32, bool), GpuError> {
+    // 1. Record & execute Left eye (+1.0) into fb_left.
+    let overflow_l = record_eye_commands(gpu, gfx, font_ref, font_data, shell, apps, 1.0);
+    let left_stats = gpu
+        .finish_eye_into_gray4_async(
+            0,
+            fb_left.as_bytes_mut(),
+            STRIDE,
+            MARGIN_LEFT_BYTES,
+            DitherMode::Round,
+        )
+        .await?;
+
+    // 2. Overlap Left eye QSPI scanout || Right eye (-1.0) GPU render (fast StereoTrack replay if valid).
+    let replayed = gpu.can_replay_right_eye() && !overflow_l;
+    let (scan_l_res, right_res) = if replayed {
+        join(
+            display.present_eye_async(Eye::Left, &*fb_left),
+            gpu.replay_right_eye_into_gray4_async(
+                fb_right.as_bytes_mut(),
+                STRIDE,
+                MARGIN_LEFT_BYTES,
+                DitherMode::Round,
+            ),
+        )
+        .await
+    } else {
+        let _ = record_eye_commands(gpu, gfx, font_ref, font_data, shell, apps, -1.0);
+        join(
+            display.present_eye_async(Eye::Left, &*fb_left),
+            gpu.finish_eye_into_gray4_async(
+                1,
+                fb_right.as_bytes_mut(),
+                STRIDE,
+                MARGIN_LEFT_BYTES,
+                DitherMode::Round,
+            ),
+        )
+        .await
+    };
+
+    if let Err(e) = scan_l_res {
+        log_println!("[DISP] left present error: {:?}", e);
+    }
+    let scan_l_us = display.last_scan_us();
+    let right_stats = right_res?;
+
+    // 3. Present Right eye cleanly over QSPI.
+    if let Err(e) = display.present_eye_async(Eye::Right, &*fb_right).await {
+        log_println!("[DISP] right present error: {:?}", e);
+    }
+    let scan_total_us = scan_l_us.saturating_add(display.last_scan_us());
+
+    let combined = GpuFrameStats {
+        draw_calls: left_stats.draw_calls.saturating_add(right_stats.draw_calls),
+        cmd_bytes: left_stats.cmd_bytes.saturating_add(right_stats.cmd_bytes),
+        build_us: left_stats.build_us.saturating_add(right_stats.build_us),
+        gpu_us: left_stats.gpu_us.saturating_add(right_stats.gpu_us),
+        pack_us: left_stats.pack_us.saturating_add(right_stats.pack_us),
+    };
+
+    Ok((combined, scan_total_us, replayed))
+}
+
 #[embassy_executor::task]
-async fn display_ui_task(nor_jedec_id: [u8; 3]) {
-    // Let watchdog_task and bluetooth_task bring up live BLE 0xB81D + 0xF3 first so even if
-    // real-silicon display init hits a hardware quirk, wireless diagnostics stay reachable.
+async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
+    // Let watchdog_task and bluetooth_task bring up live BLE 0xB81D + 0xF3 first.
     Timer::after(Duration::from_millis(500)).await;
     orange_boot::watchdog_feed();
 
@@ -891,283 +1334,325 @@ async fn display_ui_task(nor_jedec_id: [u8; 3]) {
             Timer::after(Duration::from_secs(10)).await;
         }
     };
-    let fb = take_stereo_buffers().expect("stereo buffers already taken");
 
-    // Bring up the BEST1700 Vivante GC265 2.5D Vector GPU now that Display PSC domain is active.
+    let fb = take_stereo_buffers().expect("stereo buffers already taken");
+    let mut gfx = init_graphics_buffers().expect("graphics buffers already taken");
+
     orange_boot::watchdog_feed();
     let mut gpu_opt = match Gpu25DCanvas::init() {
         Ok(gpu) => {
             let info = gpu.info();
             log_println!(
-                "[GPU] GC265 online | id=0x{:04X} rev=0x{:04X} cid=0x{:04X} | {}MHz | 2.5D subpixel L8->Gray4 (dot-free)",
+                "[GPU] GC265 online | id=0x{:04X} rev=0x{:04X} cid=0x{:04X} | {}MHz | Gc265Backend + A8 Atlas",
                 info.chip_id,
                 info.chip_rev,
                 info.cid,
                 info.freq_mhz
             );
-            update_hud(|s| {
+            update_diag(|s| {
                 s.gpu_hw = true;
                 s.gpu_chip_id = info.chip_id as u16;
-                s.gpu_freq_mhz = info.freq_mhz as u16;
             });
             Some(gpu)
         }
         Err(e) => {
-            log_println!("[GPU] init failed ({:?}) -> using CPU fallback", e);
+            log_println!("[GPU] init failed ({:?}) -> display UI idle", e);
             None
         }
     };
-    orange_boot::watchdog_feed();
-    let mut gpu_consec_errors: u8 = 0;
-    let mut gpu_first_frame_logged = false;
 
-    let mut last_brightness = display.brightness();
-    let mut left_primed = false;
-    let mut primed_state = snapshot_hud();
-    let mut primed_left_stats = orange_gpu::GpuFrameStats::default();
-    let mut fps_win_start_us = orange_hal::time::now_us();
-    let mut fps_win_frames: u32 = 0;
+    // Mount offline CJK TrueType font from SPI NAND `nand_font` (PSRAM or NAND-stream, safe ASCII fallback).
+    let mounted_font = mount_offline_font(nand_ok).await;
+    let font_ready = mounted_font.is_some();
+    let font_ref: Option<&TtfFont> = mounted_font.as_ref().map(|m| &m.ttf);
+    let font_data_ref: Option<&FirmwareFontData> = mounted_font.as_ref().map(|m| m.data);
+
+    // Construct OrangeAppSet + OrangeShell directly in static `.bss` storage (zero 16 KiB stack frames).
+    assert!(
+        OS_RUNTIME_TAKEN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok(),
+        "OS runtime already initialized"
+    );
+    let (apps, shell) = unsafe {
+        let apps = OrangeAppSet::init_in_place(&mut *OS_APPS_SLOT.0.get());
+        let shell_slot = &mut *OS_SHELL_SLOT.0.get();
+        let shell = shell_slot.write(OrangeShell::new_active(apps));
+        (apps, shell)
+    };
+
+    shell.system_mut().font_ready = font_ready;
+    update_diag(|s| s.font_ready = font_ready);
+
+    // Sync initial hardware display & IMU atomics from Shell defaults.
+    let init_settings = shell.settings_sync();
+    apply_hardware_setting(HardwareSetting::All(init_settings), &mut display);
+    if let Some(ref mf) = mounted_font {
+        log_println!(
+            "[OS] RayNeoOrange Shell active | app={:?} font='{}' ({}KiB {}) br={} dist={}",
+            shell.active_app(),
+            mf.name,
+            mf.size_bytes / 1024,
+            if mf.in_psram { "PSRAM" } else { "NAND" },
+            init_settings.brightness,
+            shell.system().distance_label()
+        );
+    } else {
+        log_println!(
+            "[OS] RayNeoOrange Shell active | app={:?} font=ASCII br={} dist={}",
+            shell.active_app(),
+            init_settings.brightness,
+            shell.system().distance_label()
+        );
+    }
 
     let (fb_left, fb_right) = (&mut fb.left, &mut fb.right);
+    let mut gpu_consec_errors: u8 = 0;
+    let mut first_frame_logged = false;
+    let mut first_idle_logged = false;
+    let mut phone_clock_synced = false;
+    let mut pending_event: Option<OsEvent> = None;
+    let mut last_tick_us = orange_hal::time::now_us();
+    let mut fps_win_start_us = last_tick_us;
+    let mut fps_win_frames: u32 = 0;
 
     loop {
+        // 0. Fast Rust BLE OTA pause guard: give BLE 100% CPU & bus bandwidth during transfer.
         if FAST_OTA_ACTIVE.load(Ordering::Relaxed) {
-            // Pause QSPI display scanouts while Fast Rust BLE OTA is receiving chunks so BLE gets 100% CPU.
-            left_primed = false;
             if let Some(ref mut gpu) = gpu_opt {
                 gpu.sleep();
             }
             display.end_streaming();
             Timer::after(Duration::from_millis(100)).await;
+            last_tick_us = orange_hal::time::now_us();
             continue;
         }
 
-        let target_brightness = BRIGHTNESS_LEVEL.load(Ordering::Relaxed) as u8;
-        if target_brightness != last_brightness {
-            display.set_brightness(target_brightness);
-            last_brightness = target_brightness;
+        // 1. Drain wakeup event + all queued OS events into OrangeShell & apps.
+        if let Some(ev) = pending_event.take() {
+            apply_os_event(ev, shell, apps, &mut phone_clock_synced);
+        }
+        while let Ok(ev) = OS_EVENT_CH.try_receive() {
+            apply_os_event(ev, shell, apps, &mut phone_clock_synced);
         }
 
-        if let Some(ref mut gpu) = gpu_opt {
-            display.begin_streaming();
+        // 2. Advance shell timers, springs, transitions, and active app.
+        let now_us = orange_hal::time::now_us();
+        let dt_s = ((now_us.wrapping_sub(last_tick_us) as f32) * 1e-6).clamp(0.0, 0.30);
+        last_tick_us = now_us;
+        shell.tick(dt_s, apps);
 
-            // Prime Left eye once on startup or after Fast OTA / GPU error recovery.
-            if !left_primed {
-                primed_state = snapshot_hud();
-                display.set_distance(primed_state.distance_mode);
-                match render_hud_eye_gpu_async(
-                    gpu,
-                    fb_left.as_bytes_mut(),
-                    &primed_state,
-                    1.0,
-                    DitherMode::Round,
-                )
-                .await
-                {
-                    Ok(ls) => {
-                        primed_left_stats = ls;
-                    }
-                    Err(e) => {
-                        gpu_consec_errors = gpu_consec_errors.saturating_add(1);
-                        log_println!("[GPU] left prime error ({:?}) -> CPU fallback", e);
+        // 3. Dispatch outbound hardware settings, BLE pushes, and stock rollback requests.
+        dispatch_shell_outbound(shell, &mut display).await;
+
+        // 4. Sync power-gating atomics & diagnostics telemetry.
+        let should_power = shell.should_power_display();
+        let active_app = shell.active_app();
+        let pwr_state = shell.power_state();
+        let need_motion = should_power
+            && pwr_state == PowerState::Active
+            && (shell.quick_panel().is_open() || {
+                let caps = apps.capabilities(active_app);
+                caps.imu_pointer || caps.uses_imu_spatial
+            });
+
+        SCREEN_ACTIVE_ATOMIC.store(should_power, Ordering::Relaxed);
+        IMU_NEED_MOTION_ATOMIC.store(need_motion, Ordering::Relaxed);
+        update_diag(|s| {
+            s.active_app = active_app.as_u8();
+            s.power_state = match pwr_state {
+                PowerState::Off => 0,
+                PowerState::Glance => 1,
+                PowerState::Active => 2,
+            };
+        });
+
+        // 5. Display Power-Off State: cut micro-LED rails & block with ZERO wakeups until input!
+        if !should_power {
+            if let Some(ref mut gpu) = gpu_opt {
+                gpu.sleep();
+            }
+            display.end_streaming();
+            if display.is_powered() {
+                log_println!("[DISP] sleep -> panel power_off");
+                display.power_off();
+            }
+            fps_win_frames = 0;
+            fps_win_start_us = now_us;
+            shell.system_mut().fps_x10 = 0;
+            update_diag(|s| {
+                s.fps_x10 = 0;
+                s.frame_total_us = 0;
+            });
+
+            let wake_ev = OS_EVENT_CH.receive().await;
+            pending_event = Some(wake_ev);
+            last_tick_us = orange_hal::time::now_us();
+            continue;
+        }
+
+        // 6. Display Power-On Recovery when waking from Off -> Glance/Active.
+        if !display.is_powered() {
+            orange_boot::watchdog_feed();
+            match display.power_on() {
+                Ok(()) => {
+                    display.set_brightness(shell.system().brightness);
+                    display.set_distance(distance_preset_from_u8(shell.system().distance_preset));
+                    if let Some(ref mut gpu) = gpu_opt {
                         gpu.invalidate_tile_history();
-                        gpu.sleep();
-                        display.end_streaming();
-                        if gpu_consec_errors >= 3 {
-                            log_println!("[GPU] disabling HW GPU after 3 consecutive errors");
-                            gpu_opt = None;
-                            update_hud(|s| {
-                                s.gpu_hw = false;
-                                s.gpu_last_us = 0;
-                                s.gpu_last_pack_us = 0;
-                                s.gpu_last_draws = 0;
-                            });
-                        }
-                        continue;
                     }
+                    log_println!(
+                        "[DISP] wake -> panel power_on (br={} dist={})",
+                        shell.system().brightness,
+                        shell.system().distance_label()
+                    );
+                }
+                Err(e) => {
+                    log_println!("[DISP] wake power_on error: {:?}", e);
+                    Timer::after(Duration::from_millis(250)).await;
+                    continue;
                 }
             }
+        }
 
-            // Half A (OVERLAPPED): LCDC DMA scans Left eye (fb_left) || GC265 GPU + SWAR Pack renders Right eye (fb_right)
-            display.set_distance(primed_state.distance_mode);
-            let (scan_l_res, render_r_res) = join(
-                display.present_eye_async(Eye::Left, &*fb_left),
-                render_hud_eye_gpu_async(
-                    gpu,
-                    fb_right.as_bytes_mut(),
-                    &primed_state,
-                    -1.0,
-                    DitherMode::Round,
-                ),
-            )
-            .await;
-            if let Err(e) = scan_l_res {
-                log_println!("[DISP] left present error: {:?}", e);
+        // 7. True Dirty-Driven Zero-Redraw Gate: sleep GPU & QSPI clocks whenever scene is static!
+        if !shell.needs_render(apps) {
+            if let Some(ref mut gpu) = gpu_opt {
+                gpu.sleep();
             }
-            let scan_l_us = display.last_scan_us();
+            display.end_streaming();
+            if first_frame_logged && !first_idle_logged {
+                first_idle_logged = true;
+                log_println!("[DISP] static scene -> GPU & QSPI clock-gated (zero redraw)");
+            }
+            if now_us.wrapping_sub(fps_win_start_us) >= 500_000 {
+                fps_win_frames = 0;
+                fps_win_start_us = now_us;
+                shell.system_mut().fps_x10 = 0;
+                update_diag(|s| s.fps_x10 = 0);
+            }
+            let sleep_ms = shell.recommended_sleep_ms().max(16) as u64;
+            if let Either::First(ev) =
+                select(OS_EVENT_CH.receive(), Timer::after(Duration::from_millis(sleep_ms))).await
+            {
+                pending_event = Some(ev);
+            }
+            continue;
+        }
 
-            let right_stats = match render_r_res {
-                Ok(rs) => {
+        // 8. Active Stereoscopic Render via Gc265Backend + GC265 GPU + LCDC QSPI!
+        let frame_start_us = orange_hal::time::now_us();
+        if let Some(ref mut gpu) = gpu_opt {
+            display.begin_streaming();
+            match render_and_present_stereo_frame(
+                gpu,
+                &mut display,
+                fb_left,
+                fb_right,
+                &mut gfx,
+                font_ref,
+                font_data_ref,
+                shell,
+                apps,
+            )
+            .await
+            {
+                Ok((stats, scan_us, replayed)) => {
                     gpu_consec_errors = 0;
-                    let total_build_us = primed_left_stats.build_us.saturating_add(rs.build_us);
-                    let total_gpu_us = primed_left_stats.gpu_us.saturating_add(rs.gpu_us);
-                    let total_pack_us = primed_left_stats.pack_us.saturating_add(rs.pack_us);
-                    let total_draws = primed_left_stats.draw_calls.saturating_add(rs.draw_calls);
-                    update_hud(|s| {
-                        s.gpu_last_build_us = total_build_us;
-                        s.gpu_last_us = total_gpu_us;
-                        s.gpu_last_pack_us = total_pack_us;
-                        s.gpu_last_draws = total_draws;
+                    shell.finish_frame(apps);
+
+                    update_diag(|s| {
+                        s.gpu_last_build_us = stats.build_us;
+                        s.gpu_last_us = stats.gpu_us;
+                        s.gpu_last_pack_us = stats.pack_us;
+                        s.disp_last_scan_us = scan_us;
+                        s.gpu_last_draws = stats.draw_calls;
                     });
-                    if !gpu_first_frame_logged {
-                        gpu_first_frame_logged = true;
+
+                    if !first_frame_logged {
+                        first_frame_logged = true;
                         log_println!(
-                            "[DISP] first stereo frame rendered via GC265 GPU (draws={} build={}us gpu={}us pack={}us)",
-                            total_draws,
-                            total_build_us,
-                            total_gpu_us,
-                            total_pack_us
+                            "[DISP] first stereo frame rendered via Gc265Backend (draws={} build={}us gpu={}us pack={}us scan={}us replay={})",
+                            stats.draw_calls,
+                            stats.build_us,
+                            stats.gpu_us,
+                            stats.pack_us,
+                            scan_us,
+                            replayed
                         );
                     }
-                    rs
+
+                    let fc = display.frame_count();
+                    if fc == 1 {
+                        orange_boot::set_boot_stage(31);
+                        log_println!("[DISP] first stereo frame scanned out (1080x220 Gray4)");
+                    } else if fc == 2 {
+                        orange_boot::set_boot_stage(32);
+                    }
+
+                    // Rolling 500 ms FPS telemetry meter.
+                    fps_win_frames = fps_win_frames.saturating_add(1);
+                    let end_us = orange_hal::time::now_us();
+                    let elapsed_us = end_us.wrapping_sub(fps_win_start_us);
+                    if elapsed_us >= 500_000 {
+                        let fps_x10 = ((fps_win_frames as u64)
+                            .saturating_mul(10_000_000)
+                            / elapsed_us.max(1))
+                        .min(9999) as u16;
+                        let avg_frame_us = (elapsed_us / (fps_win_frames.max(1) as u64)) as u32;
+                        shell.system_mut().fps_x10 = fps_x10;
+                        update_diag(|s| {
+                            s.fps_x10 = fps_x10;
+                            s.frame_total_us = avg_frame_us;
+                        });
+                        fps_win_start_us = end_us;
+                        fps_win_frames = 0;
+                    }
+
+                    // Pace active animations (~60 Hz) / continuous apps (~30 Hz) while staying
+                    // instantaneously interruptible by incoming OS events.
+                    let target_ms = shell.recommended_sleep_ms() as u64;
+                    let frame_ms = end_us.wrapping_sub(frame_start_us) / 1_000;
+                    if target_ms > frame_ms && target_ms <= 50 {
+                        if let Either::First(ev) = select(
+                            OS_EVENT_CH.receive(),
+                            Timer::after(Duration::from_millis(target_ms - frame_ms)),
+                        )
+                        .await
+                        {
+                            pending_event = Some(ev);
+                        }
+                    } else {
+                        yield_now().await;
+                    }
                 }
                 Err(e) => {
                     gpu_consec_errors = gpu_consec_errors.saturating_add(1);
-                    left_primed = false;
-                    log_println!("[GPU] right frame error ({:?}) -> recovering", e);
+                    log_println!("[GPU] stereo frame error ({:?}) -> recovering", e);
                     gpu.invalidate_tile_history();
                     gpu.sleep();
                     display.end_streaming();
                     if gpu_consec_errors >= 3 {
                         log_println!("[GPU] disabling HW GPU after 3 consecutive errors");
                         gpu_opt = None;
-                        update_hud(|s| {
+                        update_diag(|s| {
                             s.gpu_hw = false;
                             s.gpu_last_us = 0;
                             s.gpu_last_pack_us = 0;
                             s.gpu_last_draws = 0;
                         });
                     }
-                    continue;
-                }
-            };
-            let _ = right_stats;
-
-            yield_now().await;
-
-            // If Fast OTA or brightness change is pending, finish Right eye scanout cleanly without overlapping next Left.
-            let pending_pause = FAST_OTA_ACTIVE.load(Ordering::Relaxed)
-                || (BRIGHTNESS_LEVEL.load(Ordering::Relaxed) as u8 != last_brightness);
-            if pending_pause {
-                if let Err(e) = display.present_eye_async(Eye::Right, &*fb_right).await {
-                    log_println!("[DISP] right present error: {:?}", e);
-                }
-                left_primed = false;
-            } else {
-                // Half B (OVERLAPPED): LCDC DMA scans Right eye (fb_right) || GC265 GPU + SWAR Pack renders NEXT frame Left eye (fb_left)
-                let next_state = snapshot_hud();
-                let (scan_r_res, render_next_l_res) = join(
-                    display.present_eye_async(Eye::Right, &*fb_right),
-                    render_hud_eye_gpu_async(
-                        gpu,
-                        fb_left.as_bytes_mut(),
-                        &next_state,
-                        1.0,
-                        DitherMode::Round,
-                    ),
-                )
-                .await;
-                if let Err(e) = scan_r_res {
-                    log_println!("[DISP] right present error: {:?}", e);
-                }
-                let scan_total_us = scan_l_us.saturating_add(display.last_scan_us());
-                update_hud(|s| {
-                    s.disp_last_scan_us = scan_total_us;
-                });
-                match render_next_l_res {
-                    Ok(next_ls) => {
-                        primed_state = next_state;
-                        primed_left_stats = next_ls;
-                        left_primed = true;
-                    }
-                    Err(e) => {
-                        gpu_consec_errors = gpu_consec_errors.saturating_add(1);
-                        left_primed = false;
-                        log_println!("[GPU] next-left frame error ({:?}) -> recovering", e);
-                        gpu.invalidate_tile_history();
-                        gpu.sleep();
-                        display.end_streaming();
-                        if gpu_consec_errors >= 3 {
-                            log_println!("[GPU] disabling HW GPU after 3 consecutive errors");
-                            gpu_opt = None;
-                            update_hud(|s| {
-                                s.gpu_hw = false;
-                                s.gpu_last_us = 0;
-                                s.gpu_last_pack_us = 0;
-                                s.gpu_last_draws = 0;
-                            });
-                        }
-                    }
                 }
             }
-
-            let fc = display.frame_count();
-            if fc == 1 {
-                orange_boot::set_boot_stage(31);
-                log_println!("[DISP] first stereo frame scanned out (1080x220 Gray4)");
-            } else if fc == 2 {
-                orange_boot::set_boot_stage(32);
-            }
-
-            // Rolling 500 ms hardware FPS meter (exact 6 MHz CMU crystal timestamp).
-            fps_win_frames = fps_win_frames.saturating_add(1);
-            let now_us = orange_hal::time::now_us();
-            let elapsed_us = now_us.wrapping_sub(fps_win_start_us);
-            if elapsed_us >= 500_000 {
-                let fps_x10 = ((fps_win_frames as u64)
-                    .saturating_mul(10_000_000)
-                    / elapsed_us.max(1))
-                .min(9999) as u16;
-                let avg_frame_us = (elapsed_us / (fps_win_frames.max(1) as u64)) as u32;
-                update_hud(|s| {
-                    s.fps_x10 = fps_x10;
-                    s.frame_total_us = avg_frame_us;
-                });
-                fps_win_start_us = now_us;
-                fps_win_frames = 0;
-            }
-
-            yield_now().await;
         } else {
-            // CPU software fallback path
-            let state = snapshot_hud();
-            display.set_distance(state.distance_mode);
-            orange_ui::render_hud(fb_left, fb_right, &state);
-            if let Err(e) = display.present_async(&*fb_left, &*fb_right).await {
-                log_println!("[DISP] present error: {:?}", e);
-            } else if display.frame_count() == 1 {
-                orange_boot::set_boot_stage(31);
-                log_println!("[DISP] first stereo frame scanned out (1080x220 Gray4)");
-            } else if display.frame_count() == 2 {
-                orange_boot::set_boot_stage(32);
+            // Hardware GPU unavailable; finish logical frame and sleep cleanly.
+            shell.finish_frame(apps);
+            let sleep_ms = shell.recommended_sleep_ms().max(33) as u64;
+            if let Either::First(ev) =
+                select(OS_EVENT_CH.receive(), Timer::after(Duration::from_millis(sleep_ms))).await
+            {
+                pending_event = Some(ev);
             }
-            fps_win_frames = fps_win_frames.saturating_add(1);
-            let now_us = orange_hal::time::now_us();
-            let elapsed_us = now_us.wrapping_sub(fps_win_start_us);
-            if elapsed_us >= 500_000 {
-                let fps_x10 = ((fps_win_frames as u64)
-                    .saturating_mul(10_000_000)
-                    / elapsed_us.max(1))
-                .min(9999) as u16;
-                let avg_frame_us = (elapsed_us / (fps_win_frames.max(1) as u64)) as u32;
-                update_hud(|s| {
-                    s.fps_x10 = fps_x10;
-                    s.frame_total_us = avg_frame_us;
-                });
-                fps_win_start_us = now_us;
-                fps_win_frames = 0;
-            }
-            let _ = select(UI_DIRTY.wait(), Timer::after(Duration::from_millis(33))).await;
         }
     }
 }
@@ -1181,7 +1666,8 @@ pub extern "C" fn orange_main() -> ! {
 
     let analog = orange_boot::last_analog_report();
     log_println!(
-        "[SAFETY] mpu={} ({} regs) | trial={:?} | analog={} | bt_blob={}",
+        "[SAFETY] os={} | mpu={} ({} regs) | trial={:?} | analog={} | bt_blob={}",
+        ORANGE_OS_VERSION,
         orange_boot::mpu::is_enabled(),
         orange_boot::mpu::region_count(),
         orange_boot::trial_state(),
@@ -1189,7 +1675,7 @@ pub extern "C" fn orange_main() -> ! {
         orange_bt::has_embedded_radio_blob()
     );
 
-    // 1. Read-only storage & safety audit (NOR, 1.0.8.13 layout, OTAV, Factory)
+    // 1. Read-only storage & safety audit (NOR, SPI NAND bring-up, OTAV, Factory)
     let storage = orange_storage::audit_storage();
     storage.log_report();
     orange_boot::record_flight_slot(
@@ -1209,7 +1695,7 @@ pub extern "C" fn orange_main() -> ! {
         executor.run(|spawner: Spawner| {
             spawner.spawn(watchdog_task().unwrap());
             spawner.spawn(bluetooth_task().unwrap());
-            spawner.spawn(display_ui_task(storage.nor_jedec_id).unwrap());
+            spawner.spawn(display_ui_task(storage.nor_jedec_id, storage.nand_ok()).unwrap());
             spawner.spawn(imu_task().unwrap());
             spawner.spawn(sensors_task().unwrap());
         });
