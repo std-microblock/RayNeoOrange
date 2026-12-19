@@ -275,8 +275,15 @@ pub fn read_boot2_slot() -> Boot2Slot {
 /// Logs the transition, cuts panel power, sets `AON_SW_BOOTMODE` recovery bits,
 /// preserves RAM banks, and resets the BEST1700 SoC into BOOT2 recovery (`soc_reset(true)`).
 pub fn request_safe_rollback() -> ! {
-    orange_hal::log_println!("[OTAV] Safe rollback requested -> entering BOOT2 recovery");
-    orange_boot::soc_reset(true)
+    #[cfg(target_arch = "arm")]
+    {
+        orange_hal::log_println!("[OTAV] Safe rollback requested -> entering BOOT2 recovery");
+        orange_boot::soc_reset(true)
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        unreachable!("request_safe_rollback is only supported on BEST1700 ARM hardware")
+    }
 }
 
 /// Rescue-only helper: rewrite the `ota_flag` sector (`0x188000`) with `OTAV` magic and a

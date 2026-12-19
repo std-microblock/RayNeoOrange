@@ -6,7 +6,12 @@ license.workspace = true
 
 [dependencies]
 orange-pac.workspace = true
-orange-hal.workspace = true
-orange-boot.workspace = true
 critical-section.workspace = true
 heapless.workspace = true
+
+[target.'cfg(target_arch = "arm")'.dependencies]
+orange-hal.workspace = true
+orange-boot.workspace = true
+
+[target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
+critical-section = { version = "1.2.0", features = ["std"] }

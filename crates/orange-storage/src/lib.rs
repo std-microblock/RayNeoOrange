@@ -1,4 +1,4 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 //! Storage & recovery safety subsystem for RayNeoOrange OS on BEST1700 / RayNeo iO.
 //!
 //! Architecture:
@@ -6,25 +6,31 @@
 //!   plus hardwired protection of `BL`, `ota_b`/`ota`, `factory`, `nand_map`, `nand_ota`, `nand_spare`.
 //! - [`nor`]: 16 MiB AP SPI NOR controller (`0x4019_0000`) with dual-chip support, uncached reader
 //!   (`0x3000_0000`), and full 12-partition BEST1700 table.
-//! - [`nand`]: 128 MiB SPI NAND controller (`0x4019_8000`) with `0x13` + `0x03` page reads and
-//!   7-partition layout.
+//! - [`nand`]: 128 MiB SPI NAND controller (`0x4019_8000`) with real-silicon bring-up, `0x13` + `0x03`
+//!   page reads, and 7-partition layout.
+//! - [`bbt`]: Block 0 `nand_map` bad-block table loader with identity-mapping fallback.
+//! - [`lfs_ro`]: Pure-Rust `no_std` Read-Only LittleFS v2 filesystem reader (inline & CTZ skip-list).
 //! - [`otav`]: BOOT2 `OTAV` validation block (`0x3018_8000`), `ota_info` slot reader (`0x3018_0000`),
 //!   and zero-write `request_safe_rollback()`.
 //! - [`factory`]: Read-only V2 factory calibration parser (`0x30FF_C000` / backup `0x30FF_E000`)
 //!   with IEEE CRC-32 validation.
 
+pub mod bbt;
 pub mod factory;
 pub mod guard;
+pub mod lfs_ro;
 pub mod nand;
 pub mod nor;
 pub mod otav;
 
+pub use bbt::{BbtPartition, NandBbt};
 pub use factory::{FactoryIdentity, read_factory_identity};
 pub use guard::{
     AP_PARTITION_START, AP_UNIVERSAL_MAX_SIZE, AP_UNIVERSAL_SAFE_END, FlashMode, ReadOnly,
     RescueWritable, StorageError, current_ap_image_end_offset, current_ap_image_size_bytes,
     is_ap_image_size_safe, is_ap_only_ota_safe, unlock_rescue_writes,
 };
+pub use lfs_ro::{LfsFile, LfsFileStorage, LfsVolume, NandBlockReader, NandPartitionReader};
 pub use nand::{NAND_PARTITIONS, NandFlash, NandPartition};
 pub use nor::{
     NOR_PARTITIONS, NOR_PARTITIONS_108, NorFlash, NorLayout, NorPartition, decode_nor_layout,
@@ -78,6 +84,7 @@ impl StorageSummary {
     }
 
     /// Emit a structured single-pass diagnostic summary over UART0 / persistent RAM log.
+    #[cfg(target_arch = "arm")]
     pub fn log_report(&self) {
         orange_hal::log_println!(
             "[STOR] NOR ID={:02X} {:02X} {:02X} dual={} layout={} ap_magic=0x{:08X} ap_ota_safe={} | NAND ID={:02X} {:02X} {:02X} ({} MiB)",
@@ -127,14 +134,9 @@ pub fn audit_storage() -> StorageSummary {
     let nor_jedec_id = nor.probe_jedec_id();
     let nor_layout = nor::detect_nor_layout();
     let ap_boot_magic = nor.ap_boot_magic();
-    // On real BES1700 silicon at BOOT2 handoff (CMU+0x60 != 0), SPI NAND controller (0x4019_8000)
-    // is clock-gated / held in reset; touching 0x4019_800C without enabling NAND CMU clocks stalls
-    // the AHB bus. Keep Renode probing intact while avoiding an unclocked bus stall on silicon.
-    let nand_jedec_id = if unsafe { orange_pac::read32(orange_pac::base::CMU + 0x060) } == 0 {
-        nand.probe_jedec_id()
-    } else {
-        [0, 0, 0]
-    };
+    // Bring up FLASH2 clocks/pads + NAND controller and probe JEDEC ID (bounded timeout,
+    // never stalls bus or hangs boot on either real BEST1700 silicon or Renode).
+    let nand_jedec_id = nand.init_controller().unwrap_or([0, 0, 0]);
     let boot2_slot = otav::read_boot2_slot();
     let otav_block = otav::read_validation_block();
     let factory_id = factory::read_factory_identity();

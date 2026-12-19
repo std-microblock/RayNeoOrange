@@ -78,6 +78,14 @@ pub enum StorageError {
     DeviceFault,
     /// Post-program readback did not match the requested payload.
     VerifyFailed,
+    /// Invalid or unsupported filesystem / metadata format (e.g. bad superblock or corrupt table).
+    InvalidFormat,
+    /// Metadata or record CRC checksum validation failed.
+    CrcMismatch,
+    /// Requested file or directory entry was not found.
+    NotFound,
+    /// Target path resolved to a directory where a regular file was expected.
+    IsDirectory,
 }
 
 /// Hardwired write-protected NOR byte ranges `[start, end)`.

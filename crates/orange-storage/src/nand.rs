@@ -23,7 +23,11 @@ const REG_CONFIG: u32 = 0x04;
 const REG_TX_FIFO: u32 = 0x08;
 const REG_STATUS: u32 = 0x0C;
 const REG_RX_FIFO: u32 = 0x10;
+const REG_TIMING: u32 = 0x14;
 const REG_FIFO_CLR: u32 = 0x18;
+const REG_DMACTRL: u32 = 0x1C;
+const REG_BUS_CFG: u32 = 0x34;
+const REG_ADDR_CFG: u32 = 0x44;
 
 const STATUS_BUSY: u32 = 1 << 0;
 const STATUS_RX_EMPTY: u32 = 1 << 3;
@@ -40,7 +44,7 @@ const CMD_EXT_COUNT_SHIFT: u32 = 13;
 const FIFO_CLR_RX: u32 = 1 << 0;
 const FIFO_CLR_TX: u32 = 1 << 1;
 
-// SPI NAND opcodes (matching `BesNandController.cs`)
+// SPI NAND opcodes (matching `BesNandController.cs` & GigaDevice GD5F1GQ5x)
 const OP_WREN: u8 = 0x06;
 const OP_RDID: u8 = 0x9F;
 const OP_GET_FEATURE: u8 = 0x0F;
@@ -49,6 +53,7 @@ const OP_READ_CACHE: u8 = 0x03;
 const OP_PROGRAM_LOAD: u8 = 0x02;
 const OP_PROGRAM_EXEC: u8 = 0x10;
 const OP_BLOCK_ERASE: u8 = 0xD8;
+const OP_RESET: u8 = 0xFF;
 
 // SPI NAND feature register addresses
 pub const FEATURE_PROTECT: u8 = 0xA0;
@@ -324,38 +329,110 @@ impl<M: FlashMode> NandFlash<M> {
         NAND_PARTITIONS.iter().find(|p| p.name == name)
     }
 
-    /// Probe the 3-byte SPI NAND JEDEC ID (`cmd 0x9F`) via `0x4019_8000`.
+    /// Initialize BEST1700 FLASH2 hardware clocks/pads, configure the SPI NAND controller
+    /// registers (`0x4019_8000`), reset the NAND chip (`0xFF`), and probe its 3-byte JEDEC ID.
+    ///
+    /// Safe on both real BEST1700 silicon and Renode (`BesNandController`). Never hangs on
+    /// timeout; returns `Err(StorageError::Timeout)` if the controller or chip fails to respond.
+    pub fn init_controller(&self) -> Result<[u8; 3], StorageError> {
+        #[cfg(target_arch = "arm")]
+        orange_hal::silicon::enable_nand_hardware();
+
+        critical_section::with(|_| unsafe {
+            // +0x1C (DMACTRL): select NAND mode (bit 0), clear DMA bits [2:1], RX thr=4, TX thr=8
+            let dma = read32(base::NAND_CTRL + REG_DMACTRL);
+            write32(
+                base::NAND_CTRL + REG_DMACTRL,
+                (dma & !0x3FFF) | 0x0001 | (4 << 4) | (8 << 9),
+            );
+            // +0x34: clear bits [21:18]
+            let bus_cfg = read32(base::NAND_CTRL + REG_BUS_CFG);
+            write32(base::NAND_CTRL + REG_BUS_CFG, bus_cfg & !(0xF << 18));
+            // +0x14 (TIMING): divider [23:16]=8, samdly [15:12]=4, clear quad/dual bits [5:4]
+            let timing = read32(base::NAND_CTRL + REG_TIMING);
+            write32(
+                base::NAND_CTRL + REG_TIMING,
+                (timing & !((0xFF << 16) | (0xF << 12) | (0x3 << 4)))
+                    | (8 << 16)
+                    | (4 << 12),
+            );
+            // +0x18: clear RX & TX FIFOs
+            write32(base::NAND_CTRL + REG_FIFO_CLR, FIFO_CLR_RX | FIFO_CLR_TX);
+        });
+
+        // Send SPI NAND Reset (0xFF, EXT_CMD TX_LEN=0), wait idle, settle 500 us, clear EXT_CMD
+        let saved_cfg = critical_section::with(|_| -> Result<u32, StorageError> {
+            wait_ctrl_idle()?;
+            let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
+            unsafe {
+                let ext_cfg = (cfg & !(CONFIG_COUNT_MASK << CONFIG_COUNT_SHIFT)) | CONFIG_EXT_CMD;
+                write32(base::NAND_CTRL + REG_CONFIG, ext_cfg);
+                write32(base::NAND_CTRL + REG_CMD, OP_RESET as u32);
+            }
+            wait_ctrl_idle()?;
+            Ok(cfg)
+        })?;
+
+        #[cfg(target_arch = "arm")]
+        orange_hal::time::delay_us(500);
+
+        critical_section::with(|_| unsafe {
+            write32(base::NAND_CTRL + REG_CONFIG, saved_cfg & !CONFIG_EXT_CMD);
+            // +0x44 = 0x04 (2-byte column address mode)
+            write32(base::NAND_CTRL + REG_ADDR_CFG, 0x04);
+        });
+
+        self.probe_jedec_id_checked()
+    }
+
+    /// Probe the 3-byte SPI NAND JEDEC ID (`cmd 0x9F` + 1 dummy byte `0x00`) via `0x4019_8000`,
+    /// returning `Err(StorageError::Timeout)` if the controller fails to respond.
     ///
     /// Expected result on RayNeo iO: `[0xC8, 0x81, 0xC8]`.
-    pub fn probe_jedec_id(&self) -> [u8; 3] {
+    pub fn probe_jedec_id_checked(&self) -> Result<[u8; 3], StorageError> {
         critical_section::with(|_| {
-            let mut id = [0u8; 3];
-            if wait_ctrl_idle().is_err() {
-                return id;
-            }
+            wait_ctrl_idle()?;
             let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
             unsafe {
                 write32(base::NAND_CTRL + REG_FIFO_CLR, FIFO_CLR_RX | FIFO_CLR_TX);
-                // EXT_CMD (bit 0 = 1): REG_CONFIG[24:12] is TX_LEN (0 for 0x9F RDID).
-                let ext_cfg =
-                    (cfg & !(CONFIG_COUNT_MASK << CONFIG_COUNT_SHIFT)) | CONFIG_EXT_CMD;
+            }
+            // GigaDevice SPI NAND 0x9F RDID requires 1 dummy address byte (0x00) before the 3 ID bytes.
+            write_tx_byte(0x00)?;
+            unsafe {
+                // EXT_CMD (bit 0 = 1): REG_CONFIG[24:12] is TX_LEN = 1 (the 0x00 dummy byte).
+                let ext_cfg = (cfg & !(CONFIG_COUNT_MASK << CONFIG_COUNT_SHIFT))
+                    | (1u32 << CONFIG_COUNT_SHIFT)
+                    | CONFIG_EXT_CMD;
                 write32(base::NAND_CTRL + REG_CONFIG, ext_cfg);
                 write32(
                     base::NAND_CTRL + REG_CMD,
                     (OP_RDID as u32) | CMD_EXT_RX_EN | (3u32 << CMD_EXT_COUNT_SHIFT),
                 );
             }
+            let mut id = [0u8; 3];
+            let mut res = Ok(());
             for slot in &mut id {
-                if let Ok(b) = read_rx_byte() {
-                    *slot = b;
+                match read_rx_byte() {
+                    Ok(b) => *slot = b,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
                 }
             }
-            let _ = wait_ctrl_idle();
+            let idle = wait_ctrl_idle();
             unsafe {
                 write32(base::NAND_CTRL + REG_CONFIG, cfg & !CONFIG_EXT_CMD);
             }
-            id
+            res.and(idle).map(|()| id)
         })
+    }
+
+    /// Probe the 3-byte SPI NAND JEDEC ID (`cmd 0x9F`) via `0x4019_8000`.
+    ///
+    /// Expected result on RayNeo iO: `[0xC8, 0x81, 0xC8]`. Returns `[0, 0, 0]` on timeout.
+    pub fn probe_jedec_id(&self) -> [u8; 3] {
+        self.probe_jedec_id_checked().unwrap_or([0u8; 3])
     }
 
     /// Read one SPI NAND feature register (`0x0F`, e.g. `FEATURE_STATUS = 0xC0`).
@@ -406,6 +483,7 @@ impl NandFlash<RescueWritable> {
         let first_page = block_idx * PAGES_PER_BLOCK;
         guard::check_nand_write_pages(first_page, PAGES_PER_BLOCK)?;
 
+        #[cfg(target_arch = "arm")]
         orange_boot::watchdog_feed();
         let res = critical_section::with(|_| {
             wait_ctrl_idle()?;
@@ -431,6 +509,7 @@ impl NandFlash<RescueWritable> {
             }
             Ok(())
         });
+        #[cfg(target_arch = "arm")]
         orange_boot::watchdog_feed();
         res
     }
@@ -446,6 +525,7 @@ impl NandFlash<RescueWritable> {
     ) -> Result<(), StorageError> {
         guard::check_nand_write_pages(page_idx, 1)?;
 
+        #[cfg(target_arch = "arm")]
         orange_boot::watchdog_feed();
         let res = critical_section::with(|_| {
             wait_ctrl_idle()?;
@@ -487,6 +567,7 @@ impl NandFlash<RescueWritable> {
             }
             Ok(())
         });
+        #[cfg(target_arch = "arm")]
         orange_boot::watchdog_feed();
         res
     }

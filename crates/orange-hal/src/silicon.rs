@@ -19,6 +19,8 @@ use crate::time;
 // ============================================================================
 
 // CMU (0x4000_0000) extra offsets beyond orange_pac::cmu
+const CMU_FLASH_CLK_SET: u32 = 0x060;
+const CMU_FLASH_CLK_CLR: u32 = 0x064;
 const CMU_GPU_CLK_CFG: u32 = 0x070;
 const CMU_PERIPH_CLK_CFG: u32 = 0x074;
 const CMU_SPI_CLK_CFG: u32 = 0x0A8;
@@ -54,11 +56,18 @@ const DISP_BUS_0E_USER_GPU: u8 = 1 << 1;
 const PLL1_USER_GPU: u8 = 4;
 const PLL1_USER_DISPLAY: u8 = 6;
 
+// FLASH2 / SPI NAND CMU masks
+const HCLK_FLASH2_MASK: u32 = 0x2000_0000;
+const OCLK_FLASH2_MASK: u32 = 0x0020_0000;
+const FLASH2_CLK_24M_CLR_MASK: u32 = 0x08F8_0000;
+
 // AON_CMU (0x4008_0000) offsets
 const AON_CLK_EN: u32 = 0x004;
 const AON_CLK_DIS: u32 = 0x008;
 const AON_LOCK_IOMUX: u32 = 0x100;
 const AON_LOCK_RF_SPI: u32 = 0x108;
+const AON_FLASH2_CFG: u32 = 0x154;
+const AON_FLASH2_EN_BIT: u32 = 0x0080_0000;
 const AON_CLK_DCDC_BIT: u32 = 1 << 9;
 
 // PSC / PIN_ROUTER (0x4008_5000) Display Power Domain
@@ -88,7 +97,8 @@ const SCB_DCCMVAC: u32 = 0xE000_EF68;
 
 // Board pins used by silicon bring-up
 const PIN_BOARD_ID_EN: u8 = 0x4F;
-const BOARD_I2C2_RAIL_PINS: [u8; 3] = [0x1A, 0x1B, 0x0D];
+const BOARD_RAIL_PINS: [u8; 2] = [0x1A, 0x1B];
+const BOARD_PRE_NAND_RAIL_PIN: u8 = 0x0D;
 const DISP_QSPI_LEFT_START: u8 = 0x31;
 const DISP_QSPI_RIGHT_V0_START: u8 = 0x59;
 const DISP_SPI_READ_PINS: [u8; 3] = [0x3C, 0x3F, 0x3E];
@@ -109,7 +119,8 @@ const PMU_REG_ADC_DATA_CH3: u16 = 0x59;
 const PMU_ADC_CH3_BIT: u16 = 1 << 3;
 
 // Persistent runtime bring-up & shared Display+GPU refcounting state
-static I2C2_RAILS_READY: AtomicBool = AtomicBool::new(false);
+static BOARD_RAILS_READY: AtomicBool = AtomicBool::new(false);
+static NAND_HW_ENABLED: AtomicBool = AtomicBool::new(false);
 static PSC_DISPLAY_USERS: AtomicU16 = AtomicU16::new(0);
 static DISP_BUS_0E_USERS: AtomicU8 = AtomicU8::new(0);
 static PLL1_USERS: AtomicU16 = AtomicU16::new(0);
@@ -348,13 +359,101 @@ unsafe fn pulse_cmu_reset(assert_off: u32, release_off: u32, mask: u32) {
     }
 }
 
+/// Execute the one-time early board power-rail pre-initialization (`board_later_pre_init`).
+///
+/// Drives board supply pins `0x1A` and `0x1B` HIGH (and `0x0D` ONLY if [`enable_nand_hardware`]
+/// has not yet claimed `0x08..=0x0D` for FLASH2 QSPI), then waits 2 ms for rail settle.
+/// Guaranteed to run at most once and never overwrite pin `0x0D` once NAND is enabled.
+pub fn init_board_rails_once() {
+    if !BOARD_RAILS_READY.swap(true, Ordering::AcqRel) {
+        for pin in BOARD_RAIL_PINS {
+            configure_pad(pin, 0, PinPull::Up);
+            gpio::set_output(pin, true);
+        }
+        if !NAND_HW_ENABLED.load(Ordering::Acquire) {
+            configure_pad(BOARD_PRE_NAND_RAIL_PIN, 0, PinPull::Up);
+            gpio::set_output(BOARD_PRE_NAND_RAIL_PIN, true);
+        }
+        time::delay_ms(2);
+    }
+}
+
+/// Returns `true` if [`enable_nand_hardware`] has brought up FLASH2 clocks and muxed `0x08..=0x0D`.
+#[inline]
+pub fn is_nand_hardware_enabled() -> bool {
+    NAND_HW_ENABLED.load(Ordering::Acquire)
+}
+
+/// Bring up BEST1700 FLASH2 / SPI NAND hardware clocks, resets, AON routing, and QSPI pads.
+///
+/// Matches stock StrixOS `board_bes_nand_initialize()`:
+/// 1. Ensures [`init_board_rails_once`] has pulsed the board rails and settled (2 ms).
+/// 2. Enables `OCLK_FLASH2` (`CMU +0x010 = 0x0020_0000`) & `HCLK_FLASH2` (`CMU +0x000 = 0x2000_0000`).
+/// 3. Releases resets `OCLK_FLASH2` (`CMU +0x048`) & `HCLK_FLASH2` (`CMU +0x038`).
+/// 4. Sets `AON_CMU +0x154 |= 0x0080_0000`.
+/// 5. Under IOMUX semaphore (`0x4008_0100`), muxes pins `0x08..=0x0D` to func 7 (`IOMUX +0x08`)
+///    and clears pull-up/pull-down (`IOMUX +0x64/+0x6C`).
+/// 6. Selects the safe 24 MHz oscillator clock source via `CMU +0x064 = 0x08F8_0000`
+///    (skipped cleanly in Renode when `CMU +0x060 == 0`).
+pub fn enable_nand_hardware() {
+    if NAND_HW_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+
+    init_board_rails_once();
+    if NAND_HW_ENABLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    unsafe {
+        // Enable OCLK_FLASH2 & HCLK_FLASH2, then readback + DSB
+        write32(base::CMU + cmu::CLK_ENABLE_2, OCLK_FLASH2_MASK);
+        write32(base::CMU + cmu::CLK_ENABLE_0, HCLK_FLASH2_MASK);
+        let _ = read32(base::CMU + cmu::CLK_ENABLE_0);
+        cortex_m::asm::dsb();
+
+        // Release resets for OCLK_FLASH2 & HCLK_FLASH2, then readback + DSB
+        write32(base::CMU + cmu::RST_CLEAR_2, OCLK_FLASH2_MASK);
+        write32(base::CMU + cmu::RST_CLEAR_0, HCLK_FLASH2_MASK);
+        let _ = read32(base::CMU + cmu::CLK_ENABLE_0);
+        cortex_m::asm::dsb();
+    }
+
+    // Enable FLASH2 AON interface bit
+    critical_section::with(|_| unsafe {
+        modify32(base::AON_CMU + AON_FLASH2_CFG, |v| v | AON_FLASH2_EN_BIT);
+    });
+
+    // Mux pins 0x08..=0x0D to func 7 (FLASH2 QSPI) and clear pulls under IOMUX hw semaphore
+    let _ = with_hw_lock(base::AON_CMU + AON_LOCK_IOMUX, true, || unsafe {
+        modify32(base::IOMUX + 0x08, |v| (v & 0xFF00_0000) | 0x0077_7777);
+        modify32(base::IOMUX + 0x64, |v| v & !0x0000_3F00);
+        modify32(base::IOMUX + 0x6C, |v| v & !0x0000_3F00);
+    });
+
+    // Select safe 24 MHz oscillator source for FLASH2 on real silicon (CMU+0x060 != 0).
+    // In Renode CMU+0x060 stays 0 so we skip the clock-mux write cleanly.
+    if unsafe { read32(base::CMU + CMU_FLASH_CLK_SET) } != 0 {
+        critical_section::with(|_| unsafe {
+            write32(base::CMU + cmu::CLK_DISABLE_2, OCLK_FLASH2_MASK);
+            write32(base::CMU + cmu::CLK_DISABLE_0, HCLK_FLASH2_MASK);
+            write32(base::CMU + CMU_FLASH_CLK_CLR, FLASH2_CLK_24M_CLR_MASK);
+            write32(base::CMU + cmu::CLK_ENABLE_0, HCLK_FLASH2_MASK);
+            write32(base::CMU + cmu::CLK_ENABLE_2, OCLK_FLASH2_MASK);
+            let _ = read32(base::CMU + CMU_FLASH_CLK_SET);
+            cortex_m::asm::dsb();
+        });
+    }
+}
+
 /// Enable IOMUX pad muxing, pull-ups, CMU clock gates, and reset release for an I2C bus.
 ///
 /// - **Bus 0**: pins `0x04`/`0x05` (func 2, pull-up), `CMU +0x10/+0x48 = 0x200`, `+0x08/+0x40 = 0x40`.
 /// - **Bus 1**: pins `0x2E`/`0x2F` (func 2, pull-up), `IOMUX +0x48 |= bit 2`, `CMU +0x10/+0x48 = 0x400`, `+0x08/+0x40 = 0x80`.
-/// - **Bus 2**: board supply pins `0x1A`/`0x1B`/`0x0D` high + 2 ms settle (once), pins `0x1E`/`0x1F`
-///   (func 4, pull-up -> `IOMUX +0x10[31:24]=0x44`, `+0x64/+0x6C[31:30]`), `CMU +0x10/+0x48 = 1<<30`
-///   (clk ID `0x5B`) and `+0x08/+0x40 = 1<<21` (clk ID `0x34`) with CMU readback + `DSB` per write.
+/// - **Bus 2**: ensures [`init_board_rails_once`] ran (never disturbing pin `0x0D` once NAND is
+///   enabled), configures pins `0x1E`/`0x1F` (func 4, pull-up -> `IOMUX +0x10[31:24]=0x44`,
+///   `+0x64/+0x6C[31:30]`), `CMU +0x10/+0x48 = 1<<30` (clk ID `0x5B`) and `+0x08/+0x40 = 1<<21`
+///   (clk ID `0x34`) with CMU readback + `DSB` per write.
 pub fn enable_i2c_bus(bus: I2cBus) {
     match bus {
         I2cBus::Bus0 => {
@@ -381,15 +480,8 @@ pub fn enable_i2c_bus(bus: I2cBus) {
             }
         }
         I2cBus::Bus2 => {
-            // Proven on real silicon (Trial 203): assert board pre-init rails 0x1A/0x1B/0x0D
-            // and wait 2 ms before opening I2C2 so MAX77713/SC8315 ACK cleanly.
-            if !I2C2_RAILS_READY.swap(true, Ordering::AcqRel) {
-                for pin in BOARD_I2C2_RAIL_PINS {
-                    configure_pad(pin, 0, PinPull::Up);
-                    gpio::set_output(pin, true);
-                }
-                time::delay_ms(2);
-            }
+            // Ensure early board supply rails are up (once); never touches 0x0D after NAND init.
+            init_board_rails_once();
             configure_pad(0x1E, 4, PinPull::Up);
             configure_pad(0x1F, 4, PinPull::Up);
             const CLK_5B_MASK: u32 = 1 << 30;

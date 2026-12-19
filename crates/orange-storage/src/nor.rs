@@ -407,7 +407,10 @@ impl<M: FlashMode> NorFlash<M> {
     /// Probe the JEDEC ID of die 0 and, when dual-chip mode (`+0x204` bit 19) is active, die 1.
     pub fn probe_jedec_id_dies(&self) -> ([u8; 3], Option<[u8; 3]>) {
         let dual = self.is_dual_chip();
+        #[cfg(target_arch = "arm")]
         let raw = orange_boot::mpu::with_nor_ctrl_writable(|| unsafe { nor_ram_probe_jedec(dual) });
+        #[cfg(not(target_arch = "arm"))]
+        let raw = unsafe { nor_ram_probe_jedec(dual) };
         if dual {
             let die0 = [
                 (raw[0] & 0xF0) | (raw[1] >> 4),
@@ -500,11 +503,17 @@ impl NorFlash<RescueWritable> {
         }
         guard::check_nor_write_range(offset, sector_size)?;
 
-        orange_boot::watchdog_feed();
-        let ok = orange_boot::mpu::with_nor_ctrl_writable(|| unsafe {
-            nor_ram_erase_sector(offset, dual)
-        });
-        orange_boot::watchdog_feed();
+        #[cfg(target_arch = "arm")]
+        let ok = {
+            orange_boot::watchdog_feed();
+            let ok = orange_boot::mpu::with_nor_ctrl_writable(|| unsafe {
+                nor_ram_erase_sector(offset, dual)
+            });
+            orange_boot::watchdog_feed();
+            ok
+        };
+        #[cfg(not(target_arch = "arm"))]
+        let ok = unsafe { nor_ram_erase_sector(offset, dual) };
 
         if ok { Ok(()) } else { Err(StorageError::Timeout) }
     }
@@ -532,11 +541,17 @@ impl NorFlash<RescueWritable> {
         let mut ram_buf = [0xFFu8; DUAL_PAGE_SIZE as usize];
         ram_buf[..data.len()].copy_from_slice(data);
 
-        orange_boot::watchdog_feed();
-        let ok = orange_boot::mpu::with_nor_ctrl_writable(|| unsafe {
-            nor_ram_program_page(offset, ram_buf.as_ptr(), len, dual)
-        });
-        orange_boot::watchdog_feed();
+        #[cfg(target_arch = "arm")]
+        let ok = {
+            orange_boot::watchdog_feed();
+            let ok = orange_boot::mpu::with_nor_ctrl_writable(|| unsafe {
+                nor_ram_program_page(offset, ram_buf.as_ptr(), len, dual)
+            });
+            orange_boot::watchdog_feed();
+            ok
+        };
+        #[cfg(not(target_arch = "arm"))]
+        let ok = unsafe { nor_ram_program_page(offset, ram_buf.as_ptr(), len, dual) };
 
         if ok { Ok(()) } else { Err(StorageError::Timeout) }
     }
