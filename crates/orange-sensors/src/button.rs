@@ -14,8 +14,9 @@ use orange_hal::gpio;
 use orange_pac::pins;
 
 /// Default mechanical debounce time for the crown push button (ms).
-/// Short enough to capture 65 ms rapid double-click pulses cleanly.
-pub const BUTTON_DEBOUNCE_MS: u64 = 15;
+/// ~10 ms latency gives instant press-down/release responsiveness while rejecting switch bounce
+/// and cleanly capturing rapid double-click pulses.
+pub const BUTTON_DEBOUNCE_MS: u64 = 10;
 /// Default debounce time for the temple fold hall sensor (ms).
 pub const HALL_DEBOUNCE_MS: u64 = 30;
 /// Maximum hold duration (ms) classified as a short click (`< 600 ms`).
@@ -30,6 +31,10 @@ pub const LONG_PRESS_MS: u64 = 800;
 pub enum InputEvent {
     /// Optical crown rotated by signed detents (`< 0` = up/prev, `> 0` = down/next).
     CrownRotate(i16),
+    /// Debounced crown button transitioned from released to pressed (~10 ms latency).
+    ButtonPressDown,
+    /// Debounced crown button transitioned from pressed to released (~10 ms latency).
+    ButtonRelease,
     /// Single short press (`< 600 ms`) with no follow-up click within `350 ms`.
     ButtonClick,
     /// Two short presses within `350 ms`.
@@ -242,6 +247,25 @@ impl ButtonInput {
         Self::init_with_config(ButtonConfig::default())
     }
 
+    /// Pure constructor initializing the state machine without touching GPIO MMIO registers.
+    ///
+    /// Useful for host unit tests and deterministic simulation.
+    pub const fn new_for_state(
+        cfg: ButtonConfig,
+        initial_pressed: bool,
+        initial_folded: bool,
+    ) -> Self {
+        Self {
+            cfg,
+            button: Debouncer::new(initial_pressed, cfg.button_debounce_ms),
+            hall: Debouncer::new(initial_folded, cfg.hall_debounce_ms),
+            press_start_ms: 0,
+            long_press_emitted: false,
+            pending_click_release_ms: None,
+            second_click_armed: false,
+        }
+    }
+
     /// Initialize `CROWN_BUTTON` and `TEMPLE_HALL` edge interrupts with custom timing thresholds.
     pub fn init_with_config(cfg: ButtonConfig) -> Self {
         gpio::init_router();
@@ -255,15 +279,7 @@ impl ButtonInput {
         gpio::enable_pin_irq(pins::CROWN_BUTTON, true, !btn_level);
         gpio::enable_pin_irq(pins::TEMPLE_HALL, true, !hall_level);
 
-        Self {
-            cfg,
-            button: Debouncer::new(!btn_level, cfg.button_debounce_ms),
-            hall: Debouncer::new(hall_level, cfg.hall_debounce_ms),
-            press_start_ms: 0,
-            long_press_emitted: false,
-            pending_click_release_ms: None,
-            second_click_armed: false,
-        }
+        Self::new_for_state(cfg, !btn_level, hall_level)
     }
 
     /// Current debounced crown button state (`true` = pressed).
@@ -314,6 +330,7 @@ impl ButtonInput {
                         self.second_click_armed = false;
                     }
                 }
+                let _ = out.push(InputEvent::ButtonPressDown);
             } else {
                 // Button released
                 let held_ms = edge_ms.saturating_sub(self.press_start_ms);
@@ -322,7 +339,11 @@ impl ButtonInput {
                 self.long_press_emitted = false;
                 self.second_click_armed = false;
 
-                if !was_long && held_ms < self.cfg.short_press_max_ms {
+                let _ = out.push(InputEvent::ButtonRelease);
+
+                // Never emit a single/double click after a hold that met or exceeded long_press_ms.
+                let exceeded_long = was_long || held_ms >= self.cfg.long_press_ms;
+                if !exceeded_long && held_ms < self.cfg.short_press_max_ms {
                     if was_second {
                         let _ = out.push(InputEvent::ButtonDoubleClick);
                     } else {
@@ -332,15 +353,17 @@ impl ButtonInput {
             }
         }
 
-        // 3. Long-press detection while continuously held
-        if self.button.stable
-            && !self.long_press_emitted
-            && now_ms.saturating_sub(self.press_start_ms) >= self.cfg.long_press_ms
-        {
-            self.long_press_emitted = true;
-            self.second_click_armed = false;
-            self.pending_click_release_ms = None;
-            let _ = out.push(InputEvent::ButtonLongPress);
+        // 3. Long-press detection while continuously held (anchor to release-edge start if
+        //    a release is currently debouncing so releasing just before long_press_ms never
+        //    fires a spurious long press).
+        if self.button.stable && !self.long_press_emitted {
+            let hold_end_ms = self.button.pending_since_ms.unwrap_or(now_ms);
+            if hold_end_ms.saturating_sub(self.press_start_ms) >= self.cfg.long_press_ms {
+                self.long_press_emitted = true;
+                self.second_click_armed = false;
+                self.pending_click_release_ms = None;
+                let _ = out.push(InputEvent::ButtonLongPress);
+            }
         }
 
         // 4. Single-click timeout expiration (only when idle & not debouncing a new press)
@@ -371,7 +394,7 @@ impl ButtonInput {
         if let Some(t) = self.hall.deadline_ms() {
             consider(t);
         }
-        if self.button.stable && !self.long_press_emitted {
+        if self.button.stable && !self.long_press_emitted && !self.button.is_pending() {
             consider(self.press_start_ms.saturating_add(self.cfg.long_press_ms));
         }
         if !self.button.stable
@@ -382,5 +405,214 @@ impl ButtonInput {
         }
 
         earliest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn poll_at(btn: &mut ButtonInput, pressed: bool, folded: bool, now_ms: u64) -> Vec<InputEvent, 8> {
+        let mut out = Vec::new();
+        btn.poll_levels(pressed, folded, now_ms, &mut out);
+        out
+    }
+
+    #[test]
+    fn instant_press_down_release_and_single_click() {
+        let mut btn = ButtonInput::new_for_state(ButtonConfig::default(), false, false);
+
+        // Press edge detected at t = 100 ms -> debounce deadline at 110 ms.
+        assert!(poll_at(&mut btn, true, false, 100).is_empty());
+        assert_eq!(btn.next_deadline_ms(), Some(100 + BUTTON_DEBOUNCE_MS));
+
+        // 10 ms later: ButtonPressDown fires immediately!
+        assert_eq!(
+            poll_at(&mut btn, true, false, 100 + BUTTON_DEBOUNCE_MS).as_slice(),
+            &[InputEvent::ButtonPressDown]
+        );
+        assert!(btn.is_pressed());
+        assert_eq!(btn.next_deadline_ms(), Some(100 + LONG_PRESS_MS));
+
+        // Release edge at t = 200 ms -> debounced 10 ms later at t = 210 ms.
+        assert!(poll_at(&mut btn, false, false, 200).is_empty());
+        assert_eq!(btn.next_deadline_ms(), Some(200 + BUTTON_DEBOUNCE_MS));
+        assert_eq!(
+            poll_at(&mut btn, false, false, 200 + BUTTON_DEBOUNCE_MS).as_slice(),
+            &[InputEvent::ButtonRelease]
+        );
+        assert!(!btn.is_pressed());
+
+        // Single click resolves once double-click window elapses from release edge (200 + 350 = 550 ms).
+        assert_eq!(btn.next_deadline_ms(), Some(200 + DOUBLE_CLICK_WINDOW_MS));
+        assert!(poll_at(&mut btn, false, false, 549).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, false, false, 550).as_slice(),
+            &[InputEvent::ButtonClick]
+        );
+        assert_eq!(btn.next_deadline_ms(), None);
+    }
+
+    #[test]
+    fn double_click_emits_press_release_and_double_click_without_single_click() {
+        let mut btn = ButtonInput::new_for_state(ButtonConfig::default(), false, false);
+
+        // First press (0..80 ms)
+        assert!(poll_at(&mut btn, true, false, 0).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, true, false, 10).as_slice(),
+            &[InputEvent::ButtonPressDown]
+        );
+        assert!(poll_at(&mut btn, false, false, 80).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, false, false, 90).as_slice(),
+            &[InputEvent::ButtonRelease]
+        );
+
+        // Second press (180..250 ms, within 350 ms window)
+        assert!(poll_at(&mut btn, true, false, 180).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, true, false, 190).as_slice(),
+            &[InputEvent::ButtonPressDown]
+        );
+        assert!(poll_at(&mut btn, false, false, 250).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, false, false, 260).as_slice(),
+            &[InputEvent::ButtonRelease, InputEvent::ButtonDoubleClick]
+        );
+
+        // No stray single click afterward
+        assert!(poll_at(&mut btn, false, false, 1_000).is_empty());
+        assert_eq!(btn.next_deadline_ms(), None);
+    }
+
+    #[test]
+    fn long_press_never_emits_click_after_release() {
+        let mut btn = ButtonInput::new_for_state(ButtonConfig::default(), false, false);
+
+        assert!(poll_at(&mut btn, true, false, 0).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, true, false, 10).as_slice(),
+            &[InputEvent::ButtonPressDown]
+        );
+        assert!(poll_at(&mut btn, true, false, 799).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, true, false, 800).as_slice(),
+            &[InputEvent::ButtonLongPress]
+        );
+
+        // Release at 1000 ms -> ButtonRelease only, no ButtonClick ever.
+        assert!(poll_at(&mut btn, false, false, 1_000).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, false, false, 1_010).as_slice(),
+            &[InputEvent::ButtonRelease]
+        );
+        assert!(poll_at(&mut btn, false, false, 2_000).is_empty());
+        assert_eq!(btn.next_deadline_ms(), None);
+    }
+
+    #[test]
+    fn long_hold_without_intermediate_poll_and_custom_short_max_never_emits_click() {
+        let cfg = ButtonConfig {
+            button_debounce_ms: 0,
+            short_press_max_ms: 1_000,
+            long_press_ms: 500,
+            ..ButtonConfig::default()
+        };
+        let mut btn = ButtonInput::new_for_state(cfg, false, false);
+
+        assert_eq!(
+            poll_at(&mut btn, true, false, 0).as_slice(),
+            &[InputEvent::ButtonPressDown]
+        );
+        // Jump straight to release at 600 ms (>= long_press_ms=500, < short_press_max_ms=1000).
+        assert_eq!(
+            poll_at(&mut btn, false, false, 600).as_slice(),
+            &[InputEvent::ButtonRelease]
+        );
+        assert!(poll_at(&mut btn, false, false, 1_500).is_empty());
+    }
+
+    #[test]
+    fn second_click_held_into_long_press_suppresses_double_and_single_click() {
+        let mut btn = ButtonInput::new_for_state(ButtonConfig::default(), false, false);
+
+        // First short click (0..80 ms)
+        assert!(poll_at(&mut btn, true, false, 0).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, true, false, 10).as_slice(),
+            &[InputEvent::ButtonPressDown]
+        );
+        assert!(poll_at(&mut btn, false, false, 80).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, false, false, 90).as_slice(),
+            &[InputEvent::ButtonRelease]
+        );
+
+        // Second press within double-click window held >= 800 ms
+        assert!(poll_at(&mut btn, true, false, 200).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, true, false, 210).as_slice(),
+            &[InputEvent::ButtonPressDown]
+        );
+        assert_eq!(
+            poll_at(&mut btn, true, false, 1_000).as_slice(),
+            &[InputEvent::ButtonLongPress]
+        );
+        assert!(poll_at(&mut btn, false, false, 1_100).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, false, false, 1_110).as_slice(),
+            &[InputEvent::ButtonRelease]
+        );
+        assert!(poll_at(&mut btn, false, false, 2_000).is_empty());
+    }
+
+    #[test]
+    fn release_just_before_long_press_threshold_does_not_fire_spurious_long_press() {
+        let mut btn = ButtonInput::new_for_state(ButtonConfig::default(), false, false);
+
+        assert!(poll_at(&mut btn, true, false, 0).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, true, false, 10).as_slice(),
+            &[InputEvent::ButtonPressDown]
+        );
+
+        // Release begins at 795 ms (< 800 ms)
+        assert!(poll_at(&mut btn, false, false, 795).is_empty());
+        // Poll at 800 ms while release is still debouncing -> must NOT emit ButtonLongPress!
+        assert!(poll_at(&mut btn, false, false, 800).is_empty());
+        // Release debounces at 805 ms -> ButtonRelease only (795 >= short_press_max_ms=600)
+        assert_eq!(
+            poll_at(&mut btn, false, false, 805).as_slice(),
+            &[InputEvent::ButtonRelease]
+        );
+        assert!(poll_at(&mut btn, false, false, 1_500).is_empty());
+    }
+
+    #[test]
+    fn bounce_glitch_under_debounce_emits_no_events() {
+        let mut btn = ButtonInput::new_for_state(ButtonConfig::default(), false, false);
+        assert!(poll_at(&mut btn, true, false, 10).is_empty());
+        assert!(poll_at(&mut btn, false, false, 15).is_empty());
+        assert!(!btn.is_pressed());
+        assert_eq!(btn.next_deadline_ms(), None);
+    }
+
+    #[test]
+    fn temple_hall_open_close_debounces_cleanly() {
+        let mut btn = ButtonInput::new_for_state(ButtonConfig::default(), false, false);
+        assert!(poll_at(&mut btn, false, true, 0).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, false, true, HALL_DEBOUNCE_MS).as_slice(),
+            &[InputEvent::TempleClosed]
+        );
+        assert!(btn.is_temple_folded());
+
+        assert!(poll_at(&mut btn, false, false, 100).is_empty());
+        assert_eq!(
+            poll_at(&mut btn, false, false, 100 + HALL_DEBOUNCE_MS).as_slice(),
+            &[InputEvent::TempleOpened]
+        );
+        assert!(!btn.is_temple_folded());
     }
 }

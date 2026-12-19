@@ -20,7 +20,7 @@
 //!   then glide back to `(0.0, 0.0)` in `~0.65 s` with zero overshoot.
 
 use core::f32::consts::PI;
-use libm::{atan2f, fabsf, roundf, sqrtf};
+use libm::{atan2f, fabsf, floorf, roundf, sqrtf};
 
 use crate::calibration::{GyroBiasConfig, GyroBiasEstimator, MountMatrix};
 use crate::driver::RawImuSample;
@@ -35,9 +35,14 @@ pub const DEFAULT_PX_PER_DEG: f32 = DEFAULT_PANEL_WIDTH_PX / DEFAULT_FOV_H_DEG;
 pub const DEFAULT_HW_ROW_CENTER: u16 = 30;
 /// Maximum hardware row offset for the panel's 60-row margin (`280 - 220 = 60`).
 pub const DEFAULT_HW_ROW_MAX: u16 = 60;
+/// Stationary yaw-rate deadzone floor in dps (`|gz| <= 0.20 dps` integrates as `0.0`).
+pub const YAW_DEADZONE_LOW_DPS: f32 = 0.20;
+/// Upper ceiling of the smooth stationary yaw-rate ramp in dps (`|gz| >= 0.40 dps` is 1:1).
+pub const YAW_DEADZONE_HIGH_DPS: f32 = 0.40;
 
 const RAD_TO_DEG: f32 = 180.0 / PI;
 const MAX_STEP_S: f32 = 0.005; // 200 Hz internal integration sub-step ceiling for heavy damping
+const YAW_QUIET_GYRO_NORM_DPS: f32 = 1.0;
 
 /// Estimated 3DoF head orientation in degrees.
 ///
@@ -314,7 +319,7 @@ impl SpatialStabilizer {
         if !self.initialized {
             if accel_norm > 0.5 && accel_norm < 1.5 {
                 self.attitude.pitch_deg = acc_pitch.clamp(-90.0, 90.0);
-                self.attitude.roll_deg = wrap_angle_180(acc_roll);
+                self.attitude.roll_deg = wrap_deg_180(acc_roll);
             }
             self.attitude.yaw_deg = 0.0;
             self.initialized = true;
@@ -325,19 +330,33 @@ impl SpatialStabilizer {
             return (self.attitude, self.hud_offset);
         }
 
+        // Apply a smooth stationary yaw deadzone when stationary or gyro magnitude is tiny
+        // so MEMS desk/seated white noise never random-walks yaw_deg, while real head turns
+        // ramp smoothly through 0.20..0.40 dps and integrate 1:1 above 0.40 dps.
+        let gyro_norm = sqrtf(
+            gyro_corr[0] * gyro_corr[0]
+                + gyro_corr[1] * gyro_corr[1]
+                + gyro_corr[2] * gyro_corr[2],
+        );
+        let yaw_rate_dps = if self.bias.is_stationary() || gyro_norm <= YAW_QUIET_GYRO_NORM_DPS {
+            smooth_yaw_deadzone(gyro_corr[2])
+        } else {
+            gyro_corr[2]
+        };
+
         let pitch_pred = self.attitude.pitch_deg + gyro_corr[0] * dt;
-        let roll_pred = wrap_angle_180(self.attitude.roll_deg + gyro_corr[1] * dt);
-        let yaw_next = wrap_angle_180(self.attitude.yaw_deg + gyro_corr[2] * dt);
+        let roll_pred = wrap_deg_180(self.attitude.roll_deg + gyro_corr[1] * dt);
+        let yaw_next = wrap_deg_180(self.attitude.yaw_deg + yaw_rate_dps * dt);
 
         let tau = self.config.accel_tau_s.max(0.02);
         let base_corr_gain = dt / (tau + dt);
         let corr_gain = base_corr_gain * accel_trust;
 
         self.attitude.pitch_deg = (pitch_pred
-            + corr_gain * wrap_angle_180(acc_pitch - pitch_pred))
+            + corr_gain * wrap_deg_180(acc_pitch - pitch_pred))
         .clamp(-90.0, 90.0);
         self.attitude.roll_deg =
-            wrap_angle_180(roll_pred + corr_gain * wrap_angle_180(acc_roll - roll_pred));
+            wrap_deg_180(roll_pred + corr_gain * wrap_deg_180(acc_roll - roll_pred));
         self.attitude.yaw_deg = yaw_next;
 
         // 3. Center-locked 1:1 optical stabilizer with progressive hydraulic edge damping.
@@ -466,14 +485,191 @@ fn accel_trust_weight(accel_norm_g: f32) -> f32 {
     }
 }
 
-/// Wrap an angle in degrees into `[-180.0, 180.0)`.
+/// Smooth stationary yaw-rate deadzone:
+/// - `|gz| <= 0.20 dps` -> `0.0` (suppresses stationary MEMS white-noise random walk)
+/// - `0.20 < |gz| < 0.40 dps` -> C¹ smoothstep gain ramp `0.0 -> 1.0` (no step jump)
+/// - `|gz| >= 0.40 dps` -> exact `gz` (1:1 integration for real head turns)
 #[inline]
-fn wrap_angle_180(mut deg: f32) -> f32 {
-    while deg >= 180.0 {
-        deg -= 360.0;
+fn smooth_yaw_deadzone(gz_dps: f32) -> f32 {
+    let mag = fabsf(gz_dps);
+    if mag <= YAW_DEADZONE_LOW_DPS {
+        0.0
+    } else if mag >= YAW_DEADZONE_HIGH_DPS {
+        gz_dps
+    } else {
+        let t = (mag - YAW_DEADZONE_LOW_DPS) / (YAW_DEADZONE_HIGH_DPS - YAW_DEADZONE_LOW_DPS);
+        let gain = t * t * (3.0 - 2.0 * t);
+        gz_dps * gain
     }
-    while deg < -180.0 {
-        deg += 360.0;
+}
+
+/// Wrap an angle in degrees into `[-180.0, 180.0)`.
+///
+/// Returns `0.0` for non-finite inputs (`NaN` / `±inf`).
+#[inline]
+pub fn wrap_deg_180(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
     }
-    deg
+    let mut wrapped = deg - 360.0 * floorf((deg + 180.0) / 360.0);
+    if wrapped >= 180.0 {
+        wrapped -= 360.0;
+    } else if wrapped < -180.0 {
+        wrapped += 360.0;
+    }
+    if wrapped == 0.0 { 0.0 } else { wrapped }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_with_gyro(gx: f32, gy: f32, gz: f32, ts_us: u64) -> RawImuSample {
+        RawImuSample {
+            ax_g: 0.0,
+            ay_g: 0.0,
+            az_g: 1.0,
+            gx_dps: gx,
+            gy_dps: gy,
+            gz_dps: gz,
+            timestamp_us: ts_us,
+        }
+    }
+
+    #[test]
+    fn stationary_yaw_noise_has_zero_drift_and_real_turn_integrates_accurately() {
+        let mut stab = SpatialStabilizer::default();
+        let dt = 0.005; // 200 Hz
+        let mut ts_us: u64 = 0;
+
+        // Deterministic pseudo-random stationary white noise in [-0.12, +0.12] dps for 10 s.
+        let mut lcg: u32 = 0x1234_5678;
+        let mut next_noise = || -> f32 {
+            lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+            let unit = ((lcg >> 8) as f32) / ((1u32 << 24) as f32); // [0, 1)
+            (unit * 2.0 - 1.0) * 0.12
+        };
+
+        // Prime initialization sample + 10 seconds (2000 samples) of stationary ±0.12 dps noise.
+        for _ in 0..=2000 {
+            let gx = next_noise();
+            let gy = next_noise();
+            let gz = next_noise();
+            let (att, _) = stab.update(sample_with_gyro(gx, gy, gz, ts_us), dt);
+            assert_eq!(
+                att.yaw_deg, 0.0,
+                "stationary ±0.12 dps noise must produce 0.0° yaw drift (got {})",
+                att.yaw_deg
+            );
+            ts_us += 5_000;
+        }
+        assert!(
+            stab.is_stationary(),
+            "bias estimator should report stationary after 10 s of quiet noise"
+        );
+
+        // Now perform a real 15.0 dps left head turn for 2.0 s -> expected +30.0°.
+        let mut att = stab.attitude();
+        for _ in 0..400 {
+            let (next_att, _) = stab.update(sample_with_gyro(0.0, 0.0, 15.0, ts_us), dt);
+            att = next_att;
+            ts_us += 5_000;
+        }
+        assert!(
+            !stab.is_stationary(),
+            "active 15 dps turn must exit stationary state"
+        );
+        assert!(
+            fabsf(att.yaw_deg - 30.0) < 0.15,
+            "expected ~30.0° after 2 s at 15 dps, got {}°",
+            att.yaw_deg
+        );
+
+        // Fresh stabilizer without residual bias should integrate 15 dps for 2 s to exact 30.0°.
+        let mut clean = SpatialStabilizer::default();
+        clean.update(sample_with_gyro(0.0, 0.0, 0.0, 0), dt);
+        let mut clean_att = clean.attitude();
+        for i in 1..=400 {
+            let (next_att, _) = clean.update(sample_with_gyro(0.0, 0.0, 15.0, i * 5_000), dt);
+            clean_att = next_att;
+        }
+        assert!(
+            fabsf(clean_att.yaw_deg - 30.0) < 1e-3,
+            "clean 15 dps turn for 2 s should integrate to 30.0°, got {}°",
+            clean_att.yaw_deg
+        );
+    }
+
+    #[test]
+    fn smooth_yaw_deadzone_ramps_monotonically_without_step_jump() {
+        assert_eq!(smooth_yaw_deadzone(0.0), 0.0);
+        assert_eq!(smooth_yaw_deadzone(0.12), 0.0);
+        assert_eq!(smooth_yaw_deadzone(-0.12), 0.0);
+        assert_eq!(smooth_yaw_deadzone(0.20), 0.0);
+        assert_eq!(smooth_yaw_deadzone(-0.20), 0.0);
+
+        // Midpoint of 0.20..0.40 ramp: smoothstep(0.5) = 0.5 -> 0.30 * 0.5 = 0.15
+        assert!(fabsf(smooth_yaw_deadzone(0.30) - 0.15) < 1e-6);
+        assert!(fabsf(smooth_yaw_deadzone(-0.30) + 0.15) < 1e-6);
+
+        // Exact 1:1 above 0.40 dps
+        assert_eq!(smooth_yaw_deadzone(0.40), 0.40);
+        assert_eq!(smooth_yaw_deadzone(-0.40), -0.40);
+        assert_eq!(smooth_yaw_deadzone(15.0), 15.0);
+        assert_eq!(smooth_yaw_deadzone(-15.0), -15.0);
+
+        // Monotonic and continuous across 0.00..=1.00 dps in 0.01 dps increments
+        let mut prev = 0.0_f32;
+        for step in 1..=100 {
+            let gz = (step as f32) * 0.01;
+            let out = smooth_yaw_deadzone(gz);
+            assert!(out >= prev, "deadzone output must be monotonic at gz={gz}");
+            assert!(
+                out - prev < 0.05,
+                "deadzone must not have a step jump at gz={gz}: delta={}",
+                out - prev
+            );
+            assert!(
+                fabsf(smooth_yaw_deadzone(-gz) + out) < 1e-6,
+                "deadzone must be odd-symmetric at gz={gz}"
+            );
+            prev = out;
+        }
+    }
+
+    #[test]
+    fn wrap_deg_180_keeps_angles_in_canonical_range() {
+        assert_eq!(wrap_deg_180(0.0), 0.0);
+        assert_eq!(wrap_deg_180(-0.0), 0.0);
+        assert_eq!(wrap_deg_180(179.5), 179.5);
+        assert_eq!(wrap_deg_180(-180.0), -180.0);
+        assert_eq!(wrap_deg_180(180.0), -180.0);
+        assert!(fabsf(wrap_deg_180(181.0) - (-179.0)) < 1e-5);
+        assert!(fabsf(wrap_deg_180(-181.0) - 179.0) < 1e-5);
+        assert_eq!(wrap_deg_180(540.0), -180.0);
+        assert_eq!(wrap_deg_180(-540.0), -180.0);
+        assert_eq!(wrap_deg_180(f32::NAN), 0.0);
+        assert_eq!(wrap_deg_180(f32::INFINITY), 0.0);
+        assert_eq!(wrap_deg_180(f32::NEG_INFINITY), 0.0);
+
+        // Turning 15 dps for 15 s = +225° -> must wrap to -135.0° within [-180, 180)
+        let mut stab = SpatialStabilizer::default();
+        let dt = 0.005;
+        stab.update(sample_with_gyro(0.0, 0.0, 0.0, 0), dt);
+        let mut att = stab.attitude();
+        for i in 1..=3000 {
+            let (next_att, _) = stab.update(sample_with_gyro(0.0, 0.0, 15.0, i * 5_000), dt);
+            assert!(
+                next_att.yaw_deg >= -180.0 && next_att.yaw_deg < 180.0,
+                "yaw_deg out of [-180, 180): {}",
+                next_att.yaw_deg
+            );
+            att = next_att;
+        }
+        assert!(
+            fabsf(att.yaw_deg - (-135.0)) < 0.02,
+            "expected -135.0° after +225° turn, got {}°",
+            att.yaw_deg
+        );
+    }
 }

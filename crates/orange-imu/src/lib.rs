@@ -22,6 +22,7 @@ pub use headup::{HeadGesture, HeadUpConfig, HeadUpDetector};
 pub use stabilizer::{
     Attitude, HudOffset, SpatialStabilizer, StabilizerConfig, DEFAULT_FOV_H_DEG,
     DEFAULT_HW_ROW_CENTER, DEFAULT_HW_ROW_MAX, DEFAULT_PANEL_WIDTH_PX, DEFAULT_PX_PER_DEG,
+    YAW_DEADZONE_HIGH_DPS, YAW_DEADZONE_LOW_DPS, wrap_deg_180,
 };
 
 #[cfg(all(test, not(target_arch = "arm")))]
