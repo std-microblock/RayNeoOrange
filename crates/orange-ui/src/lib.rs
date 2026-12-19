@@ -36,7 +36,10 @@ pub use layout::{
     ColLayout, GridLayout, RowLayout, StackAnchor, draw_hairline_divider, draw_minimal_battery,
     draw_progress_line, draw_ring_gauge, draw_status_pill_minimal,
 };
-pub use pointer::{HitTable, HitTarget, ImuPointer, WidgetId};
+pub use pointer::{
+    HitTable, HitTarget, IMU_DEADZONE_SETTLE_S, IMU_DEADZONE_TRACK_DEG, IMU_DEADZONE_WAKE_DEG,
+    ImuPointer, WidgetId, wrap_deg_180,
+};
 pub use spatial::{
     SpatialCamera, SpatialItemTransform, draw_center_focus_brackets, draw_focus_brackets_at,
 };

@@ -148,9 +148,20 @@ impl ToastOverlay {
     }
 
     /// Returns `true` while the toast is visible on screen (presenting OR sliding out).
+    ///
+    /// Includes frame 0 right after [`Self::show`] (when `presenting == true` even while
+    /// `y_spring` is still at [`TOAST_HIDDEN_Y`]) so inbound notifications reliably wake the
+    /// display from `PowerState::Off`.
     #[inline]
     pub fn is_visible(&self) -> bool {
-        self.active.is_some() && self.y_spring.value() > TOAST_HIDDEN_Y + 0.5
+        self.active.is_some()
+            && (self.presenting || self.y_spring.value() > TOAST_HIDDEN_Y + 0.5)
+    }
+
+    /// Remaining presentation lifetime in seconds while presenting (`0.0` once hiding or idle).
+    #[inline]
+    pub const fn remaining_s(&self) -> f32 {
+        self.remaining_s
     }
 
     /// Returns `true` while the vertical slide spring is still moving.
@@ -221,8 +232,14 @@ impl ToastOverlay {
             .with_opacity(vis);
 
         painter.with_layer(layer, |p| {
+            // Crisp dark matte backdrop padded by 4 px around the toast bounds so underlying
+            // Quick Panel headers ("快捷控制") or dense Reader text never bleed through, while
+            // keeping the borderless, non-cardified aesthetic (layer opacity scales alpha by `vis`).
+            let matte_rect = RectF::new(rect.x - 4.0, rect.y - 4.0, rect.w + 8.0, rect.h + 8.0);
+            p.fill_rect(matte_rect, 15.0, luma::BG, 232);
+
             // Soft dark-to-whisper waveguide scrim pill (no heavy thick border box!)
-            p.fill_rect(rect, 12.0, luma::BG, 220);
+            p.fill_rect(rect, 12.0, luma::BG, 232);
             p.fill_linear_grad_rect(
                 rect,
                 12.0,
@@ -230,8 +247,8 @@ impl ToastOverlay {
                 (rect.x, rect.bottom()),
                 luma::FAINT,
                 luma::BG,
-                75,
-                20,
+                56,
+                16,
             );
 
             // Subtle upper & lower optical hairlines

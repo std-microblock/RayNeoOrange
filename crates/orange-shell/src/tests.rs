@@ -30,6 +30,8 @@ struct RecordingBackend {
     text_draws: std::vec::Vec<(std::string::String, f32, f32, f32, u8)>,
     icon_draws: std::vec::Vec<(Icon, f32, f32, f32, u8)>,
     radial_dims: std::vec::Vec<(f32, f32, f32, f32, f32)>,
+    fill_rects: std::vec::Vec<(RectF, f32, u8, u8, f32)>,
+    fill_circles: std::vec::Vec<(f32, f32, f32, u8, u8, f32)>,
     arcs: usize,
     cur_depth: f32,
     eye_sign: f32,
@@ -52,7 +54,10 @@ impl RenderBackend for RecordingBackend {
 
     fn set_clip(&mut self, _clip: Option<RectF>) {}
     fn set_tilt(&mut self, _tilt: Tilt25D) {}
-    fn fill_rect(&mut self, _r: RectF, _radius: f32, _luma: u8, _alpha: u8) {}
+    fn fill_rect(&mut self, r: RectF, radius: f32, luma: u8, alpha: u8) {
+        self.fill_rects
+            .push((r, radius, luma, alpha, self.cur_depth));
+    }
     fn stroke_rect(&mut self, _r: RectF, _radius: f32, _stroke_w: f32, _luma: u8, _alpha: u8) {}
     fn fill_linear_grad_rect(
         &mut self,
@@ -66,7 +71,10 @@ impl RenderBackend for RecordingBackend {
         _alpha1: u8,
     ) {
     }
-    fn fill_circle(&mut self, _cx: f32, _cy: f32, _r: f32, _luma: u8, _alpha: u8) {}
+    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, luma: u8, alpha: u8) {
+        self.fill_circles
+            .push((cx, cy, r, luma, alpha, self.cur_depth));
+    }
     fn stroke_circle(
         &mut self,
         _cx: f32,
@@ -661,7 +669,10 @@ fn long_press_charge_ring_rebound_exit_handoff_exit_app_and_sleep_hub() {
     }
     let mid_prog = shell.charge_ring().display_progress();
     let mid_scale = shell.charge_ring().screen_scale();
-    assert!(mid_prog > 0.75, "EaseOutExpo at ~47% should exceed 0.75, got {mid_prog}");
+    assert!(
+        mid_prog > 0.75 && mid_prog < 0.90,
+        "EaseOutCubic at ~47% should sit smoothly around 0.85 (not stalled at 96%), got {mid_prog}"
+    );
     assert!(
         (LONG_PRESS_MIN_SCREEN_SCALE..0.96).contains(&mid_scale),
         "screen should gently scale toward 0.92, got {mid_scale}"
@@ -814,10 +825,17 @@ fn dirty_tracker_gates_gpu_once_settled_and_wakes_immediately_on_change() {
     // Run until wake transition completes and render settled frame
     step_and_render(&mut shell, &mut reg, &mut backend, 30, 0.016);
 
-    // Now static & settled: needs_render() MUST be false so GPU sleeps!
+    // Now static & settled: needs_render() MUST be false so GPU sleeps up to 5000 ms!
     assert!(!shell.has_active_animations());
     assert!(!shell.needs_render(&reg));
-    assert_eq!(shell.recommended_sleep_ms(), DirtyTracker::DEFAULT_IDLE_SLEEP_MS);
+    assert_eq!(shell.recommended_sleep_ms(), DirtyTracker::MAX_IDLE_SLEEP_MS);
+
+    // Near minute boundary, recommended_sleep_ms() clamps cleanly for prompt HH:MM rollover
+    shell.system_mut().second = 58;
+    assert_eq!(shell.recommended_sleep_ms(), 2_000);
+    shell.system_mut().second = 59;
+    assert!(shell.recommended_sleep_ms() <= 1_000);
+    shell.system_mut().second = 0;
 
     // Additional quiet ticks (not rolling a minute) still require ZERO redraws
     shell.tick(0.25, &mut reg);
@@ -1139,4 +1157,437 @@ fn quick_panel_crown_step_and_dual_eye_stereo_render_with_charge_ring() {
     assert!((backend.parallax_scale - 1.0).abs() < 1e-6);
     assert!(backend.arcs >= 2, "charge ring arc should render in both eyes");
     shell.finish_frame(&reg);
+}
+
+// ============================================================================
+// 8. P0/P1 Regression Tests: Toast Wake from Off, Unclamped Clock, Transitions,
+//    QuickPanel Crown Anchor, Smooth Sleep, Handoff Cleanup & Settings Sync
+// ============================================================================
+
+#[test]
+fn toast_while_power_off_wakes_display_even_after_10us_tick() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new();
+    let mut backend = RecordingBackend::default();
+
+    assert_eq!(shell.power_state(), PowerState::Off);
+    assert!(!shell.should_power_display());
+
+    // Inbound 0x15 notification arrives while display is Off
+    shell.on_notify_message(NotifyMessage::Toast(sample_toast(
+        101,
+        NotifyAppKind::WeChat,
+        1500,
+    )));
+    // Firmware wake tick can be as small as ~10 us right after waking from OS_EVENT_CH!
+    shell.tick(0.00001, &mut reg);
+
+    assert!(
+        shell.toast().is_visible(),
+        "presenting toast must be visible on frame 0 even before y_spring moves 0.5 px"
+    );
+    assert!(
+        shell.should_power_display(),
+        "inbound toast MUST wake display from PowerState::Off after a 10 us tick"
+    );
+    assert!(shell.needs_render(&reg));
+
+    // Toast drops down, presents for TTL, slides out, and then display powers back off cleanly.
+    step_and_render(&mut shell, &mut reg, &mut backend, 200, 0.016);
+    assert!(!shell.toast().is_visible());
+    assert!(!shell.should_power_display());
+}
+
+#[test]
+fn advance_clock_handles_unclamped_sleep_durations_and_calendar_rollover() {
+    let mut shell = OrangeShell::new();
+    shell.system_mut().year = 2024; // leap year
+    shell.system_mut().month = 2;
+    shell.system_mut().day = 28;
+    shell.system_mut().weekday = 3; // Wed
+    shell.system_mut().hour = 23;
+    shell.system_mut().minute = 30;
+    shell.system_mut().second = 10;
+
+    // Sleep for 1h 2m 5.5s (3725.5 s) -> rolls across midnight onto Feb 29 (leap day)!
+    shell.advance_clock(3725.5);
+    assert_eq!(shell.system().year, 2024);
+    assert_eq!(shell.system().month, 2);
+    assert_eq!(shell.system().day, 29);
+    assert_eq!(shell.system().weekday, 4); // Thu
+    assert_eq!(shell.system().hour, 0);
+    assert_eq!(shell.system().minute, 32);
+    assert_eq!(shell.system().second, 15);
+    assert_eq!(shell.uptime_secs(), 3725);
+
+    // Remaining 0.5s carry ticks one more second cleanly
+    shell.advance_clock(0.5);
+    assert_eq!(shell.system().second, 16);
+    assert_eq!(shell.uptime_secs(), 3726);
+
+    // Advance 1 day from Feb 29 -> Mar 1
+    shell.advance_clock(86_400.0);
+    assert_eq!(shell.system().month, 3);
+    assert_eq!(shell.system().day, 1);
+    assert_eq!(shell.system().weekday, 5); // Fri
+
+    // Non-finite / negative durations are safely ignored
+    shell.advance_clock(-10.0);
+    shell.advance_clock(f32::NAN);
+    shell.advance_clock(f32::INFINITY);
+    assert_eq!(shell.system().day, 1);
+}
+
+#[test]
+fn charge_ring_ease_out_cubic_and_sleep_collapse_preserves_screen_scale() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new_active(&mut reg);
+    let mut backend = RecordingBackend::default();
+
+    // Settle initial wake transition on Hub
+    step_and_render(&mut shell, &mut reg, &mut backend, 25, 0.016);
+
+    // Hold for 0.35 s: EaseOutCubic should sit around ~0.79 (visibly progressing, not 95% stalled)
+    shell.handle_input(ShellInput::CrownLongPressStart, &mut reg);
+    shell.tick(0.35, &mut reg);
+    let p_350ms = shell.charge_ring().display_progress();
+    assert!(
+        (0.72..0.84).contains(&p_350ms),
+        "expected smooth EaseOutCubic progress (~0.79) at 0.35 s, got {p_350ms}"
+    );
+
+    // Complete hold to 0.85 s -> triggers SleepCollapse starting seamlessly from 0.92!
+    shell.tick(0.52, &mut reg);
+    assert_eq!(shell.power_state(), PowerState::Off);
+    assert_eq!(
+        shell.transitions().mode(),
+        ShellTransitionMode::SleepCollapse { shaken: false }
+    );
+    let frame0_scale = shell.transitions().incoming_visual_props().scale;
+    assert!(
+        (frame0_scale - LONG_PRESS_MIN_SCREEN_SCALE).abs() < 1e-3,
+        "SleepCollapse must start from charge_ring.screen_scale() (0.92), got {frame0_scale}"
+    );
+    // Charge ring itself is reset so root_props doesn't double-scale
+    assert!((shell.charge_ring().screen_scale() - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn quick_panel_crown_rotate_anchors_imu_and_sleep_avoids_background_flash() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new_active(&mut reg);
+    let mut backend = RecordingBackend::default();
+
+    // Establish initial head pose (15 deg yaw, -4 deg pitch)
+    shell.handle_input(
+        ShellInput::ImuMotion {
+            yaw_deg: 15.0,
+            pitch_deg: -4.0,
+            roll_deg: 0.0,
+            yaw_rate_dps: 0.0,
+            pitch_rate_dps: 0.0,
+            dt_s: 0.016,
+        },
+        &mut reg,
+    );
+
+    // Open Quick Panel and let open spring reach 1.0
+    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
+    step_and_render(&mut shell, &mut reg, &mut backend, 35, 0.016);
+    assert!(shell.quick_panel().open_progress() > 0.98);
+
+    // At viewport center (270, 110), pointer hovers FocusDepth (index 1); rotating crown +1
+    // moves focus off-center to WakeMode (index 2) and re-anchors the IMU origin!
+    shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
+    assert_eq!(
+        shell.pointer().hovered(),
+        Some(QuickAction::WakeMode.widget_id())
+    );
+
+    // Subsequent ImuMotion at the original head pose (+ tiny noise) must NOT snap back to center!
+    for _ in 0..10 {
+        shell.handle_input(
+            ShellInput::ImuMotion {
+                yaw_deg: 15.08,
+                pitch_deg: -4.04,
+                roll_deg: 0.0,
+                yaw_rate_dps: 0.0,
+                pitch_rate_dps: 0.0,
+                dt_s: 0.016,
+            },
+            &mut reg,
+        );
+        shell.tick(0.016, &mut reg);
+    }
+    assert_eq!(
+        shell.pointer().hovered(),
+        Some(QuickAction::WakeMode.widget_id()),
+        "ImuMotion must not overwrite Quick Panel CrownRotate focus"
+    );
+
+    // Activate QuickAction::SleepNow -> Quick Panel fades smoothly instead of close_immediate()
+    let (slx, sly) = QuickPanel::cell_center(QuickAction::SleepNow);
+    shell.set_pointer_screen_pos(slx, sly, 0.016);
+    shell.handle_input(ShellInput::TempleTap, &mut reg);
+    assert_eq!(shell.power_state(), PowerState::Off);
+    assert!(!shell.quick_panel().is_open());
+    assert!(
+        shell.quick_panel().is_visible(),
+        "Quick Panel should fade out smoothly on SleepNow instead of close_immediate()"
+    );
+
+    // Render frame 0 and mid-collapse: background Hub label must NEVER flash 100% bright!
+    for step in 0..12 {
+        backend.text_draws.clear();
+        {
+            let mut painter = StereoPainter::new(&mut backend);
+            shell.render(&mut painter, &mut reg);
+        }
+        for (txt, _, _, _, alpha) in &backend.text_draws {
+            if txt == AppId::Hub.label() {
+                assert!(
+                    *alpha <= 25,
+                    "background app flashed bright (alpha={alpha}) on SleepNow frame {step}"
+                );
+            }
+        }
+        shell.tick(0.016, &mut reg);
+    }
+}
+
+#[test]
+fn long_press_sleep_inside_quick_panel_preserves_dim_and_scale() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new_active(&mut reg);
+    let mut backend = RecordingBackend::default();
+
+    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
+    step_and_render(&mut shell, &mut reg, &mut backend, 35, 0.016);
+    assert!(shell.quick_panel().is_open());
+
+    // Long-Press Sleep from inside Quick Panel
+    shell.handle_input(ShellInput::CrownLongPressStart, &mut reg);
+    for _ in 0..55 {
+        shell.tick(0.016, &mut reg);
+    }
+    assert_eq!(shell.power_state(), PowerState::Off);
+    assert!(!shell.quick_panel().is_open());
+    assert!(shell.quick_panel().is_visible());
+
+    // Background app stays dimmed (<= 25 alpha) on frame 0 and collapse starts from ~0.92 scale
+    backend.text_draws.clear();
+    {
+        let mut painter = StereoPainter::new(&mut backend);
+        shell.render(&mut painter, &mut reg);
+    }
+    for (txt, _, _, _, alpha) in &backend.text_draws {
+        if txt == AppId::Hub.label() {
+            assert!(
+                *alpha <= 25,
+                "background app flashed bright (alpha={alpha}) on Long-Press Sleep inside Quick Panel"
+            );
+        }
+    }
+    assert!(shell.transitions().incoming_visual_props().scale <= 0.93);
+}
+
+#[test]
+fn glance_to_active_via_open_app_and_wake_home_smoothly_exits_glance() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new_glance();
+    for _ in 0..25 {
+        shell.tick(0.016, &mut reg);
+    }
+    assert!(shell.glance().progress() > 0.95);
+
+    // StartNav promotes Glance -> Active via open_app_internal -> Glance smoothly slides out!
+    shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::StartNav), &mut reg);
+    assert_eq!(shell.power_state(), PowerState::Active);
+    assert_eq!(shell.active_app(), AppId::Nav);
+    assert!(
+        shell.glance().is_visible() && shell.glance().is_animating(),
+        "open_app_internal from Glance must animate Glance out instead of hide_immediate()"
+    );
+
+    // Settle, then sleep while still on Nav, wake to Glance, and trigger HandoffCmd::WakeHome
+    for _ in 0..25 {
+        shell.tick(0.016, &mut reg);
+    }
+    shell.sleep(false);
+    for _ in 0..25 {
+        shell.tick(0.016, &mut reg);
+    }
+    shell.wake_to_glance();
+    for _ in 0..25 {
+        shell.tick(0.016, &mut reg);
+    }
+    assert_eq!(shell.power_state(), PowerState::Glance);
+    assert_eq!(shell.active_app(), AppId::Nav);
+    assert!(shell.glance().progress() > 0.95);
+
+    shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::WakeHome), &mut reg);
+    assert_eq!(shell.power_state(), PowerState::Active);
+    assert_eq!(shell.active_app(), AppId::Hub);
+    assert!(
+        shell.glance().is_visible() && shell.glance().is_animating(),
+        "HandoffCmd::WakeHome from Glance must animate Glance out instead of hide_immediate()"
+    );
+}
+
+#[test]
+fn shake_sleep_and_temple_folded_clear_handoff_and_local_settings_emit_sync() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new_active(&mut reg);
+
+    // 1. ShakeSleep while handoff_active emits HandoffEndedByGlasses + GlassesStatus(handoff=false)
+    shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::StartNav), &mut reg);
+    assert!(shell.system().handoff_active);
+    let _ = shell.drain_outbound();
+
+    shell.handle_input(ShellInput::ShakeSleep, &mut reg);
+    assert!(!shell.system().handoff_active);
+    assert_eq!(shell.handoff_app(), None);
+    let out_shake = shell.drain_outbound();
+    assert!(out_shake.contains(&ShellOutbound::HandoffEndedByGlasses));
+    assert!(out_shake.iter().any(|ev| matches!(
+        ev,
+        ShellOutbound::PushGlassesStatus(st) if !st.handoff_active
+    )));
+
+    // 2. TempleFolded(true) while handoff_active emits HandoffEndedByGlasses + GlassesStatus
+    shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::StartMusic), &mut reg);
+    assert!(shell.system().handoff_active);
+    let _ = shell.drain_outbound();
+
+    shell.handle_input(ShellInput::TempleFolded(true), &mut reg);
+    assert!(!shell.system().handoff_active);
+    assert_eq!(shell.handoff_app(), None);
+    let out_fold = shell.drain_outbound();
+    assert!(out_fold.contains(&ShellOutbound::HandoffEndedByGlasses));
+    assert!(out_fold.iter().any(|ev| matches!(
+        ev,
+        ShellOutbound::PushGlassesStatus(st) if !st.handoff_active && !st.worn && !st.screen_on
+    )));
+
+    // Unfold and wake for settings sync check
+    shell.handle_input(ShellInput::TempleFolded(false), &mut reg);
+    shell.wake_to_active(&mut reg);
+    let _ = shell.drain_outbound();
+
+    // 3. Local setting change from SettingsApp emits both ApplyHardwareSetting and SyncSettings
+    reg.pending_cmd = Some(ShellCmd::UpdateSetting(SettingDelta::ToggleLightHome));
+    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+    assert!(shell.system().light_home);
+    let expected_sync = shell.settings_sync();
+    let out_app = shell.drain_outbound();
+    assert!(out_app.contains(&ShellOutbound::ApplyHardwareSetting(
+        HardwareSetting::LightHome(true)
+    )));
+    assert!(out_app.contains(&ShellOutbound::SyncSettings(expected_sync)));
+
+    // 4. Local setting change from Quick Panel also emits SyncSettings
+    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
+    let (bx, by) = QuickPanel::cell_center(QuickAction::Brightness);
+    shell.set_pointer_screen_pos(bx, by, 0.016);
+    let _ = shell.drain_outbound();
+    shell.handle_input(ShellInput::TempleTap, &mut reg);
+    let out_qp = shell.drain_outbound();
+    assert!(out_qp.contains(&ShellOutbound::SyncSettings(shell.settings_sync())));
+
+    // 5. Inbound SettingsSync from phone must NOT echo SyncSettings back (no BLE loop)
+    let _ = shell.drain_outbound();
+    shell.on_system_message(SystemMessage::SettingsSync(expected_sync), &mut reg);
+    let out_inbound = shell.drain_outbound();
+    assert!(!out_inbound
+        .iter()
+        .any(|ev| matches!(ev, ShellOutbound::SyncSettings(_))));
+}
+
+#[test]
+fn toast_and_charge_ring_matte_backdrops_and_quick_panel_hold_dimming() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new_active(&mut reg);
+    let mut backend = RecordingBackend::default();
+
+    // Open Quick Panel and settle
+    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
+    step_and_render(&mut shell, &mut reg, &mut backend, 35, 0.016);
+
+    // 1. Pop down a Notification Toast over Quick Panel -> padded dark matte backdrop is drawn
+    shell.on_notify_message(NotifyMessage::Toast(sample_toast(
+        202,
+        NotifyAppKind::WeChat,
+        4500,
+    )));
+    step_and_render(&mut shell, &mut reg, &mut backend, 35, 0.016);
+
+    backend.fill_rects.clear();
+    backend.text_draws.clear();
+    {
+        let mut painter = StereoPainter::new(&mut backend);
+        shell.render(&mut painter, &mut reg);
+    }
+    let has_padded_toast_matte = backend.fill_rects.iter().any(|&(r, _, lu, alpha, d)| {
+        lu == luma::BG
+            && alpha >= 225
+            && (d - depth::ELEVATED).abs() < 1e-3
+            && r.w >= TOAST_W + 7.5
+            && r.h >= TOAST_H + 7.5
+    });
+    assert!(
+        has_padded_toast_matte,
+        "Toast must render a padded dark matte backdrop on depth::ELEVATED"
+    );
+
+    // Clear toast so we isolate Long-Press Charge Ring over Quick Panel
+    shell.on_notify_message(NotifyMessage::Dismiss(NotificationDismiss { id: 202 }));
+    step_and_render(&mut shell, &mut reg, &mut backend, 35, 0.016);
+
+    // 2. Hold Long-Press over open Quick Panel (0.55 s -> high progress before completion)
+    shell.handle_input(ShellInput::CrownLongPressStart, &mut reg);
+    shell.tick(0.55, &mut reg);
+    let p = shell.charge_ring().display_progress();
+    assert!(p > 0.85);
+
+    backend.fill_rects.clear();
+    backend.fill_circles.clear();
+    backend.text_draws.clear();
+    {
+        let mut painter = StereoPainter::new(&mut backend);
+        shell.render(&mut painter, &mut reg);
+    }
+
+    // Quick Panel's center "焦距" label MUST be dimmed strongly (`<= 0.35 * 250`) during hold
+    let focus_label_alpha = backend
+        .text_draws
+        .iter()
+        .find(|(txt, ..)| txt == "焦距")
+        .map(|&(_, _, _, _, a)| a)
+        .expect("Quick Panel should still render dimmed behind charge ring");
+    assert!(
+        focus_label_alpha <= 90,
+        "Quick Panel '焦距' text must dim strongly during hold, got alpha={focus_label_alpha}"
+    );
+
+    // Charge ring MUST emit a dark matte circular disk (`r >= 35 px`) and dark matte caption pill
+    let has_ring_matte_disk = backend.fill_circles.iter().any(|&(_, _, r, lu, alpha, d)| {
+        lu == luma::BG && alpha >= 180 && (d - depth::HOVER).abs() < 1e-3 && r >= 34.0
+    });
+    assert!(
+        has_ring_matte_disk,
+        "Charge ring must draw a dark circular matte disk on depth::HOVER"
+    );
+
+    let has_caption_matte_pill = backend.fill_rects.iter().any(|&(r, rad, lu, alpha, d)| {
+        lu == luma::BG
+            && alpha >= 190
+            && (d - depth::HOVER).abs() < 1e-3
+            && rad >= 8.0
+            && r.w >= 60.0
+            && r.h >= 16.0
+    });
+    assert!(
+        has_caption_matte_pill,
+        "Charge ring must draw a dark matte capsule pill behind its caption on depth::HOVER"
+    );
 }

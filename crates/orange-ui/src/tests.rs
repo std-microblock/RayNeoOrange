@@ -13,7 +13,9 @@ use crate::layout::{
     ColLayout, GridLayout, RowLayout, StackAnchor, draw_hairline_divider, draw_minimal_battery,
     draw_progress_line, draw_ring_gauge, draw_status_pill_minimal,
 };
-use crate::pointer::{HitTable, HitTarget, ImuPointer, WidgetId};
+use crate::pointer::{
+    HitTable, HitTarget, IMU_DEADZONE_SETTLE_S, ImuPointer, WidgetId, wrap_deg_180,
+};
 use crate::spatial::{SpatialCamera, draw_center_focus_brackets};
 use crate::widget_id;
 
@@ -954,4 +956,157 @@ fn dirty_tracker_power_gating_and_state_hasher() {
     assert_eq!(dirty.recommended_sleep_ms(), 0);
     dirty.mark_rendered();
     assert!(!dirty.needs_render());
+
+    // Smart next-minute idle sleep (P1-1): sleeps up to MAX_IDLE_SLEEP_MS (5000 ms) when
+    // static and clamps cleanly as the wall-clock minute boundary approaches.
+    assert_eq!(DirtyTracker::DEFAULT_IDLE_SLEEP_MS, 2_000);
+    assert_eq!(DirtyTracker::MAX_IDLE_SLEEP_MS, 5_000);
+    assert_eq!(dirty.recommended_sleep_ms_with_next_minute(0), 5_000);
+    assert_eq!(dirty.recommended_sleep_ms_with_next_minute(30), 5_000);
+    assert_eq!(dirty.recommended_sleep_ms_with_next_minute(55), 5_000);
+    assert_eq!(dirty.recommended_sleep_ms_with_next_minute(56), 4_000);
+    assert_eq!(dirty.recommended_sleep_ms_with_next_minute(57), 3_000);
+    assert_eq!(dirty.recommended_sleep_ms_with_next_minute(58), 2_000);
+    assert_eq!(dirty.recommended_sleep_ms_with_next_minute(59), 1_000);
+    let hash_b = hash_a.wrapping_add(1);
+    dirty.update(hash_b, true, false);
+    assert_eq!(
+        dirty.recommended_sleep_ms_with_next_minute(10),
+        DirtyTracker::DEFAULT_ACTIVE_FRAME_MS
+    );
+    dirty.update(hash_b, false, true);
+    assert_eq!(
+        dirty.recommended_sleep_ms_with_next_minute(10),
+        DirtyTracker::DEFAULT_CONTINUOUS_FRAME_MS
+    );
+    dirty.mark_dirty();
+    assert_eq!(dirty.recommended_sleep_ms_with_next_minute(10), 0);
+}
+
+#[test]
+fn wrap_deg_180_and_imu_seam_continuity() {
+    assert!(approx(wrap_deg_180(0.0), 0.0, 1e-5));
+    assert!(approx(wrap_deg_180(179.0), 179.0, 1e-5));
+    assert!(approx(wrap_deg_180(-180.0), -180.0, 1e-5));
+    assert!(approx(wrap_deg_180(180.0), -180.0, 1e-5));
+    assert!(approx(wrap_deg_180(181.0), -179.0, 1e-5));
+    assert!(approx(wrap_deg_180(-181.0), 179.0, 1e-5));
+    assert!(approx(wrap_deg_180(-358.0), 2.0, 1e-4));
+    assert!(approx(wrap_deg_180(358.0), -2.0, 1e-4));
+    assert!(approx(wrap_deg_180(720.0), 0.0, 1e-4));
+    assert!(approx(wrap_deg_180(-540.0), -180.0, 1e-4));
+    assert!(approx(wrap_deg_180(f32::NAN), 0.0, 1e-5));
+    assert!(approx(wrap_deg_180(f32::INFINITY), 0.0, 1e-5));
+
+    // ImuPointer across ±180° yaw seam: origin 179° -> yaw -179° is +2° right, not -358° left!
+    let mut ptr = ImuPointer::new();
+    let hits: HitTable<4> = HitTable::new();
+    ptr.set_enabled(true);
+    ptr.recenter(179.0, 0.0);
+    for _ in 0..45 {
+        ptr.update_from_imu(-179.0, 0.0, 1.0 / 60.0, &hits);
+    }
+    let expected_x = VIEWPORT_CX + 2.0 * ImuPointer::DEFAULT_YAW_PX_PER_DEG;
+    assert!(
+        approx(ptr.position().0, expected_x, 0.5),
+        "expected ~{expected_x}, got {}",
+        ptr.position().0
+    );
+
+    // SpatialCamera across ±180° yaw seam: origin 179° -> yaw -179° is +2° right (+28 px)!
+    let mut cam = SpatialCamera::new();
+    cam.recenter_imu(179.0, 0.0);
+    for _ in 0..90 {
+        cam.update_from_imu(-179.0, 0.0, 1.0 / 60.0);
+    }
+    let expected_pan = 2.0 * SpatialCamera::DEFAULT_YAW_PX_PER_DEG;
+    assert!(
+        approx(cam.pan().0, expected_pan, 0.5),
+        "expected ~{expected_pan}, got {}",
+        cam.pan().0
+    );
+}
+
+#[test]
+fn imu_deadzone_hysteresis_and_set_anchor_pos() {
+    let mut ptr = ImuPointer::new();
+    let hits: HitTable<4> = HitTable::new();
+    ptr.set_enabled(true);
+    ptr.recenter(10.0, -2.0);
+
+    // 1. Stationary micro-jitter (< 0.28°) is ignored -> zero cursor motion & is_active() == false
+    for i in 0..20 {
+        let jitter = if i % 2 == 0 { 0.18 } else { -0.18 };
+        ptr.update_from_imu(10.0 + jitter, -2.0 + jitter * 0.5, 1.0 / 60.0, &hits);
+    }
+    assert!(!ptr.is_imu_moving());
+    assert!(!ptr.is_active());
+    assert!(approx(ptr.position().0, VIEWPORT_CX, 1e-4));
+    assert!(approx(ptr.position().1, VIEWPORT_CY, 1e-4));
+
+    // 2. Breakout past 0.28° enters fine-tracking mode down to 0.06°
+    ptr.update_from_imu(10.5, -2.0, 1.0 / 60.0, &hits);
+    assert!(ptr.is_imu_moving());
+    let after_breakout_raw = ptr.raw_position().0;
+    assert!(after_breakout_raw > VIEWPORT_CX + 5.0);
+
+    // Fine +0.10° delta while moving tracks smoothly
+    ptr.update_from_imu(10.6, -2.0, 1.0 / 60.0, &hits);
+    assert!(ptr.raw_position().0 > after_breakout_raw + 1.0);
+    let after_fine_raw = ptr.raw_position().0;
+
+    // Sub-0.06° noise for 300 ms does NOT move raw_pos and re-enters stationary deadzone
+    let settle_steps = ((IMU_DEADZONE_SETTLE_S / 0.016).ceil() as usize) + 2;
+    for i in 0..settle_steps {
+        let tiny = if i % 2 == 0 { 0.02 } else { -0.02 };
+        ptr.update_from_imu(10.6 + tiny, -2.0, 0.016, &hits);
+    }
+    assert!(!ptr.is_imu_moving());
+    assert!(approx(ptr.raw_position().0, after_fine_raw, 1e-4));
+
+    // Once stationary again, 0.20° noise is rejected again!
+    ptr.update_from_imu(10.8, -2.0, 0.016, &hits);
+    assert!(!ptr.is_imu_moving());
+    assert!(approx(ptr.raw_position().0, after_fine_raw, 1e-4));
+
+    // 3. set_anchor_pos re-maps current head pose across ±180° without snap-back
+    ptr.set_anchor_pos(179.0, -5.0, 120.0, 76.5);
+    assert!(approx(ptr.raw_position().0, 120.0, 1e-4));
+    assert!(approx(ptr.raw_position().1, 76.5, 1e-4));
+    // Noise around anchor does not snap back
+    ptr.update_from_imu(179.15, -5.05, 0.016, &hits);
+    assert!(approx(ptr.raw_position().0, 120.0, 1e-4));
+    assert!(approx(ptr.raw_position().1, 76.5, 1e-4));
+    // Deliberate +2° turn across ±180° glides smoothly from (120.0, 76.5)
+    ptr.update_from_imu(-179.0, -5.0, 0.016, &hits);
+    assert!(approx(
+        ptr.raw_position().0,
+        120.0 + 2.0 * ImuPointer::DEFAULT_YAW_PX_PER_DEG,
+        0.1
+    ));
+    assert!(approx(ptr.raw_position().1, 76.5, 0.1));
+
+    // 4. SpatialCamera deadzone works identically (including HubApp's dt=0 + step(dt) pattern)
+    let mut cam = SpatialCamera::new();
+    cam.recenter_imu(5.0, 1.0);
+    for i in 0..15 {
+        let jitter = if i % 2 == 0 { 0.15 } else { -0.15 };
+        cam.update_from_imu(5.0 + jitter, 1.0 - jitter * 0.5, 0.0);
+        cam.step(0.016);
+    }
+    assert!(!cam.is_imu_moving());
+    assert!(!cam.is_active());
+    assert!(approx(cam.pan().0, 0.0, 1e-4));
+
+    cam.update_from_imu(6.0, 1.0, 0.0);
+    cam.step(0.016);
+    assert!(cam.is_imu_moving());
+    assert!(approx(cam.target().0, SpatialCamera::DEFAULT_YAW_PX_PER_DEG, 0.1));
+
+    // Settle back to stationary over 300ms using dt=0 + step(0.016)
+    for _ in 0..settle_steps {
+        cam.update_from_imu(6.02, 1.0, 0.0);
+        cam.step(0.016);
+    }
+    assert!(!cam.is_imu_moving());
 }

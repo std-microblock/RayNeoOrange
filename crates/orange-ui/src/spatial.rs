@@ -10,6 +10,7 @@ use crate::backend::{
     RectF, RenderBackend, StereoPainter, Tilt25D, VIEWPORT_CX, VIEWPORT_CY, VIEWPORT_H, VIEWPORT_W,
     VisualProps, depth,
 };
+use crate::pointer::{ImuDeadzone, wrap_deg_180};
 
 /// Projected screen-space transform and optical attributes of a spatial canvas item.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,6 +74,10 @@ pub struct SpatialCamera {
     pitch_px_per_deg: f32,
     /// Optional world-space pan bounds clamping camera targets.
     bounds: Option<RectF>,
+    /// Hysteretic angular micro-deadzone preventing MEMS noise from waking the GPU.
+    deadzone: ImuDeadzone,
+    /// Guard preventing double-ticking the deadzone settle timer within the same frame.
+    deadzone_ticked: bool,
     /// Virtual cylinder radius (px) governing 2.5D curved-screen projection & yaw tilt.
     pub curve_radius: f32,
     /// Horizontal half-span beyond which items smoothly fade to `0.0` (edge clip).
@@ -118,6 +123,8 @@ impl SpatialCamera {
             yaw_px_per_deg: Self::DEFAULT_YAW_PX_PER_DEG,
             pitch_px_per_deg: Self::DEFAULT_PITCH_PX_PER_DEG,
             bounds: None,
+            deadzone: ImuDeadzone::new(),
+            deadzone_ticked: false,
             curve_radius: Self::DEFAULT_CURVE_RADIUS,
             max_visible_x: Self::DEFAULT_MAX_VISIBLE_X,
             max_visible_y: Self::DEFAULT_MAX_VISIBLE_Y,
@@ -152,28 +159,30 @@ impl SpatialCamera {
     pub fn recenter_imu(&mut self, yaw_deg: f32, pitch_deg: f32) {
         let (tx, ty) = self.pan.target();
         if yaw_deg.is_finite() && self.yaw_px_per_deg > 0.0 {
-            self.yaw_origin_deg = yaw_deg - tx / self.yaw_px_per_deg;
+            self.yaw_origin_deg = wrap_deg_180(yaw_deg - tx / self.yaw_px_per_deg);
         }
         if pitch_deg.is_finite() && self.pitch_px_per_deg > 0.0 {
             self.pitch_origin_deg = pitch_deg - ty / self.pitch_px_per_deg;
         }
+        self.deadzone.reset(yaw_deg, pitch_deg);
+        self.deadzone_ticked = false;
     }
 
-    /// Update the camera pan target from IMU head orientation `(yaw_deg, pitch_deg)` and
-    /// advance the 2D pan spring by `dt` seconds.
+    /// Update the camera pan target from IMU head orientation `(yaw_deg, pitch_deg)` (with
+    /// ±180° yaw wrapping and a hysteretic angular micro-deadzone) and advance the 2D pan spring
+    /// by `dt` seconds.
     pub fn update_from_imu(&mut self, yaw_deg: f32, pitch_deg: f32, dt: f32) -> (f32, f32) {
-        let dyaw = if yaw_deg.is_finite() {
-            yaw_deg - self.yaw_origin_deg
-        } else {
-            0.0
-        };
-        let dpitch = if pitch_deg.is_finite() {
-            pitch_deg - self.pitch_origin_deg
-        } else {
-            0.0
-        };
-        let (tx, ty) = self.clamp_world(dyaw * self.yaw_px_per_deg, dpitch * self.pitch_px_per_deg);
-        self.pan.set_target(tx, ty);
+        let (fyaw, fpitch, updated) = self.deadzone.filter(yaw_deg, pitch_deg, dt);
+        if updated || (dt.is_finite() && dt > 0.0) {
+            self.deadzone_ticked = true;
+        }
+        if updated {
+            let dyaw = wrap_deg_180(fyaw - self.yaw_origin_deg);
+            let dpitch = fpitch - self.pitch_origin_deg;
+            let (tx, ty) =
+                self.clamp_world(dyaw * self.yaw_px_per_deg, dpitch * self.pitch_px_per_deg);
+            self.pan.set_target(tx, ty);
+        }
         self.pan.step(dt)
     }
 
@@ -199,7 +208,18 @@ impl SpatialCamera {
     /// Advance the 2D pan spring by `dt` seconds without modifying the current target.
     #[inline]
     pub fn step(&mut self, dt: f32) -> (f32, f32) {
+        if self.deadzone_ticked {
+            self.deadzone_ticked = false;
+        } else {
+            self.deadzone.tick_quiet(dt);
+        }
         self.pan.step(dt)
+    }
+
+    /// Returns `true` when the IMU deadzone filter is currently in fine-tracking (moving) mode.
+    #[inline]
+    pub const fn is_imu_moving(&self) -> bool {
+        self.deadzone.is_moving()
     }
 
     /// Current smoothed camera pan `(pan_x, pan_y)`.

@@ -59,6 +59,9 @@ pub struct TransitionDirector {
     incoming_app: AppId,
     /// Remembered Hub anchor used when opening the current app so returning shrinks back to it.
     last_launch_anchor: (f32, f32),
+    /// Starting scale for [`ShellTransitionMode::SleepCollapse`] so completed Long-Press Sleep
+    /// continues seamlessly from `charge_ring.screen_scale()` (`0.92`) without snapping to `1.0`.
+    sleep_start_scale: f32,
 }
 
 impl Default for TransitionDirector {
@@ -76,6 +79,7 @@ impl TransitionDirector {
             outgoing_app: None,
             incoming_app: AppId::Hub,
             last_launch_anchor: (VIEWPORT_CX, VIEWPORT_CY),
+            sleep_start_scale: 1.0,
         }
     }
 
@@ -136,9 +140,26 @@ impl TransitionDirector {
     /// When `shaken` is `true` (`ShakeSleep`), overlays a fast damped horizontal oscillation
     /// as the view collapses and fades out.
     pub fn start_sleep_collapse(&mut self, app: AppId, shaken: bool) {
+        self.start_sleep_collapse_from_scale(app, shaken, 1.0);
+    }
+
+    /// Begin an optical collapse exiting `PowerState::Active` into `PowerState::Off`, starting
+    /// seamlessly from `start_scale` (e.g. `0.92` at completion of a Long-Press charge hold so
+    /// the viewport never snaps `0.92 -> 1.00` before collapsing).
+    pub fn start_sleep_collapse_from_scale(
+        &mut self,
+        app: AppId,
+        shaken: bool,
+        start_scale: f32,
+    ) {
         self.outgoing_app = Some(app);
         self.incoming_app = app;
         self.mode = ShellTransitionMode::SleepCollapse { shaken };
+        self.sleep_start_scale = if start_scale.is_finite() {
+            orange_anim::clamp(start_scale, 0.5, 1.2)
+        } else {
+            1.0
+        };
         let (dur, ease) = if shaken {
             (SHAKE_SLEEP_DURATION_S, EaseKind::EaseOutExpo)
         } else {
@@ -301,7 +322,13 @@ impl TransitionDirector {
     fn sleep_collapse_props(&self, shaken: bool) -> VisualProps {
         let raw = self.state.raw_progress();
         let p = self.state.eased_progress();
-        let scale = lerp(1.0, if shaken { 0.84 } else { 0.88 }, p);
+        let end_scale = if shaken { 0.84 } else { 0.88 };
+        let target_end = if end_scale < self.sleep_start_scale {
+            end_scale
+        } else {
+            self.sleep_start_scale * 0.92
+        };
+        let scale = lerp(self.sleep_start_scale, target_end, p);
         let opacity = clamp01(1.0 - p);
         let mut props = VisualProps::scaled_around(VIEWPORT_CX, VIEWPORT_CY, scale)
             .with_opacity(opacity)

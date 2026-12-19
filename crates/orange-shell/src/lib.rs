@@ -120,7 +120,8 @@ pub enum ShellInput {
 /// `orange-desktop-sim` to transmit over BLE or apply to hardware peripherals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellOutbound {
-    /// User ended an active ear-touch handoff projection from the glasses (via Long-Press / Close).
+    /// User ended an active ear-touch handoff projection from the glasses
+    /// (via Long-Press, CloseApp, ShakeSleep, or TempleFolded).
     HandoffEndedByGlasses,
     /// Forward a music playback control command to the companion phone.
     SendMusicControl(MusicControl),
@@ -130,7 +131,9 @@ pub enum ShellOutbound {
     RequestReaderChunk { book_id: u32, offset: u32 },
     /// Push updated live glasses telemetry to the companion phone (`0x0F`, tag `0x05`).
     PushGlassesStatus(GlassesStatus),
-    /// Apply a hardware / UX preference change to peripherals and mirror to phone.
+    /// Mirror locally modified settings back to the companion phone (`0x0F`, tag `0x03`).
+    SyncSettings(SettingsSync),
+    /// Apply a hardware / UX preference change to peripherals.
     ApplyHardwareSetting(HardwareSetting),
     /// Request safe rollback reboot into the stock Venus firmware partition.
     RequestStockRollback,
@@ -171,6 +174,11 @@ pub struct OrangeShell {
     last_display_powered: bool,
     /// Sub-second accumulator advancing `sys.second` / `sys.minute` / `sys.hour`.
     clock_frac_s: f32,
+    /// Whole elapsed uptime seconds accumulated across `tick()` and `advance_clock()`.
+    uptime_secs: u64,
+    /// Latched background-app dim factor captured when entering `SleepCollapse` so sleeping
+    /// from inside Quick Panel never flashes the dimmed background app back to 100% bright.
+    sleep_collapse_bg_dim: f32,
 
     outbound: ShellOutboundQueue,
 }
@@ -212,6 +220,8 @@ impl OrangeShell {
             handoff_app: None,
             last_display_powered: false,
             clock_frac_s: 0.0,
+            uptime_secs: 0,
+            sleep_collapse_bg_dim: 1.0,
             outbound: Vec::new(),
         }
     }
@@ -339,6 +349,12 @@ impl OrangeShell {
         self.phone_rssi_dbm
     }
 
+    /// Total shell uptime in whole seconds advanced via [`Self::tick`] and [`Self::advance_clock`].
+    #[inline]
+    pub const fn uptime_secs(&self) -> u64 {
+        self.uptime_secs
+    }
+
     /// Clear unread notification counters & Glance unread icons.
     pub fn clear_unread(&mut self) {
         self.sys.unread_count = 0;
@@ -410,6 +426,7 @@ impl OrangeShell {
         match self.power_state {
             PowerState::Off => {
                 self.power_state = PowerState::Glance;
+                self.sleep_collapse_bg_dim = 1.0;
                 self.transitions.finish_immediate();
                 self.glance.start_enter();
                 self.dirty.reset();
@@ -433,7 +450,8 @@ impl OrangeShell {
         }
         let was_glance = self.power_state == PowerState::Glance;
         self.power_state = PowerState::Active;
-        if was_glance {
+        self.sleep_collapse_bg_dim = 1.0;
+        if was_glance || self.glance.is_visible() {
             self.glance.start_exit_to_active();
         } else {
             self.glance.hide_immediate();
@@ -451,16 +469,26 @@ impl OrangeShell {
     /// Enter [`PowerState::Off`] with smooth optical collapse (or brisk shake-damped collapse).
     pub fn sleep(&mut self, shaken: bool) {
         let prev = self.power_state;
+        let start_scale = self.charge_ring.screen_scale();
+        let pre_sleep_bg_dim = if self.quick_panel.is_visible() {
+            orange_anim::lerp(1.0, 0.06, self.quick_panel.open_progress())
+        } else {
+            1.0
+        };
+        self.sleep_collapse_bg_dim = pre_sleep_bg_dim;
+
         self.charge_ring.cancel_immediate();
         self.pointer.set_enabled(false);
         self.quick_panel_hits.clear();
 
         if shaken {
-            // ShakeSleep unconditionally clears active toast and closes Quick Panel immediately.
+            // ShakeSleep unconditionally ends active handoff, clears toast, and closes Quick Panel.
+            self.end_handoff_if_active();
             self.toast.clear_immediate();
             self.quick_panel.close_immediate();
-        } else {
-            self.quick_panel.close_immediate();
+        } else if self.quick_panel.is_open() {
+            // Smoothly fade out Quick Panel while keeping background dimmed during SleepCollapse.
+            self.quick_panel.close();
         }
 
         self.power_state = PowerState::Off;
@@ -468,7 +496,7 @@ impl OrangeShell {
             PowerState::Active => {
                 self.glance.hide_immediate();
                 self.transitions
-                    .start_sleep_collapse(self.active_app, shaken);
+                    .start_sleep_collapse_from_scale(self.active_app, shaken, start_scale);
             }
             PowerState::Glance => {
                 self.transitions.finish_immediate();
@@ -487,7 +515,9 @@ impl OrangeShell {
 
     /// Hard power cut into [`PowerState::Off`] with zero exit animations (e.g., temples folded).
     pub fn sleep_immediate(&mut self) {
+        self.end_handoff_if_active();
         self.power_state = PowerState::Off;
+        self.sleep_collapse_bg_dim = 1.0;
         self.glance.hide_immediate();
         self.transitions.finish_immediate();
         self.quick_panel.close_immediate();
@@ -566,6 +596,12 @@ impl OrangeShell {
                             let (cx, cy) = self
                                 .quick_panel
                                 .step_crown_focus(delta, self.pointer.hovered());
+                            self.pointer.set_anchor_pos(
+                                self.last_imu_yaw_deg,
+                                self.last_imu_pitch_deg,
+                                cx,
+                                cy,
+                            );
                             self.pointer
                                 .update_with_raw_pos(cx, cy, 0.016, &self.quick_panel_hits);
                             self.quick_panel.tick(0.0, &self.pointer, &mut self.anim);
@@ -914,18 +950,39 @@ impl OrangeShell {
     /// - `0 ms`: immediate redraw needed due to state change.
     /// - `16 ms` (~60 Hz): smooth animations or transitions running.
     /// - `33 ms` (~30 Hz): continuous background app motion (nav / lyrics).
-    /// - `<= 250 ms`: deep idle sleep when static or powered off.
+    /// - Smart idle up to `5000 ms` ([`DirtyTracker::MAX_IDLE_SLEEP_MS`]): wakes promptly for
+    ///   minute rollovers, Glance idle timeout, and active Toast TTL updates without polling
+    ///   4×/sec while completely static.
     pub fn recommended_sleep_ms(&self) -> u32 {
         if !self.should_power_display() {
-            return DirtyTracker::DEFAULT_IDLE_SLEEP_MS;
+            return DirtyTracker::MAX_IDLE_SLEEP_MS;
         }
-        let base = self.dirty.recommended_sleep_ms();
-        if self.power_state == PowerState::Glance && base > 100 {
+        let base = self
+            .dirty
+            .recommended_sleep_ms_with_next_minute(self.sys.second);
+        if base == 0 {
+            return 0;
+        }
+        let mut sleep_ms = base;
+        if self.toast.is_presenting() {
+            let rem_ms = libm::ceilf(self.toast.remaining_s() * 1000.0) as u32;
+            let toast_cap = rem_ms.clamp(DirtyTracker::DEFAULT_ACTIVE_FRAME_MS, 100);
+            if toast_cap < sleep_ms {
+                sleep_ms = toast_cap;
+            }
+        }
+        if self.power_state == PowerState::Glance && sleep_ms > 100 {
             let rem_ms = libm::ceilf(self.glance.remaining_idle_s() * 1000.0) as u32;
-            rem_ms.clamp(16, base)
-        } else {
-            base
+            sleep_ms = rem_ms.clamp(DirtyTracker::DEFAULT_ACTIVE_FRAME_MS, sleep_ms);
         }
+        if sleep_ms > 100 && self.sys.second == 59 {
+            let rem_s = (1.0 - self.clock_frac_s).max(0.05);
+            let rem_ms = libm::ceilf(rem_s * 1000.0) as u32;
+            if rem_ms < sleep_ms {
+                sleep_ms = rem_ms;
+            }
+        }
+        sleep_ms
     }
 
     /// Render a complete single-eye (or mono) frame and commit [`DirtyTracker`] + [`DefaultAnimBank`].
@@ -1037,6 +1094,13 @@ impl OrangeShell {
         }
 
         // Global long-press gentle screen scale-down (`1.0 -> 0.92`, rebounding on early release)
+        let charge_progress = self.charge_ring.display_progress();
+        let charge_active = self.charge_ring.is_visible() && charge_progress > 0.008;
+        let active_hold_dim = if charge_active {
+            orange_anim::clamp01(1.0 - 0.55 * charge_progress)
+        } else {
+            1.0
+        };
         let charge_scale = self.charge_ring.screen_scale();
         let root_props = if libm::fabsf(charge_scale - 1.0) > 1e-4 {
             VisualProps::scaled_around(VIEWPORT_CX, VIEWPORT_CY, charge_scale)
@@ -1050,13 +1114,18 @@ impl OrangeShell {
                 || self.transitions.is_sleep_collapsing();
 
             if show_active_content {
-                let qp_dim = if self.quick_panel.is_visible() {
+                let live_dim = if self.quick_panel.is_visible() {
                     orange_anim::lerp(1.0, 0.06, self.quick_panel.open_progress())
                 } else {
                     1.0
                 };
+                let qp_dim = if self.transitions.is_sleep_collapsing() {
+                    live_dim.min(self.sleep_collapse_bg_dim)
+                } else {
+                    live_dim
+                };
 
-                p.with_opacity(qp_dim, |pa| {
+                p.with_opacity(qp_dim * active_hold_dim, |pa| {
                     self.render_active_layer(pa, registry);
                 });
             }
@@ -1064,19 +1133,32 @@ impl OrangeShell {
             // 2. Restrained Split-Slide Glance Bar (active or fading out to Sleep / Active)
             if self.glance.is_visible() {
                 let toast_dim = 1.0 - 0.65 * self.toast.visibility_01();
-                self.glance.render(p, &self.sys, toast_dim);
+                self.glance.render(p, &self.sys, toast_dim * active_hold_dim);
             }
         });
 
         // 3. Double-Click Quick Control Panel (`2 × 3` floating icon-first grid + hover parallax)
         if self.quick_panel.is_visible() {
-            self.quick_panel.render(
-                painter,
-                &self.sys,
-                &self.pointer,
-                &mut self.anim,
-                &mut self.quick_panel_hits,
-            );
+            if charge_active {
+                let qp_hold_opacity = orange_anim::clamp01(1.0 - 0.78 * charge_progress);
+                painter.with_opacity(qp_hold_opacity, |pq| {
+                    self.quick_panel.render(
+                        pq,
+                        &self.sys,
+                        &self.pointer,
+                        &mut self.anim,
+                        &mut self.quick_panel_hits,
+                    );
+                });
+            } else {
+                self.quick_panel.render(
+                    painter,
+                    &self.sys,
+                    &self.pointer,
+                    &mut self.anim,
+                    &mut self.quick_panel_hits,
+                );
+            }
         }
 
         // 4. Top-Layer Notification Toast Overlay (`y: -58 -> 8`, `depth::ELEVATED`)
@@ -1084,7 +1166,7 @@ impl OrangeShell {
             self.toast.render(painter);
         }
 
-        // 5. Long-Press Exit Charge Ring (`EaseOutExpo` radial gauge on `depth::HOVER`)
+        // 5. Long-Press Exit Charge Ring (`EaseOutCubic` radial gauge on `depth::HOVER`)
         if self.charge_ring.is_visible() {
             let target = self.current_long_press_target();
             self.charge_ring.render(painter, target);
@@ -1213,21 +1295,18 @@ impl OrangeShell {
 
     fn execute_long_press_action(&mut self, registry: &mut impl AppRegistry) {
         if self.quick_panel.is_open() {
-            self.quick_panel.close_immediate();
+            self.quick_panel.close();
             self.quick_panel_hits.clear();
         }
 
         if self.sys.handoff_active {
-            self.sys.handoff_active = false;
-            self.handoff_paused_by_phone = false;
-            self.handoff_app = None;
+            self.end_handoff_if_active();
             if self.active_app != AppId::Hub {
                 self.close_to_hub_internal(registry);
             } else {
                 self.sync_pointer_for_current_state(registry);
+                self.emit_status();
             }
-            self.push_outbound(ShellOutbound::HandoffEndedByGlasses);
-            self.emit_status();
         } else if self.power_state == PowerState::Active && self.active_app != AppId::Hub {
             self.close_to_hub_internal(registry);
         } else {
@@ -1242,9 +1321,15 @@ impl OrangeShell {
         registry: &mut impl AppRegistry,
     ) {
         if self.power_state != PowerState::Active {
+            let was_glance = self.power_state == PowerState::Glance;
             self.power_state = PowerState::Active;
-            self.glance.hide_immediate();
+            if was_glance || self.glance.is_visible() {
+                self.glance.start_exit_to_active();
+            } else {
+                self.glance.hide_immediate();
+            }
         }
+        self.sleep_collapse_bg_dim = 1.0;
         let prev = self.active_app;
         if prev != target {
             if self.app_entered {
@@ -1320,8 +1405,14 @@ impl OrangeShell {
                     self.quick_panel_hits.clear();
                 }
                 if self.active_app != AppId::Hub {
+                    let was_glance = self.power_state == PowerState::Glance;
                     self.power_state = PowerState::Active;
-                    self.glance.hide_immediate();
+                    self.sleep_collapse_bg_dim = 1.0;
+                    if was_glance || self.glance.is_visible() {
+                        self.glance.start_exit_to_active();
+                    } else {
+                        self.glance.hide_immediate();
+                    }
                     self.close_to_hub_internal(registry);
                 } else {
                     self.wake_to_active(registry);
@@ -1440,6 +1531,7 @@ impl OrangeShell {
     }
 
     fn apply_setting_delta(&mut self, delta: SettingDelta) {
+        let mut sync_to_phone = true;
         match delta {
             SettingDelta::CycleWakeMode => {
                 self.sys.wake_mode = match self.sys.wake_mode {
@@ -1519,8 +1611,12 @@ impl OrangeShell {
                 ));
             }
             SettingDelta::RequestStockRollback => {
+                sync_to_phone = false;
                 self.push_outbound(ShellOutbound::RequestStockRollback);
             }
+        }
+        if sync_to_phone {
+            self.push_outbound(ShellOutbound::SyncSettings(self.settings_sync()));
         }
         self.dirty.mark_dirty();
     }
@@ -1539,20 +1635,83 @@ impl OrangeShell {
         }
     }
 
-    fn advance_clock(&mut self, dt_s: f32) {
-        self.clock_frac_s += dt_s;
-        while self.clock_frac_s >= 1.0 {
-            self.clock_frac_s -= 1.0;
-            self.sys.second += 1;
-            if self.sys.second >= 60 {
-                self.sys.second = 0;
-                self.sys.minute += 1;
-                if self.sys.minute >= 60 {
-                    self.sys.minute = 0;
-                    self.sys.hour = (self.sys.hour + 1) % 24;
-                    if self.sys.hour == 0 && self.sys.weekday > 0 {
-                        self.sys.weekday = (self.sys.weekday % 7) + 1;
-                    }
+    fn end_handoff_if_active(&mut self) -> bool {
+        let was_active = self.sys.handoff_active;
+        self.sys.handoff_active = false;
+        self.handoff_paused_by_phone = false;
+        self.handoff_app = None;
+        if was_active {
+            self.push_outbound(ShellOutbound::HandoffEndedByGlasses);
+        }
+        was_active
+    }
+
+    /// Advance the software wall-clock (`hour`, `minute`, `second`, calendar date, `weekday`)
+    /// and shell uptime counter by an arbitrary unclamped duration `elapsed_s` (seconds),
+    /// separate from physics [`Self::tick`].
+    ///
+    /// Firmware should call this after waking from deep sleep or long idle waits (where the
+    /// `dt_s` passed to [`Self::tick`] is clamped for spring stability) so the displayed wall
+    /// clock never falls behind real elapsed time.
+    pub fn advance_clock(&mut self, elapsed_s: f32) {
+        if !elapsed_s.is_finite() || elapsed_s <= 0.0 {
+            return;
+        }
+        let total = (self.clock_frac_s as f64) + (elapsed_s as f64);
+        const MAX_ADVANCE_SECS: f64 = 3_153_600_000.0; // 100 years safety cap
+        let whole_secs = if total >= MAX_ADVANCE_SECS {
+            MAX_ADVANCE_SECS as u64
+        } else {
+            libm::floor(total) as u64
+        };
+        self.clock_frac_s = if total >= MAX_ADVANCE_SECS {
+            0.0
+        } else {
+            (total - (whole_secs as f64)) as f32
+        };
+        if whole_secs == 0 {
+            return;
+        }
+
+        self.uptime_secs = self.uptime_secs.saturating_add(whole_secs);
+
+        let total_sec = (self.sys.second as u64) + whole_secs;
+        self.sys.second = (total_sec % 60) as u8;
+        let carry_min = total_sec / 60;
+        if carry_min == 0 {
+            return;
+        }
+
+        let total_min = (self.sys.minute as u64) + carry_min;
+        self.sys.minute = (total_min % 60) as u8;
+        let carry_hour = total_min / 60;
+        if carry_hour == 0 {
+            return;
+        }
+
+        let total_hour = (self.sys.hour as u64) + carry_hour;
+        self.sys.hour = (total_hour % 24) as u8;
+        let carry_days = total_hour / 24;
+        if carry_days == 0 {
+            return;
+        }
+
+        if self.sys.weekday > 0 {
+            let wd0 = (self.sys.weekday - 1) as u64;
+            self.sys.weekday = ((wd0 + carry_days) % 7) as u8 + 1;
+        }
+        let days_to_add = carry_days.min(36_500);
+        for _ in 0..days_to_add {
+            let dim = days_in_month(self.sys.year, self.sys.month);
+            if self.sys.day < dim {
+                self.sys.day += 1;
+            } else {
+                self.sys.day = 1;
+                if self.sys.month < 12 {
+                    self.sys.month += 1;
+                } else {
+                    self.sys.month = 1;
+                    self.sys.year = self.sys.year.saturating_add(1);
                 }
             }
         }
@@ -1569,5 +1728,26 @@ impl OrangeShell {
             let _ = self.outbound.remove(0);
         }
         let _ = self.outbound.push(event);
+    }
+}
+
+#[inline]
+const fn is_leap_year(year: u16) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+#[inline]
+const fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
     }
 }

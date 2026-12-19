@@ -136,8 +136,10 @@ impl DirtyTracker {
     pub const DEFAULT_ACTIVE_FRAME_MS: u32 = 16;
     /// Default frame interval during steady continuous rendering (`33 ms` ≈ 30 Hz).
     pub const DEFAULT_CONTINUOUS_FRAME_MS: u32 = 33;
-    /// Default deep-idle sleep interval when nothing requires redraw (`250 ms`).
-    pub const DEFAULT_IDLE_SLEEP_MS: u32 = 250;
+    /// Default deep-idle sleep interval when nothing requires redraw (`2000 ms`).
+    pub const DEFAULT_IDLE_SLEEP_MS: u32 = 2_000;
+    /// Upper bound for smart next-minute idle sleep when completely static (`5000 ms`).
+    pub const MAX_IDLE_SLEEP_MS: u32 = 5_000;
 
     /// Construct a new [`DirtyTracker`] scheduled to render the initial boot frame immediately.
     #[inline]
@@ -221,7 +223,7 @@ impl DirtyTracker {
     /// - `0 ms`: immediate wakeup when state changed or `force_redraw` is set.
     /// - `active_frame_ms` (`16 ms`): high-smoothness 60 Hz cadence while springs/tweens move.
     /// - `continuous_frame_ms` (`33 ms`): steady 30 Hz cadence for live nav/lyrics streams.
-    /// - `idle_sleep_ms` (`250 ms`): low-power idle sleep when nothing needs redraw.
+    /// - `idle_sleep_ms` (`2000 ms` default): low-power idle sleep when nothing needs redraw.
     #[inline]
     pub const fn recommended_sleep_ms(&self) -> u32 {
         if self.force_redraw || self.state_changed() {
@@ -232,6 +234,36 @@ impl DirtyTracker {
             self.continuous_frame_ms
         } else {
             self.idle_sleep_ms
+        }
+    }
+
+    /// Smart power-saving sleep recommendation aware of the next wall-clock minute boundary.
+    ///
+    /// When completely static (no state change, no animations, no continuous rendering), sleeps
+    /// up to [`Self::MAX_IDLE_SLEEP_MS`] (`5000 ms`, or `idle_sleep_ms` if configured higher),
+    /// clamping automatically to `(60 - second) * 1000 ms` as the minute boundary approaches so
+    /// the displayed `HH:MM` clock rolls over promptly without waking the CPU 4×/sec all minute.
+    #[inline]
+    pub const fn recommended_sleep_ms_with_next_minute(&self, second: u8) -> u32 {
+        if self.force_redraw || self.state_changed() {
+            0
+        } else if self.anim_active {
+            self.active_frame_ms
+        } else if self.continuous_render {
+            self.continuous_frame_ms
+        } else {
+            let secs_left = if second < 60 { (60 - second) as u32 } else { 1 };
+            let next_min_ms = secs_left * 1_000;
+            let max_sleep = if self.idle_sleep_ms > Self::MAX_IDLE_SLEEP_MS {
+                self.idle_sleep_ms
+            } else {
+                Self::MAX_IDLE_SLEEP_MS
+            };
+            if next_min_ms < max_sleep {
+                next_min_ms
+            } else {
+                max_sleep
+            }
         }
     }
 }

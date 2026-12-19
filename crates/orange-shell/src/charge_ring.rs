@@ -1,11 +1,11 @@
-//! Long-Press Exit Charge Ring overlay (`0.0 -> 1.0` over `0.85 s` with `EaseOutExpo` arc,
+//! Long-Press Exit Charge Ring overlay (`0.0 -> 1.0` over `0.85 s` with `EaseOutCubic` arc,
 //! gentle `1.0 -> 0.92` screen scale-down, and elastic spring rebound on early release).
 
 use orange_anim::{EaseKind, Spring1D, SpringPreset, clamp, clamp01, lerp};
 use orange_icons::Icon;
 use orange_ui::{
-    RenderBackend, StateHasher, StereoPainter, TextAlign, VIEWPORT_CX, VIEWPORT_CY, VisualProps,
-    depth, draw_ring_gauge, luma,
+    RectF, RenderBackend, StateHasher, StereoPainter, TextAlign, VIEWPORT_CX, VIEWPORT_CY,
+    VisualProps, depth, draw_ring_gauge, luma,
 };
 
 /// Hold duration required to trigger the long-press exit action (`0.85 s`).
@@ -51,7 +51,7 @@ pub struct LongPressCharge {
     holding: bool,
     hold_elapsed_s: f32,
     triggered_this_hold: bool,
-    /// Smooth visual progress in `[0.0, 1.0]`: tracks `EaseOutExpo(raw)` while holding and
+    /// Smooth visual progress in `[0.0, 1.0]`: tracks `EaseOutCubic(raw)` while holding and
     /// spring-rebounds smoothly back to `0.0` if released before completion.
     rebound_spring: Spring1D,
     /// Guard against double-stepping when caller uses `CrownHoldProgress { dt_s }` plus `tick(dt_s)`.
@@ -133,7 +133,7 @@ impl LongPressCharge {
             }
             self.hold_elapsed_s += dt_s;
             let raw = clamp01(self.hold_elapsed_s / LONG_PRESS_DURATION_S);
-            let eased = EaseKind::EaseOutExpo.sample(raw);
+            let eased = EaseKind::EaseOutCubic.sample(raw);
             self.rebound_spring.snap(eased);
 
             if raw >= 1.0 {
@@ -178,7 +178,7 @@ impl LongPressCharge {
         }
     }
 
-    /// Visual eased/rebounding progress (`EaseOutExpo` while charging, spring-damped on release).
+    /// Visual eased/rebounding progress (`EaseOutCubic` while charging, spring-damped on release).
     #[inline]
     pub fn display_progress(&self) -> f32 {
         clamp01(self.rebound_spring.value())
@@ -231,16 +231,38 @@ impl LongPressCharge {
             .with_depth(depth::HOVER)
             .with_opacity(opacity);
 
+        let ring_cx = VIEWPORT_CX;
+        let ring_cy = VIEWPORT_CY - 6.0;
+        let ring_r = 26.0;
+        let label_y = VIEWPORT_CY + 34.0;
+        let label = target.label();
+
         painter.with_layer(layer, |pr| {
-            // Subtle dark radial backing so the ring reads razor-sharp over any active app
+            // Wide dark radial dimming halo attenuating surrounding content
             pr.apply_radial_dim(VIEWPORT_CX, VIEWPORT_CY, 56.0, 0.22, 235);
 
-            // Crisp EaseOutExpo radial charge gauge
+            // Crisp dark circular matte disk (`outer_r + 12 px`) behind the ring so underlying
+            // Quick Panel icons/text never collide with the glowing arc (layer scales alpha).
+            pr.fill_circle(ring_cx, ring_cy, ring_r + 12.0, luma::BG, 215);
+
+            // Clean dark matte capsule pill behind the centered action caption
+            let (label_w, _) = pr.measure_text(label, 12);
+            let pill_w = label_w.max(54.0) + 20.0;
+            let pill_h = 20.0;
+            let pill_rect = RectF::new(
+                VIEWPORT_CX - pill_w * 0.5,
+                label_y - pill_h * 0.5,
+                pill_w,
+                pill_h,
+            );
+            pr.fill_rect(pill_rect, pill_h * 0.5, luma::BG, 224);
+
+            // Crisp EaseOutCubic radial charge gauge
             draw_ring_gauge(
                 pr,
-                VIEWPORT_CX,
-                VIEWPORT_CY - 6.0,
-                26.0,
+                ring_cx,
+                ring_cy,
+                ring_r,
                 2.6,
                 p,
                 luma::SUBTLE,
@@ -252,8 +274,8 @@ impl LongPressCharge {
             let icon_luma = luma::lerp_luma(luma::TEXT, luma::BRIGHT, p);
             pr.draw_icon(
                 target.icon(),
-                VIEWPORT_CX,
-                VIEWPORT_CY - 6.0,
+                ring_cx,
+                ring_cy,
                 20.0,
                 0.0,
                 icon_luma,
@@ -262,9 +284,9 @@ impl LongPressCharge {
 
             // Minimal caption underneath
             pr.draw_text(
-                target.label(),
+                label,
                 VIEWPORT_CX,
-                VIEWPORT_CY + 34.0,
+                label_y,
                 12,
                 luma::BRIGHT,
                 245,
