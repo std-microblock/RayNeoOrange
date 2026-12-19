@@ -13,19 +13,43 @@ use orange_pac::i2c_addr::{IMU_ST_LSM6DSR, IMU_TDK_ICM45608};
 // - GYRO_CONFIG0  (0x1C): [7:4] GYRO_UI_FS_SEL  (1=±2000dps, 2=±1000dps, 3=±500dps, 4=±250dps),
 //                         [3:0] GYRO_ODR        (7=400Hz, 8=200Hz, 9=100Hz, A=50Hz, B=25Hz)
 // - PWR_MGMT0     (0x10): [3:2] GYRO_MODE (10=LP, 11=LN), [1:0] ACCEL_MODE (10=LP, 11=LN)
+// - IREG_ADDR     (0x7C..=0x7D) + IREG_DATA (0x7E): 16-bit indirect register window
+// - REG_MISC2     (0x7F): [1] SOFT_RST (1=soft reset, self-clearing), [0] IREG_DONE (1=ready)
+// - IPREG_TOP1::SREG_CTRL (indirect 0xA200 + 0x67 = 0xA267):
+//                         [1] SREG_DATA_ENDIAN_SEL (0=little-endian POR default, 1=big-endian)
 const ICM_REG_DATA_START: u8 = 0x00; // 0x00..=0x05 accel LE, 0x06..=0x0B gyro LE
 const ICM_REG_PWR_MGMT0: u8 = 0x10;
 const ICM_REG_ACCEL_CONFIG0: u8 = 0x1B;
 const ICM_REG_GYRO_CONFIG0: u8 = 0x1C;
 const ICM_REG_WHO_AM_I: u8 = 0x72;
+const ICM_REG_IREG_ADDR_15_8: u8 = 0x7C; // Followed by 0x7D (IREG_ADDR_7_0) in burst writes
+const ICM_REG_IREG_DATA: u8 = 0x7E;
+const ICM_REG_MISC2: u8 = 0x7F;
+
+const ICM_IPREG_TOP1_BASE: u16 = 0xA200;
+const ICM_IPREG_TOP1_SREG_CTRL_OFFSET: u16 = 0x0067;
+const ICM_IREG_SREG_CTRL: u16 = ICM_IPREG_TOP1_BASE + ICM_IPREG_TOP1_SREG_CTRL_OFFSET; // 0xA267
+const ICM_SREG_DATA_ENDIAN_SEL: u8 = 1 << 1; // Bit 1: 0 = Little-Endian, 1 = Big-Endian
 
 const ICM_WHO_AM_I_EXPECTED: u8 = 0x81;
+const ICM_MISC2_IREG_DONE: u8 = 1 << 0; // Bit 0: 1 = indirect register access complete
+const ICM_MISC2_SOFT_RST: u8 = 1 << 1; // Bit 1: 1 = soft reset (self-clearing)
 const ICM_ACCEL_CFG_4G_200HZ: u8 = 0x38; // FS=3 (±4g) | ODR=8 (200 Hz)
 const ICM_GYRO_CFG_1000DPS_200HZ: u8 = 0x28; // FS=2 (±1000 dps) | ODR=8 (200 Hz)
 const ICM_PWR_ACCEL_GYRO_LN: u8 = 0x0F; // GYRO=LN (11) | ACCEL=LN (11)
 
+const ICM_SOFT_RESET_DELAY_MS: u32 = 2; // DS-000595: soft reset settles in <= 1 ms
+const ICM_GYRO_STARTUP_SETTLE_MS: u32 = 35; // DS-000595: MEMS gyro PLL startup settle time
+const ICM_IREG_GAP_US: u32 = 10; // DS-000595: >= 4 us minimum gap between IREG accesses
+
 const ICM_ACCEL_LSB_PER_G: f32 = 8_192.0; // ±4g -> 32768 / 4 = 8192 LSB/g
 const ICM_GYRO_LSB_PER_DPS: f32 = 32.8; // ±1000 dps -> 32.8 LSB/dps
+
+/// Raw ICM-456xx invalid / data-not-ready sentinel (`-32768` / `0x8000`).
+///
+/// Per TDK DS-000595, ICM-45608 reports `i16::MIN` (`0x8000`) on sensor axes before valid
+/// data is ready or during power-mode startup transitions.
+pub const ICM_INVALID_SAMPLE_SENTINEL: i16 = i16::MIN;
 
 // --- ST LSM6DSR / LSM6DSO registers (7-bit address 0x6A) ---
 // Bitfields verified against ST LSM6DSR / LSM6DSO datasheet (XL_FS_MODE = 0):
@@ -56,6 +80,176 @@ fn driver_now_us() -> u64 {
 #[inline]
 fn driver_now_us() -> u64 {
     0
+}
+
+#[cfg(target_arch = "arm")]
+#[inline]
+fn driver_delay_ms(ms: u32) {
+    orange_hal::time::delay_ms(ms);
+}
+
+#[cfg(not(target_arch = "arm"))]
+#[inline]
+fn driver_delay_ms(_ms: u32) {}
+
+#[cfg(target_arch = "arm")]
+#[inline]
+fn driver_delay_us(us: u32) {
+    orange_hal::time::delay_us(us);
+}
+
+#[cfg(not(target_arch = "arm"))]
+#[inline]
+fn driver_delay_us(_us: u32) {}
+
+/// Error returned when sampling a hardware IMU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImuError {
+    /// Underlying I2C bus transaction failed (NACK, timeout, or invalid bus).
+    I2c(I2cError),
+    /// Sensor returned an invalid / not-ready sample (e.g. ICM-456xx `i16::MIN` / `0x8000` sentinel).
+    DataNotReady,
+}
+
+impl From<I2cError> for ImuError {
+    #[inline]
+    fn from(err: I2cError) -> Self {
+        Self::I2c(err)
+    }
+}
+
+/// Clear `SREG_DATA_ENDIAN_SEL` (bit 1) in ICM-45608 `IPREG_TOP1::SREG_CTRL` (`0xA267`)
+/// to enforce little-endian sensor data registers while preserving all other bits.
+#[inline]
+pub const fn icm_sreg_ctrl_little_endian(current: u8) -> u8 {
+    current & !ICM_SREG_DATA_ENDIAN_SEL
+}
+
+/// Decode a 12-byte little-endian ICM-45608 sensor burst (`0x00..=0x0B`: accel XYZ then gyro XYZ)
+/// configured at `±4g` (`8192 LSB/g`) and `±1000 dps` (`32.8 LSB/dps`).
+///
+/// Rejects any frame where ANY accelerometer or gyroscope axis equals [`ICM_INVALID_SAMPLE_SENTINEL`]
+/// (`i16::MIN` / `-32768` / `0x8000`), returning `Err(ImuError::DataNotReady)` instead of feeding
+/// `-4.0 g` / `-999 dps` garbage into `SpatialStabilizer` or `GestureEngine`.
+pub fn decode_icm45608_sample(buf: &[u8; 12], timestamp_us: u64) -> Result<RawImuSample, ImuError> {
+    let raw_ax = i16::from_le_bytes([buf[0], buf[1]]);
+    let raw_ay = i16::from_le_bytes([buf[2], buf[3]]);
+    let raw_az = i16::from_le_bytes([buf[4], buf[5]]);
+    let raw_gx = i16::from_le_bytes([buf[6], buf[7]]);
+    let raw_gy = i16::from_le_bytes([buf[8], buf[9]]);
+    let raw_gz = i16::from_le_bytes([buf[10], buf[11]]);
+
+    if raw_ax == ICM_INVALID_SAMPLE_SENTINEL
+        || raw_ay == ICM_INVALID_SAMPLE_SENTINEL
+        || raw_az == ICM_INVALID_SAMPLE_SENTINEL
+        || raw_gx == ICM_INVALID_SAMPLE_SENTINEL
+        || raw_gy == ICM_INVALID_SAMPLE_SENTINEL
+        || raw_gz == ICM_INVALID_SAMPLE_SENTINEL
+    {
+        return Err(ImuError::DataNotReady);
+    }
+
+    Ok(RawImuSample {
+        ax_g: raw_ax as f32 / ICM_ACCEL_LSB_PER_G,
+        ay_g: raw_ay as f32 / ICM_ACCEL_LSB_PER_G,
+        az_g: raw_az as f32 / ICM_ACCEL_LSB_PER_G,
+        gx_dps: raw_gx as f32 / ICM_GYRO_LSB_PER_DPS,
+        gy_dps: raw_gy as f32 / ICM_GYRO_LSB_PER_DPS,
+        gz_dps: raw_gz as f32 / ICM_GYRO_LSB_PER_DPS,
+        timestamp_us,
+    })
+}
+
+trait IcmBus {
+    fn read_reg(&self, addr: u8, reg: u8) -> Result<u8, I2cError>;
+    fn write_reg(&self, addr: u8, reg: u8, val: u8) -> Result<(), I2cError>;
+    fn write(&self, addr: u8, bytes: &[u8]) -> Result<(), I2cError>;
+}
+
+impl IcmBus for BesI2c {
+    #[inline]
+    fn read_reg(&self, addr: u8, reg: u8) -> Result<u8, I2cError> {
+        BesI2c::read_reg(self, addr, reg)
+    }
+
+    #[inline]
+    fn write_reg(&self, addr: u8, reg: u8, val: u8) -> Result<(), I2cError> {
+        BesI2c::write_reg(self, addr, reg, val)
+    }
+
+    #[inline]
+    fn write(&self, addr: u8, bytes: &[u8]) -> Result<(), I2cError> {
+        BesI2c::write(self, addr, bytes)
+    }
+}
+
+fn icm_wait_ireg_done<B: IcmBus>(i2c: &B) -> Result<(), I2cError> {
+    for _ in 0..16 {
+        let misc2 = i2c.read_reg(IMU_TDK_ICM45608, ICM_REG_MISC2)?;
+        if (misc2 & ICM_MISC2_IREG_DONE) != 0 {
+            return Ok(());
+        }
+        driver_delay_us(ICM_IREG_GAP_US);
+    }
+    Ok(())
+}
+
+fn icm_read_ireg<B: IcmBus>(i2c: &B, ireg_addr: u16) -> Result<u8, I2cError> {
+    icm_wait_ireg_done(i2c)?;
+    let [hi, lo] = ireg_addr.to_be_bytes();
+    // DS-000595: burst-writing IREG_ADDR_15_8 + IREG_ADDR_7_0 triggers read pre-fetch.
+    i2c.write(IMU_TDK_ICM45608, &[ICM_REG_IREG_ADDR_15_8, hi, lo])?;
+    driver_delay_us(ICM_IREG_GAP_US);
+    icm_wait_ireg_done(i2c)?;
+    let val = i2c.read_reg(IMU_TDK_ICM45608, ICM_REG_IREG_DATA)?;
+    driver_delay_us(ICM_IREG_GAP_US);
+    Ok(val)
+}
+
+fn icm_write_ireg<B: IcmBus>(i2c: &B, ireg_addr: u16, val: u8) -> Result<(), I2cError> {
+    icm_wait_ireg_done(i2c)?;
+    let [hi, lo] = ireg_addr.to_be_bytes();
+    // DS-000595: single burst write of IREG_ADDR_15_8, IREG_ADDR_7_0, and IREG_DATA
+    // commits directly without triggering an intermediate read pre-fetch.
+    i2c.write(IMU_TDK_ICM45608, &[ICM_REG_IREG_ADDR_15_8, hi, lo, val])?;
+    driver_delay_us(ICM_IREG_GAP_US);
+    icm_wait_ireg_done(i2c)?;
+    Ok(())
+}
+
+fn init_icm45608_bus<B: IcmBus>(i2c: &B) -> Result<(), I2cError> {
+    // 1. Warm-reboot clean init: soft reset (REG_MISC2 0x7F = 0x02) and wait 2 ms so any
+    //    leftover Stock 1.0.8.13 state (FIFO, endianness, ODR/FSR, power mode) is cleared.
+    i2c.write_reg(IMU_TDK_ICM45608, ICM_REG_MISC2, ICM_MISC2_SOFT_RST)?;
+    driver_delay_ms(ICM_SOFT_RESET_DELAY_MS);
+
+    // 2. Configure accel (±4g, 200 Hz) and gyro (±1000 dps, 200 Hz) while sensors are off.
+    i2c.write_reg(
+        IMU_TDK_ICM45608,
+        ICM_REG_ACCEL_CONFIG0,
+        ICM_ACCEL_CFG_4G_200HZ,
+    )?;
+    i2c.write_reg(
+        IMU_TDK_ICM45608,
+        ICM_REG_GYRO_CONFIG0,
+        ICM_GYRO_CFG_1000DPS_200HZ,
+    )?;
+
+    // 3. Power on Accel + Gyro Low-Noise mode and wait 35 ms for the MEMS gyro PLL to settle
+    //    (also ensures internal MCLK/RCOSC is active before indirect IPREG_TOP1 access).
+    i2c.write_reg(IMU_TDK_ICM45608, ICM_REG_PWR_MGMT0, ICM_PWR_ACCEL_GYRO_LN)?;
+    driver_delay_ms(ICM_GYRO_STARTUP_SETTLE_MS);
+
+    // 4. Explicitly ensure little-endian sensor registers in IPREG_TOP1::SREG_CTRL (0xA267 =
+    //    0xA200 + 0x67): clear bit 1 (SREG_DATA_ENDIAN_SEL = 0) while preserving other bits.
+    let sreg_ctrl = icm_read_ireg(i2c, ICM_IREG_SREG_CTRL)?;
+    icm_write_ireg(
+        i2c,
+        ICM_IREG_SREG_CTRL,
+        icm_sreg_ctrl_little_endian(sreg_ctrl),
+    )?;
+
+    Ok(())
 }
 
 /// Detected or configured IMU backend.
@@ -563,33 +757,14 @@ impl ImuDriver {
         // 1. Probe TDK ICM45608 at 0x68 (WHO_AM_I reg 0x72 == 0x81)
         if let Ok(id) = i2c.read_reg(IMU_TDK_ICM45608, ICM_REG_WHO_AM_I)
             && id == ICM_WHO_AM_I_EXPECTED
+            && init_icm45608_bus(&i2c).is_ok()
         {
-            let ok = i2c
-                .write_reg(
-                    IMU_TDK_ICM45608,
-                    ICM_REG_ACCEL_CONFIG0,
-                    ICM_ACCEL_CFG_4G_200HZ,
-                )
-                .and_then(|()| {
-                    i2c.write_reg(
-                        IMU_TDK_ICM45608,
-                        ICM_REG_GYRO_CONFIG0,
-                        ICM_GYRO_CFG_1000DPS_200HZ,
-                    )
-                })
-                .and_then(|()| {
-                    i2c.write_reg(IMU_TDK_ICM45608, ICM_REG_PWR_MGMT0, ICM_PWR_ACCEL_GYRO_LN)
-                })
-                .is_ok();
-
-            if ok {
-                return Self {
-                    i2c: Some(i2c),
-                    kind: ImuKind::Icm45608,
-                    who_am_i: id,
-                    sim,
-                };
-            }
+            return Self {
+                i2c: Some(i2c),
+                kind: ImuKind::Icm45608,
+                who_am_i: id,
+                sim,
+            };
         }
 
         // 2. Probe ST LSM6DSR (0x6B) / LSM6DSO (0x6C) at 0x6A (WHO_AM_I reg 0x0F)
@@ -682,42 +857,33 @@ impl ImuDriver {
 
     /// Read a 6-axis sample from the active IMU (or `SimulatedMotionSource`).
     ///
-    /// Returns `Err(I2cError::Nack)` if `kind() == ImuKind::None`.
-    pub fn read_sample(&self) -> Result<RawImuSample, I2cError> {
+    /// Returns `Err(ImuError::I2c(I2cError::Nack))` if `kind() == ImuKind::None`, or
+    /// `Err(ImuError::DataNotReady)` if ICM-45608 reports its invalid-data sentinel (`i16::MIN`).
+    pub fn read_sample(&self) -> Result<RawImuSample, ImuError> {
         match self.kind {
             ImuKind::Icm45608 => self.read_icm45608(),
             ImuKind::Lsm6dsr => self.read_lsm6dsr(),
             ImuKind::Simulated => Ok(self.sim.read_now()),
-            ImuKind::None => Err(I2cError::Nack),
+            ImuKind::None => Err(ImuError::I2c(I2cError::Nack)),
         }
     }
 
-    fn read_icm45608(&self) -> Result<RawImuSample, I2cError> {
-        let i2c = self.i2c.as_ref().ok_or(I2cError::InvalidBus)?;
+    fn read_icm45608(&self) -> Result<RawImuSample, ImuError> {
+        let i2c = self
+            .i2c
+            .as_ref()
+            .ok_or(ImuError::I2c(I2cError::InvalidBus))?;
         let mut buf = [0u8; 12];
         i2c.write_read(IMU_TDK_ICM45608, &[ICM_REG_DATA_START], &mut buf)?;
         let ts = driver_now_us();
-
-        let ax = i16::from_le_bytes([buf[0], buf[1]]) as f32 / ICM_ACCEL_LSB_PER_G;
-        let ay = i16::from_le_bytes([buf[2], buf[3]]) as f32 / ICM_ACCEL_LSB_PER_G;
-        let az = i16::from_le_bytes([buf[4], buf[5]]) as f32 / ICM_ACCEL_LSB_PER_G;
-        let gx = i16::from_le_bytes([buf[6], buf[7]]) as f32 / ICM_GYRO_LSB_PER_DPS;
-        let gy = i16::from_le_bytes([buf[8], buf[9]]) as f32 / ICM_GYRO_LSB_PER_DPS;
-        let gz = i16::from_le_bytes([buf[10], buf[11]]) as f32 / ICM_GYRO_LSB_PER_DPS;
-
-        Ok(RawImuSample {
-            ax_g: ax,
-            ay_g: ay,
-            az_g: az,
-            gx_dps: gx,
-            gy_dps: gy,
-            gz_dps: gz,
-            timestamp_us: ts,
-        })
+        decode_icm45608_sample(&buf, ts)
     }
 
-    fn read_lsm6dsr(&self) -> Result<RawImuSample, I2cError> {
-        let i2c = self.i2c.as_ref().ok_or(I2cError::InvalidBus)?;
+    fn read_lsm6dsr(&self) -> Result<RawImuSample, ImuError> {
+        let i2c = self
+            .i2c
+            .as_ref()
+            .ok_or(ImuError::I2c(I2cError::InvalidBus))?;
         let mut buf = [0u8; 12];
         i2c.write_read(IMU_ST_LSM6DSR, &[LSM_REG_DATA_START], &mut buf)?;
         let ts = driver_now_us();
@@ -744,6 +910,81 @@ impl ImuDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::RefCell;
+    use heapless::Vec;
+
+    fn pack_icm_sample(axes: [i16; 6]) -> [u8; 12] {
+        let mut buf = [0u8; 12];
+        for (i, v) in axes.into_iter().enumerate() {
+            let le = v.to_le_bytes();
+            buf[i * 2] = le[0];
+            buf[i * 2 + 1] = le[1];
+        }
+        buf
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MockOp {
+        WriteReg(u8, u8),
+        WriteBurst([u8; 4], usize),
+    }
+
+    struct MockIcmBus {
+        sreg_ctrl: RefCell<u8>,
+        ireg_addr: RefCell<u16>,
+        ops: RefCell<Vec<MockOp, 16>>,
+    }
+
+    impl MockIcmBus {
+        fn new(initial_sreg_ctrl: u8) -> Self {
+            Self {
+                sreg_ctrl: RefCell::new(initial_sreg_ctrl),
+                ireg_addr: RefCell::new(0),
+                ops: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl IcmBus for MockIcmBus {
+        fn read_reg(&self, addr: u8, reg: u8) -> Result<u8, I2cError> {
+            assert_eq!(addr, IMU_TDK_ICM45608);
+            match reg {
+                ICM_REG_MISC2 => Ok(ICM_MISC2_IREG_DONE),
+                ICM_REG_IREG_DATA => {
+                    assert_eq!(*self.ireg_addr.borrow(), ICM_IREG_SREG_CTRL);
+                    Ok(*self.sreg_ctrl.borrow())
+                }
+                _ => Err(I2cError::Nack),
+            }
+        }
+
+        fn write_reg(&self, addr: u8, reg: u8, val: u8) -> Result<(), I2cError> {
+            assert_eq!(addr, IMU_TDK_ICM45608);
+            self.ops
+                .borrow_mut()
+                .push(MockOp::WriteReg(reg, val))
+                .expect("op log capacity");
+            Ok(())
+        }
+
+        fn write(&self, addr: u8, bytes: &[u8]) -> Result<(), I2cError> {
+            assert_eq!(addr, IMU_TDK_ICM45608);
+            let mut fixed = [0u8; 4];
+            fixed[..bytes.len()].copy_from_slice(bytes);
+            self.ops
+                .borrow_mut()
+                .push(MockOp::WriteBurst(fixed, bytes.len()))
+                .expect("op log capacity");
+            if bytes.len() >= 3 && bytes[0] == ICM_REG_IREG_ADDR_15_8 {
+                let ireg_addr = u16::from_be_bytes([bytes[1], bytes[2]]);
+                *self.ireg_addr.borrow_mut() = ireg_addr;
+                if bytes.len() == 4 && ireg_addr == ICM_IREG_SREG_CTRL {
+                    *self.sreg_ctrl.borrow_mut() = bytes[3];
+                }
+            }
+            Ok(())
+        }
+    }
 
     #[test]
     fn imu_register_encodings_match_4g_200hz_datasheets() {
@@ -759,6 +1000,18 @@ mod tests {
         assert_eq!(ICM_GYRO_CFG_1000DPS_200HZ & 0x0F, 0x08);
         assert_eq!(ICM_PWR_ACCEL_GYRO_LN, 0x0F);
 
+        // ICM45608: soft reset (REG_MISC2 0x7F = 0x02), IPREG_TOP1::SREG_CTRL (0xA267),
+        //           and DS-000595 reset / gyro PLL settle delays.
+        assert_eq!(ICM_REG_MISC2, 0x7F);
+        assert_eq!(ICM_MISC2_SOFT_RST, 0x02);
+        assert_eq!(ICM_IREG_SREG_CTRL, 0xA267);
+        assert_eq!(ICM_SREG_DATA_ENDIAN_SEL, 0x02);
+        assert_eq!(ICM_SOFT_RESET_DELAY_MS, 2);
+        assert_eq!(ICM_GYRO_STARTUP_SETTLE_MS, 35);
+        assert_eq!(icm_sreg_ctrl_little_endian(0x00), 0x00);
+        assert_eq!(icm_sreg_ctrl_little_endian(0x02), 0x00);
+        assert_eq!(icm_sreg_ctrl_little_endian(0x0A), 0x08);
+
         // ST LSM6DSR/O: CTRL1_XL = 208 Hz (0x50) | ±4g (0x08) => 0x58, 0.122 mg/LSB
         assert_eq!(LSM_CTRL1_XL_208HZ_4G, 0x58);
         assert!((LSM_ACCEL_G_PER_LSB - 0.000_122).abs() < 1e-7);
@@ -766,5 +1019,67 @@ mod tests {
         // ST LSM6DSR/O: CTRL2_G = 208 Hz (0x50) | ±1000 dps (0x08) => 0x58, 35 mdps/LSB
         assert_eq!(LSM_CTRL2_G_208HZ_1000DPS, 0x58);
         assert!((LSM_GYRO_DPS_PER_LSB - 0.035).abs() < 1e-6);
+    }
+
+    #[test]
+    fn icm45608_decode_rejects_i16_min_sentinel_and_decodes_valid_samples() {
+        // Stationary +1.0 g on Z, ±100 dps on X/Y, -50 dps on Z (exact ±4g / ±1000 dps scaling).
+        let valid_buf = pack_icm_sample([0, -4096, 8192, 3280, -3280, -1640]);
+        let s = decode_icm45608_sample(&valid_buf, 123_456).expect("valid sample should decode");
+        assert_eq!(s.timestamp_us, 123_456);
+        assert!((s.ax_g - 0.0).abs() < 1e-6);
+        assert!((s.ay_g - (-0.5)).abs() < 1e-6);
+        assert!((s.az_g - 1.0).abs() < 1e-6);
+        assert!((s.gx_dps - 100.0).abs() < 1e-4);
+        assert!((s.gy_dps - (-100.0)).abs() < 1e-4);
+        assert!((s.gz_dps - (-50.0)).abs() < 1e-4);
+
+        // Extreme valid signed values (i16::MIN + 1 = -32767 and i16::MAX = +32767) must pass.
+        let extreme_buf = pack_icm_sample([i16::MIN + 1, i16::MAX, 0, i16::MAX, i16::MIN + 1, 0]);
+        let ext = decode_icm45608_sample(&extreme_buf, 999).expect("±32767 must be accepted");
+        assert!((ext.ax_g - (-32767.0 / 8192.0)).abs() < 1e-5);
+        assert!((ext.ay_g - (32767.0 / 8192.0)).abs() < 1e-5);
+        assert!((ext.gx_dps - (32767.0 / 32.8)).abs() < 1e-3);
+        assert!((ext.gy_dps - (-32767.0 / 32.8)).abs() < 1e-3);
+
+        // ICM-456xx invalid-data sentinel i16::MIN (-32768 / 0x8000) on ANY axis must be rejected.
+        for bad_axis in 0..6 {
+            let mut axes = [0i16, 0, 8192, 0, 0, 0];
+            axes[bad_axis] = i16::MIN;
+            let buf = pack_icm_sample(axes);
+            assert_eq!(
+                decode_icm45608_sample(&buf, 42),
+                Err(ImuError::DataNotReady),
+                "axis {bad_axis} sentinel i16::MIN must be rejected"
+            );
+        }
+
+        // All-sentinel startup burst (all 6 axes = 0x8000 LE) must also be rejected.
+        let all_bad = pack_icm_sample([i16::MIN; 6]);
+        assert_eq!(
+            decode_icm45608_sample(&all_bad, 0),
+            Err(ImuError::DataNotReady)
+        );
+    }
+
+    #[test]
+    fn icm45608_warm_reboot_init_soft_resets_and_clears_big_endian_flag() {
+        // Simulate a warm reboot where SREG_CTRL had SREG_DATA_ENDIAN_SEL (bit 1) set plus bit 3.
+        let bus = MockIcmBus::new(0x0A);
+        init_icm45608_bus(&bus).expect("ICM45608 init should succeed");
+
+        assert_eq!(*bus.sreg_ctrl.borrow(), 0x08);
+        let ops = bus.ops.borrow();
+        assert_eq!(
+            ops.as_slice(),
+            &[
+                MockOp::WriteReg(ICM_REG_MISC2, ICM_MISC2_SOFT_RST),
+                MockOp::WriteReg(ICM_REG_ACCEL_CONFIG0, ICM_ACCEL_CFG_4G_200HZ),
+                MockOp::WriteReg(ICM_REG_GYRO_CONFIG0, ICM_GYRO_CFG_1000DPS_200HZ),
+                MockOp::WriteReg(ICM_REG_PWR_MGMT0, ICM_PWR_ACCEL_GYRO_LN),
+                MockOp::WriteBurst([ICM_REG_IREG_ADDR_15_8, 0xA2, 0x67, 0x00], 3),
+                MockOp::WriteBurst([ICM_REG_IREG_ADDR_15_8, 0xA2, 0x67, 0x08], 4),
+            ]
+        );
     }
 }

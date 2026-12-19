@@ -599,8 +599,8 @@ impl GestureEngine {
         // Track baseline gravity smoothly whenever not mid-impulse so sharp taps don't drag LP.
         if !self.tap_active && dt_s > 0.0 {
             let alpha = dt_s / (ACCEL_LP_TAU_S + dt_s);
-            for i in 0..3 {
-                self.accel_lp[i] += alpha * (accel_g[i] - self.accel_lp[i]);
+            for (lp, &acc) in self.accel_lp.iter_mut().zip(accel_g.iter()) {
+                *lp += alpha * (acc - *lp);
             }
         }
 

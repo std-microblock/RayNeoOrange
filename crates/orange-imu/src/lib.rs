@@ -13,7 +13,8 @@ pub use calibration::{
     GyroBiasConfig, GyroBiasEstimator, MountMatrix, VENUS_DEFAULT_MOUNT_EULER_DEG,
 };
 pub use driver::{
-    ImuDriver, ImuKind, RawImuSample, SimGestureBurst, SimMotionProfile, SimulatedMotionSource,
+    ICM_INVALID_SAMPLE_SENTINEL, ImuDriver, ImuError, ImuKind, RawImuSample, SimGestureBurst,
+    SimMotionProfile, SimulatedMotionSource, decode_icm45608_sample, icm_sreg_ctrl_little_endian,
 };
 pub use gestures::{
     GestureConfig, GestureEngine, GestureEvent, ReaderControlConfig, ReaderHeadControl, WakeMode,
