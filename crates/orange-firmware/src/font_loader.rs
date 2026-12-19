@@ -30,8 +30,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_futures::yield_now;
 use orange_font::{FontData, GlyphAtlas, TtfFont};
-use orange_gpu::{SourceDesc, to_gpu_bus_addr};
-use orange_gpu_backend::GpuMaskTextures;
+use orange_gpu::{PathBuf, SourceDesc, to_gpu_bus_addr};
+use orange_gpu_backend::{GpuMaskTextures, ICON_PATH_WORDS};
 use orange_hal::log_println;
 use orange_pac::mem;
 use orange_storage::{
@@ -94,16 +94,23 @@ struct StaticMaskTextures(UnsafeCell<GpuMaskTextures>);
 // SAFETY: Populated once during single-threaded display init before GC265 reads them.
 unsafe impl Sync for StaticMaskTextures {}
 
+struct StaticIconPath(UnsafeCell<PathBuf<ICON_PATH_WORDS>>);
+// SAFETY: Exclusive `&'static mut` ownership is handed out at most once via `GRAPHICS_TAKEN`.
+unsafe impl Sync for StaticIconPath {}
+
 static GLYPH_ATLAS: StaticGlyphAtlas = StaticGlyphAtlas(UnsafeCell::new(GlyphAtlas::new()));
 static MASK_TEXTURES: StaticMaskTextures = StaticMaskTextures(UnsafeCell::new(GpuMaskTextures::new()));
+static ICON_PATH_SCRATCH: StaticIconPath = StaticIconPath(UnsafeCell::new(PathBuf::new()));
 static GRAPHICS_TAKEN: AtomicBool = AtomicBool::new(false);
 
-/// Owned handle to the static DTCM `A8` glyph atlas and pre-baked `L8` overlay textures.
+/// Owned handle to the static DTCM `A8` glyph atlas, pre-baked `L8` overlay textures, and
+/// reusable `.bss` icon path scratch buffer (eliminating 2.5 KiB per-call stack frames).
 pub struct GraphicsBuffers {
     pub atlas: &'static mut GlyphAtlas<512, 256, 256>,
     pub atlas_bus_addr: u32,
     pub radial_mask_src: SourceDesc,
     pub edge_fade_src: SourceDesc,
+    pub icon_scratch: &'static mut PathBuf<ICON_PATH_WORDS>,
 }
 
 /// Acquire the static 64-byte-aligned DTCM [`GlyphAtlas`] and populate [`GpuMaskTextures`].
@@ -120,6 +127,7 @@ pub fn init_graphics_buffers() -> Option<GraphicsBuffers> {
     // SAFETY: Atomic CAS guarantees unique one-time initialization and exclusive `&'static mut`.
     let atlas = unsafe { &mut *GLYPH_ATLAS.0.get() };
     let masks = unsafe { &mut *MASK_TEXTURES.0.get() };
+    let icon_scratch = unsafe { &mut *ICON_PATH_SCRATCH.0.get() };
     masks.populate();
     // DTCM is Normal Non-Cacheable; DSB ensures pre-baked mask texels are globally visible on SysBus.
     cortex_m::asm::dsb();
@@ -137,6 +145,7 @@ pub fn init_graphics_buffers() -> Option<GraphicsBuffers> {
         atlas_bus_addr,
         radial_mask_src,
         edge_fade_src,
+        icon_scratch,
     })
 }
 

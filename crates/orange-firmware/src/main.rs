@@ -60,6 +60,10 @@ const TRIAL_DURATION_MS: Option<u64> = Some(2_500);
 
 /// Critical low-battery threshold (%) at which RayNeoOrange cleanly rolls back to Stock.
 const CRITICAL_LOW_BATTERY_PCT: u8 = 10;
+/// Critical minimum cell voltage (mV) backup threshold alongside percentage check.
+const CRITICAL_LOW_BATTERY_MV: u16 = 3_350;
+/// Consecutive 500 ms watchdog beats (1.5 s) required to debounce critical low-battery rollback.
+const LOW_BATTERY_DEBOUNCE_BEATS: u8 = 3;
 
 /// Maximum Rust payload staged in DTCM RAM for 5-second BLE Fast Rust OTA (`512 KiB`,
 /// fits well inside the 760 KiB `0x30A9_2000..0x30B5_0000` NOR slot).
@@ -88,6 +92,25 @@ unsafe impl Sync for StaticShell {}
 static OS_APPS_SLOT: StaticApps = StaticApps(UnsafeCell::new(MaybeUninit::uninit()));
 static OS_SHELL_SLOT: StaticShell = StaticShell(UnsafeCell::new(MaybeUninit::uninit()));
 static OS_RUNTIME_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Construct [`OrangeAppSet`] and [`OrangeShell`] in static `.bss` storage inside a `#[inline(never)]`
+/// helper so LLVM never hoists one-time initialization temporaries into `display_ui_task`'s
+/// persistent async state-machine frame on every poll.
+#[inline(never)]
+fn init_os_runtime() -> (&'static mut OrangeAppSet, &'static mut OrangeShell) {
+    assert!(
+        OS_RUNTIME_TAKEN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok(),
+        "OS runtime already initialized"
+    );
+    unsafe {
+        let apps = OrangeAppSet::init_in_place(&mut *OS_APPS_SLOT.0.get());
+        let shell_slot = &mut *OS_SHELL_SLOT.0.get();
+        let shell = shell_slot.write(OrangeShell::new_active(apps));
+        (apps, shell)
+    }
+}
 
 // ============================================================================
 // BLE 0xF3 Remote Diagnostics & Fast Rust OTA Provider (100% Preserved)
@@ -120,12 +143,7 @@ impl DiagProvider for OrangeDiagProvider {
     }
 
     fn battery_level_pct(&self) -> u8 {
-        let st = snapshot_diag();
-        if st.battery_left_pct > 0 {
-            st.battery_left_pct
-        } else {
-            82
-        }
+        snapshot_diag().min_battery_pct().unwrap_or(82)
     }
 
     fn can_end_trial(&self) -> bool {
@@ -216,8 +234,9 @@ impl DiagProvider for OrangeDiagProvider {
             let _ = write!(out, "{{\"ok\":0,\"err\":\"bad_size\",\"max\":{}}}", max_sz);
             return;
         }
-        let bat = snapshot_diag().battery_left_pct;
-        if bat > 0 && bat < 20 {
+        if let Some(bat) = snapshot_diag().min_battery_pct()
+            && bat < 20
+        {
             let _ = write!(out, "{{\"ok\":0,\"err\":\"low_battery\",\"bat\":{}}}", bat);
             return;
         }
@@ -344,6 +363,7 @@ impl DiagProvider for OrangeDiagProvider {
 #[embassy_executor::task]
 async fn watchdog_task() {
     let mut beat: u32 = 0;
+    let mut low_bat_streak: u8 = 0;
     loop {
         orange_boot::watchdog_feed();
 
@@ -371,12 +391,24 @@ async fn watchdog_task() {
         }
 
         let st = snapshot_diag();
-        if st.battery_left_pct > 0 && st.battery_left_pct <= CRITICAL_LOW_BATTERY_PCT {
-            log_println!(
-                "[TRIAL] critical low battery ({}%) -> clean reset to stock fallback",
-                st.battery_left_pct
-            );
-            orange_boot::end_trial_and_rollback();
+        let low_soc = st
+            .min_battery_pct()
+            .is_some_and(|pct| pct <= CRITICAL_LOW_BATTERY_PCT);
+        let low_mv =
+            st.battery_valid && st.battery_mv > 0 && st.battery_mv < CRITICAL_LOW_BATTERY_MV;
+        if low_soc || low_mv {
+            low_bat_streak = low_bat_streak.saturating_add(1);
+            if low_bat_streak >= LOW_BATTERY_DEBOUNCE_BEATS {
+                log_println!(
+                    "[TRIAL] critical low battery (L={}% R={}% {}mV) -> clean reset to stock fallback",
+                    st.battery_left_pct,
+                    st.battery_right_pct,
+                    st.battery_mv
+                );
+                orange_boot::end_trial_and_rollback();
+            }
+        } else {
+            low_bat_streak = 0;
         }
 
         // Compact 1 Hz [SYS] log (watchdog fed at 2 Hz).
@@ -446,6 +478,7 @@ fn sync_bt_diag_state(bt: &BtController) {
 async fn handle_ble_app_event(ev: BleAppEvent, diag: &mut OrangeDiagProvider) {
     match ev {
         BleAppEvent::Connected { handle } => {
+            diag.abort_ota();
             log_println!("[BT] BLE connected handle=0x{:04X}", handle);
             post_os_event(OsEvent::BleConnected(true));
         }
@@ -791,15 +824,18 @@ async fn imu_task() {
             }
         }
 
-        // 200 Hz (5 ms) when active or wake-enabled; throttle to 50 Hz (20 ms) when temples folded
-        // or when screen is asleep with pitch-wake disabled.
+        // 200 Hz (5 ms) when active (tap + spatial tracking); 40 Hz (25 ms) while asleep with
+        // pitch-wake enabled (saves 80% I2C1/CPU wakeups); 20 Hz (50 ms) when temples folded or
+        // asleep with pitch-wake disabled.
         let temple_open = TEMPLE_OPEN_ATOMIC.load(Ordering::Relaxed);
         let screen_active = SCREEN_ACTIVE_ATOMIC.load(Ordering::Relaxed);
         let wake_enabled = synced_wake != 0;
-        let poll_ms = if temple_open && (screen_active || wake_enabled) {
+        let poll_ms = if temple_open && screen_active {
             5
+        } else if temple_open && wake_enabled {
+            25
         } else {
-            20
+            50
         };
         Timer::after(Duration::from_millis(poll_ms)).await;
     }
@@ -818,6 +854,8 @@ async fn sensors_task() {
     let _ = hub.set_status_led_rgb(48, 16, 0);
 
     let telem = hub.read_telemetry();
+    // Shut down AW21104 charge pump (`GCR.CHIPEN = 0`) right after the brief boot glow to save mW.
+    let _ = hub.set_status_led_rgb(0, 0, 0);
     orange_boot::set_boot_stage(50);
 
     let crown_id = telem.crown_ids.map(|c| c.2 as u32).unwrap_or(0);
@@ -860,11 +898,15 @@ async fn sensors_task() {
     let mut last_bat_r = telem.batteries.right.soc_pct;
     let mut last_temple_open = !telem.temple_folded;
     let mut last_minute = telem.rtc.minute;
+    let mut ambient_ema: f32 = telem.recommended_brightness as f32;
+    let mut last_ambient_pwm: u8 = telem.recommended_brightness;
+    let init_bat_valid = last_bat_l > 0 || last_bat_r > 0 || telem.batteries.min_voltage_mv() > 0;
     TEMPLE_OPEN_ATOMIC.store(last_temple_open, Ordering::Relaxed);
     update_diag(|s| {
         s.battery_left_pct = last_bat_l;
         s.battery_right_pct = last_bat_r;
         s.battery_mv = telem.batteries.min_voltage_mv();
+        s.battery_valid = init_bat_valid;
         s.temple_open = last_temple_open;
         s.light_lux = telem.ambient_lux;
     });
@@ -1022,21 +1064,36 @@ async fn sensors_task() {
             let bat_mv = t.batteries.min_voltage_mv();
             let temple_open = !t.temple_folded;
 
+            let bat_valid = bat_l > 0 || bat_r > 0 || bat_mv > 0;
             TEMPLE_OPEN_ATOMIC.store(temple_open, Ordering::Relaxed);
             update_diag(|s| {
                 s.battery_left_pct = bat_l;
                 s.battery_right_pct = bat_r;
                 s.battery_mv = bat_mv;
+                if bat_valid {
+                    s.battery_valid = true;
+                }
                 s.temple_open = temple_open;
                 s.light_lux = t.ambient_lux;
             });
+
+            // Smooth zero-redraw ambient auto-brightness when a real W1160 lux sensor is online
+            // and the waveguide display is active (never fires in Renode where ambient_present=false).
+            let screen_on = SCREEN_ACTIVE_ATOMIC.load(Ordering::Relaxed);
+            if t.ambient_present && screen_on {
+                ambient_ema += 0.25 * (t.recommended_brightness as f32 - ambient_ema);
+                let target_pwm = (ambient_ema + 0.5).clamp(24.0, 255.0) as u8;
+                if target_pwm.abs_diff(last_ambient_pwm) >= 5 {
+                    last_ambient_pwm = target_pwm;
+                    post_os_event(OsEvent::AmbientBrightness(target_pwm));
+                }
+            }
 
             // Avoid waking display_ui_task while asleep unless temple state changed.
             let changed = bat_l != last_bat_l
                 || bat_r != last_bat_r
                 || temple_open != last_temple_open
                 || t.rtc.minute != last_minute;
-            let screen_on = SCREEN_ACTIVE_ATOMIC.load(Ordering::Relaxed);
             if temple_open != last_temple_open || (screen_on && changed) {
                 last_bat_l = bat_l;
                 last_bat_r = bat_r;
@@ -1062,7 +1119,9 @@ fn apply_os_event(
     ev: OsEvent,
     shell: &mut OrangeShell,
     apps: &mut OrangeAppSet,
+    display: &mut DisplayController,
     phone_clock_synced: &mut bool,
+    manual_brightness_override: &mut bool,
 ) {
     match ev {
         OsEvent::CrownRotate(steps) => shell.handle_input(ShellInput::CrownRotate(steps), apps),
@@ -1152,12 +1211,24 @@ fn apply_os_event(
                 sys.second = rtc.second;
             }
         }
+        OsEvent::AmbientBrightness(hw_pwm) => {
+            // Apply directly to IV654DSF reg 0x3E without mutating `shell.system().brightness`
+            // so `DirtyTracker` never triggers GPU/framebuffer redraws on static scenes!
+            if !*manual_brightness_override && display.is_powered() {
+                display.set_brightness(hw_pwm);
+            }
+        }
     }
 }
 
-fn apply_hardware_setting(setting: HardwareSetting, display: &mut DisplayController) {
+fn apply_hardware_setting(
+    setting: HardwareSetting,
+    display: &mut DisplayController,
+    manual_brightness_override: &mut bool,
+) {
     match setting {
         HardwareSetting::Brightness(b) => {
+            *manual_brightness_override = true;
             display.set_brightness(b);
         }
         HardwareSetting::DistancePreset(p) => {
@@ -1176,6 +1247,7 @@ fn apply_hardware_setting(setting: HardwareSetting, display: &mut DisplayControl
         }
         HardwareSetting::ParallaxPct(_) | HardwareSetting::LightHome(_) => {}
         HardwareSetting::All(all) => {
+            *manual_brightness_override = true;
             display.set_brightness(all.brightness);
             let preset = distance_preset_from_u8(all.distance_preset);
             display.set_distance(preset);
@@ -1187,7 +1259,11 @@ fn apply_hardware_setting(setting: HardwareSetting, display: &mut DisplayControl
     }
 }
 
-async fn dispatch_shell_outbound(shell: &mut OrangeShell, display: &mut DisplayController) {
+async fn dispatch_shell_outbound(
+    shell: &mut OrangeShell,
+    display: &mut DisplayController,
+    manual_brightness_override: &mut bool,
+) {
     for ev in shell.drain_outbound() {
         match ev {
             ShellOutbound::HandoffEndedByGlasses => {
@@ -1209,7 +1285,7 @@ async fn dispatch_shell_outbound(shell: &mut OrangeShell, display: &mut DisplayC
                 post_ble_outbound(BleOutbound::SettingsSync(sync));
             }
             ShellOutbound::ApplyHardwareSetting(setting) => {
-                apply_hardware_setting(setting, display);
+                apply_hardware_setting(setting, display, manual_brightness_override);
             }
             ShellOutbound::RequestStockRollback => {
                 log_println!("[SHELL] Stock OS rollback confirmed -> resetting in 150ms");
@@ -1240,6 +1316,7 @@ fn record_eye_commands(
             gfx.radial_mask_src,
             gfx.edge_fade_src,
         )
+        .with_icon_scratch(gfx.icon_scratch)
         .with_optional_font(font_ref, font_data);
         let mut painter = StereoPainter::new(&mut backend);
         shell.render_eye(&mut painter, eye_sign, apps);
@@ -1437,26 +1514,23 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
     let font_ref: Option<&TtfFont> = mounted_font.as_ref().map(|m| &m.ttf);
     let font_data_ref: Option<&FirmwareFontData> = mounted_font.as_ref().map(|m| m.data);
 
-    // Construct OrangeAppSet + OrangeShell directly in static `.bss` storage (zero 16 KiB stack frames).
-    assert!(
-        OS_RUNTIME_TAKEN
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok(),
-        "OS runtime already initialized"
-    );
-    let (apps, shell) = unsafe {
-        let apps = OrangeAppSet::init_in_place(&mut *OS_APPS_SLOT.0.get());
-        let shell_slot = &mut *OS_SHELL_SLOT.0.get();
-        let shell = shell_slot.write(OrangeShell::new_active(apps));
-        (apps, shell)
-    };
+    // Construct OrangeAppSet + OrangeShell inside a `#[inline(never)]` helper so LLVM never
+    // hoists one-time init temporaries into `display_ui_task`'s persistent async stack frame.
+    let (apps, shell) = init_os_runtime();
 
     shell.system_mut().font_ready = font_ready;
     update_diag(|s| s.font_ready = font_ready);
 
     // Sync initial hardware display & IMU atomics from Shell defaults.
+    let mut manual_brightness_override = false;
     let init_settings = shell.settings_sync();
-    apply_hardware_setting(HardwareSetting::All(init_settings), &mut display);
+    apply_hardware_setting(
+        HardwareSetting::All(init_settings),
+        &mut display,
+        &mut manual_brightness_override,
+    );
+    // Allow smooth W1160 ambient adaptation after boot defaults unless the user overrides it.
+    manual_brightness_override = false;
     if let Some(ref mf) = mounted_font {
         log_println!(
             "[OS] RayNeoOrange Shell active | app={:?} font='{}' ({}KiB {}) br={} dist={}",
@@ -1500,10 +1574,24 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
 
         // 1. Drain wakeup event + all queued OS events into OrangeShell & apps.
         if let Some(ev) = pending_event.take() {
-            apply_os_event(ev, shell, apps, &mut phone_clock_synced);
+            apply_os_event(
+                ev,
+                shell,
+                apps,
+                &mut display,
+                &mut phone_clock_synced,
+                &mut manual_brightness_override,
+            );
         }
         while let Ok(ev) = OS_EVENT_CH.try_receive() {
-            apply_os_event(ev, shell, apps, &mut phone_clock_synced);
+            apply_os_event(
+                ev,
+                shell,
+                apps,
+                &mut display,
+                &mut phone_clock_synced,
+                &mut manual_brightness_override,
+            );
         }
 
         // 2. Advance shell timers, springs, transitions, and active app.
@@ -1519,7 +1607,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
         shell.tick(dt_s, apps);
 
         // 3. Dispatch outbound hardware settings, BLE pushes, and stock rollback requests.
-        dispatch_shell_outbound(shell, &mut display).await;
+        dispatch_shell_outbound(shell, &mut display, &mut manual_brightness_override).await;
 
         // 4. Sync power-gating atomics & diagnostics telemetry.
         let should_power = shell.should_power_display();
@@ -1544,15 +1632,17 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
         });
 
         // 5. Display Power-Off State: cut micro-LED rails & block with ZERO wakeups until input!
+        //    Call `power_off()` BEFORE `end_streaming()` so LCDC IRQs are cleared while bus clocks
+        //    are still ungated on real BEST1700 silicon.
         if !should_power {
             if let Some(ref mut gpu) = gpu_opt {
                 gpu.sleep();
             }
-            display.end_streaming();
             if display.is_powered() {
                 log_println!("[DISP] sleep -> panel power_off");
                 display.power_off();
             }
+            display.end_streaming();
             fps_win_frames = 0;
             fps_win_start_us = now_us;
             shell.system_mut().fps_x10 = 0;
@@ -1578,6 +1668,8 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
             orange_boot::watchdog_feed();
             match display.power_on() {
                 Ok(()) => {
+                    // Re-enable smooth W1160 ambient auto-brightness on fresh wake.
+                    manual_brightness_override = false;
                     display.set_brightness(shell.system().brightness);
                     display.set_distance(distance_preset_from_u8(shell.system().distance_preset));
                     if let Some(ref mut gpu) = gpu_opt {

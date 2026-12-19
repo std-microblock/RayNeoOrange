@@ -58,6 +58,9 @@ pub enum OsEvent {
         lux: u16,
         temple_open: bool,
     },
+    /// Smooth W1160 ambient auto-brightness hardware PWM (`24..=255`).
+    /// Applied directly to `IV654DSF` reg `0x3E` with ZERO GPU/framebuffer redraws.
+    AmbientBrightness(u8),
 }
 
 /// Glasses -> Phone outbound push messages transmitted cancel-safely by `bluetooth_task`.
@@ -128,6 +131,7 @@ pub struct DiagTelemetry {
     pub battery_left_pct: u8,
     pub battery_right_pct: u8,
     pub battery_mv: u16,
+    pub battery_valid: bool,
     pub ble_connected: bool,
     pub ble_ready: bool,
     pub ble_status: &'static str,
@@ -158,6 +162,7 @@ impl DiagTelemetry {
             battery_left_pct: 0,
             battery_right_pct: 0,
             battery_mv: 0,
+            battery_valid: false,
             ble_connected: false,
             ble_ready: false,
             ble_status: "INIT",
@@ -177,6 +182,23 @@ impl DiagTelemetry {
             gpu_last_draws: 0,
             fps_x10: 0,
             frame_total_us: 0,
+        }
+    }
+}
+
+impl DiagTelemetry {
+    /// Minimum valid temple battery percentage across Left and Right MAX17335 fuel gauges.
+    /// Returns `None` before the first valid hardware telemetry read (e.g. early boot).
+    #[inline]
+    pub const fn min_battery_pct(&self) -> Option<u8> {
+        if !self.battery_valid {
+            return None;
+        }
+        match (self.battery_left_pct, self.battery_right_pct) {
+            (0, 0) => Some(0),
+            (l, 0) => Some(l),
+            (0, r) => Some(r),
+            (l, r) => Some(if l < r { l } else { r }),
         }
     }
 }
