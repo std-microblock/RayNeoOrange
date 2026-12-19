@@ -520,6 +520,10 @@ async fn send_ble_outbound(bt: &mut BtController, msg: BleOutbound) {
             rnlink::Business::System,
             SystemMessage::GlassesStatus(st).encode(&mut buf),
         ),
+        BleOutbound::SettingsSync(sync) => (
+            rnlink::Business::System,
+            SystemMessage::SettingsSync(sync).encode(&mut buf),
+        ),
         BleOutbound::MusicControl(ctrl) => (
             rnlink::Business::NativeAppData,
             MusicMessage::Control(ctrl).encode(&mut buf),
@@ -590,6 +594,7 @@ async fn bluetooth_task() {
     }
 
     let mut diag = OrangeDiagProvider::default();
+    let mut prev_notify_enabled = bt.is_notifications_enabled();
     loop {
         // Cancel-safe split: neither `wait_rx_packet()` nor `BLE_OUTBOUND_CH.receive()` performs TX
         // or mutates controller state; both branches finish completely outside `select`.
@@ -601,6 +606,12 @@ async fn bluetooth_task() {
                 while let Some(ev) = bt.pop_pending_event() {
                     handle_ble_app_event(ev, &mut diag).await;
                 }
+                let notify_now = bt.is_notifications_enabled();
+                if notify_now && !prev_notify_enabled {
+                    // Push fresh GlassesStatus once CCCD notifications are actually subscribed.
+                    post_os_event(OsEvent::BleConnected(true));
+                }
+                prev_notify_enabled = notify_now;
                 sync_bt_diag_state(&bt);
             }
             Either::Second(out_msg) => {
@@ -691,6 +702,7 @@ async fn imu_task() {
 
     let mut last_sample_us = orange_hal::time::now_us();
     let mut last_motion_post_us = last_sample_us;
+    let mut motion_active_until_us = last_sample_us;
     let mut last_diag_us = last_sample_us;
     let mut prev_yaw: f32 = 0.0;
     let mut prev_pitch: f32 = 0.0;
@@ -737,20 +749,26 @@ async fn imu_task() {
                 }
             }
 
-            // Emit ImuMotion ONLY when active app / Quick Panel needs it AND attitude changed > 0.08 deg.
+            // Emit ImuMotion ONLY when active app / Quick Panel needs it, using a hysteretic
+            // angular threshold (0.25 deg to wake from idle stillness, 0.08 deg while moving) so
+            // stationary MEMS micro-noise never defeats zero-redraw power saving.
             if IMU_NEED_MOTION_ATOMIC.load(Ordering::Relaxed)
                 && now_us.wrapping_sub(last_motion_post_us) >= 15_000
             {
                 let dyaw = fabsf(wrap_delta_deg(att.yaw_deg, prev_yaw));
                 let dpitch = fabsf(att.pitch_deg - prev_pitch);
                 let droll = fabsf(wrap_delta_deg(att.roll_deg, prev_roll));
-                if dyaw >= 0.08 || dpitch >= 0.08 || droll >= 0.08 {
+                let is_tracking = now_us.wrapping_sub(motion_active_until_us) > (u64::MAX / 2)
+                    || now_us <= motion_active_until_us;
+                let thresh_deg = if is_tracking { 0.08 } else { 0.25 };
+                if dyaw >= thresh_deg || dpitch >= thresh_deg || droll >= thresh_deg {
                     let motion_dt_s =
                         ((now_us.wrapping_sub(last_motion_post_us) as f32) * 1e-6).clamp(0.005, 0.1);
                     prev_yaw = att.yaw_deg;
                     prev_pitch = att.pitch_deg;
                     prev_roll = att.roll_deg;
                     last_motion_post_us = now_us;
+                    motion_active_until_us = now_us.wrapping_add(350_000);
                     post_os_event(OsEvent::ImuMotion {
                         yaw_deg: att.yaw_deg,
                         pitch_deg: att.pitch_deg,
@@ -909,7 +927,16 @@ async fn sensors_task() {
             press_start_ms = None;
         }
 
-        let wait_ms = if pressed_now || hold_active { 25 } else { 500 };
+        let screen_on = SCREEN_ACTIVE_ATOMIC.load(Ordering::Relaxed);
+        let low_power = !screen_on || !last_temple_open;
+        hub.set_low_power(low_power);
+        let wait_ms = if pressed_now || hold_active {
+            20
+        } else if !low_power {
+            500
+        } else {
+            1_500
+        };
 
         match select(
             hub.wait_input_events(),
@@ -918,11 +945,30 @@ async fn sensors_task() {
         .await
         {
             Either::First(events) => {
+                let ev_now_ms = orange_hal::time::now_ms();
                 for ev in events {
                     match ev {
                         InputEvent::CrownRotate(steps) => {
                             update_diag(|s| s.crown_pos = s.crown_pos.saturating_add(steps as i32));
                             post_os_event(OsEvent::CrownRotate(steps));
+                        }
+                        InputEvent::ButtonPressDown => {
+                            if press_start_ms.is_none() {
+                                press_start_ms = Some(ev_now_ms);
+                                last_hold_tick_ms = ev_now_ms;
+                                suppress_next_click = false;
+                            }
+                        }
+                        InputEvent::ButtonRelease => {
+                            if hold_active {
+                                hold_active = false;
+                                post_os_event(OsEvent::CrownHoldUpdate {
+                                    holding: false,
+                                    dt_s: 0.0,
+                                });
+                            }
+                            press_start_ms = None;
+                            suppress_next_click = false;
                         }
                         InputEvent::ButtonClick => {
                             if suppress_next_click {
@@ -936,7 +982,9 @@ async fn sensors_task() {
                             post_os_event(OsEvent::CrownDoubleClick);
                         }
                         InputEvent::ButtonLongPress => {
-                            // Handled smoothly by live `CrownHoldUpdate` 0.85s Charge Ring.
+                            // Handled smoothly by live `CrownHoldUpdate` 0.85s Charge Ring;
+                            // ensure `suppress_next_click` never leaks past a completed long press.
+                            suppress_next_click = false;
                         }
                         InputEvent::TempleOpened => {
                             log_println!("[INPUT] TempleOpened");
@@ -959,7 +1007,14 @@ async fn sensors_task() {
         }
 
         let cur_ms = orange_hal::time::now_ms();
-        if !pressed_now && !hold_active && cur_ms.saturating_sub(last_telem_ms) >= 1_000 {
+        let telem_period_ms = if !last_temple_open {
+            30_000
+        } else if !screen_on {
+            15_000
+        } else {
+            1_000
+        };
+        if !pressed_now && !hold_active && cur_ms.saturating_sub(last_telem_ms) >= telem_period_ms {
             last_telem_ms = cur_ms;
             let t = hub.read_telemetry();
             let bat_l = t.batteries.left.soc_pct;
@@ -1150,6 +1205,9 @@ async fn dispatch_shell_outbound(shell: &mut OrangeShell, display: &mut DisplayC
             ShellOutbound::PushGlassesStatus(st) => {
                 post_ble_outbound(BleOutbound::GlassesStatus(st));
             }
+            ShellOutbound::SyncSettings(sync) => {
+                post_ble_outbound(BleOutbound::SettingsSync(sync));
+            }
             ShellOutbound::ApplyHardwareSetting(setting) => {
                 apply_hardware_setting(setting, display);
             }
@@ -1221,6 +1279,7 @@ async fn render_and_present_stereo_frame(
 
     // 2. Overlap Left eye QSPI scanout || Right eye (-1.0) GPU render (fast StereoTrack replay if valid).
     let replayed = gpu.can_replay_right_eye() && !overflow_l;
+    let mut overflow_r = false;
     let (scan_l_res, right_res) = if replayed {
         join(
             display.present_eye_async(Eye::Left, &*fb_left),
@@ -1233,7 +1292,7 @@ async fn render_and_present_stereo_frame(
         )
         .await
     } else {
-        let _ = record_eye_commands(gpu, gfx, font_ref, font_data, shell, apps, -1.0);
+        overflow_r = record_eye_commands(gpu, gfx, font_ref, font_data, shell, apps, -1.0);
         join(
             display.present_eye_async(Eye::Left, &*fb_left),
             gpu.finish_eye_into_gray4_async(
@@ -1246,6 +1305,14 @@ async fn render_and_present_stereo_frame(
         )
         .await
     };
+    if overflow_l || overflow_r {
+        log_println!(
+            "[GPU][WARN] command buffer overflow (L={} R={} cmd={}B)",
+            overflow_l,
+            overflow_r,
+            left_stats.cmd_bytes
+        );
+    }
 
     if let Err(e) = scan_l_res {
         log_println!("[DISP] left present error: {:?}", e);
@@ -1437,9 +1504,15 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
         }
 
         // 2. Advance shell timers, springs, transitions, and active app.
+        //    Keep wall-clock accurate across arbitrarily long static idle sleeps (>0.30s) while
+        //    keeping spring/animation physics clamped to <=0.30s per step.
         let now_us = orange_hal::time::now_us();
-        let dt_s = ((now_us.wrapping_sub(last_tick_us) as f32) * 1e-6).clamp(0.0, 0.30);
+        let raw_dt_s = (now_us.wrapping_sub(last_tick_us) as f32) * 1e-6;
+        let dt_s = raw_dt_s.clamp(0.0, 0.30);
         last_tick_us = now_us;
+        if raw_dt_s > dt_s {
+            shell.advance_clock(raw_dt_s - dt_s);
+        }
         shell.tick(dt_s, apps);
 
         // 3. Dispatch outbound hardware settings, BLE pushes, and stock rollback requests.
@@ -1485,9 +1558,15 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                 s.frame_total_us = 0;
             });
 
+            let sleep_enter_us = orange_hal::time::now_us();
             let wake_ev = OS_EVENT_CH.receive().await;
+            let wake_now_us = orange_hal::time::now_us();
+            let slept_s = (wake_now_us.wrapping_sub(sleep_enter_us) as f32) * 1e-6;
+            if slept_s > 0.0 {
+                shell.advance_clock(slept_s);
+            }
             pending_event = Some(wake_ev);
-            last_tick_us = orange_hal::time::now_us();
+            last_tick_us = wake_now_us;
             continue;
         }
 
@@ -1501,6 +1580,15 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                     if let Some(ref mut gpu) = gpu_opt {
                         gpu.invalidate_tile_history();
                     }
+                    // Reset `last_tick_us` after the ~175 ms blocking panel power-up so wake
+                    // entrance springs (Glance split-slide / Active optical expand) play smoothly
+                    // from frame 1 instead of jumping past 85% of their duration.
+                    let post_wake_us = orange_hal::time::now_us();
+                    let power_on_s = (post_wake_us.wrapping_sub(last_tick_us) as f32) * 1e-6;
+                    if power_on_s > 0.0 {
+                        shell.advance_clock(power_on_s);
+                    }
+                    last_tick_us = post_wake_us;
                     log_println!(
                         "[DISP] wake -> panel power_on (br={} dist={})",
                         shell.system().brightness,

@@ -3,17 +3,23 @@
 //! # Static DTCM Buffers (64-byte DMA aligned, `.bss` zero-initialized)
 //! - [`GLYPH_ATLAS`]: `GlyphAtlas<512, 256, 256>` (~146 KiB `A8` LRU glyph atlas)
 //! - [`MASK_TEXTURES`]: [`GpuMaskTextures`] (~4.2 KiB pre-baked `L8` radial dimming & edge-fade ramps)
+//! - [`NAND_STREAM_CACHE`]: 8-slot × 2 KiB LRU page cache (`16 KiB` `.bss`, zero stack usage)
 //!
 //! # Safe Offline Font Mount Order
 //! 1. Verify SPI NAND is online (`nand_ok`, JEDEC `[C8, 81, C8]`), load Block 0 [`NandBbt`],
 //!    and mount read-only LittleFS v2 [`LfsVolume`] over `nand_font` (`BbtPartition::Font`).
 //! 2. Probe candidates in priority order:
-//!    `"SourceHanSansCN_Regular.ttf"` -> `"sh_sans_cn_reg_sub.ttf"` -> `"RobotoCondensed-Light.ttf"`.
-//! 3. Runtime-probe uncached PSRAM (`0x3A10_0000`, write/readback `0xA55A_5AA5`, restore):
-//!    - If probe passes AND file size `<= 12 MiB`, stream-read the TTF into uncached PSRAM
-//!      (feeding the SP805 watchdog and yielding periodically so BLE stays responsive) and parse
-//!      as `&'static [u8]` for zero-latency CJK glyph rasterization!
-//!    - Otherwise stream directly through [`NandFontSource`] implementing [`FontData`].
+//!    - Preferred CJK master names (`"SourceHanSansCN_Regular.ttf"`, `"sh_sans_cn_reg_sub.ttf"`),
+//!    - Any other `.ttf` regular files discovered in `nand_font` root via `list_root`, sorted by
+//!      descending size (largest CJK font first) for stock firmware version resilience,
+//!    - Explicit `"RobotoCondensed-Light.ttf"` fallback last.
+//! 3. Runtime-probe uncached AP PSRAM (`0x3A10_0000..`, up to `18 MiB` inside the `21 MiB`
+//!    `0x3A10_0000..0x3B60_0000` AP window, low+high non-aliasing reversible test):
+//!    - If probe passes AND file size `<= 18 MiB`, stream-read the TTF via [`LfsFileStreamer`]
+//!      (single-pass zero-rewalk NAND page reads, feeding the SP805 watchdog and yielding
+//!      cooperatively every 64 KiB so BLE stays responsive) and parse as `&'static [u8]`.
+//!    - Otherwise stream directly through [`NandFontSource`] (backed by `LfsVolume`'s CTZ block
+//!      cache + 8-slot 2 KiB LRU page cache).
 //! 4. If `nand_font` is absent or unformatted (e.g. headless Renode without `--fonts`), stay
 //!    gracefully on `None` (`GlyphAtlas` crisp ASCII fallback) without ever panicking.
 
@@ -35,24 +41,44 @@ use orange_storage::{
 /// Uncached AP PSRAM base address (`0x1A10_0000 + 0x2000_0000 = 0x3A10_0000`, MPU region 11).
 const PSRAM_FONT_BASE: u32 = mem::PSRAM_AP_BASE + mem::PSRAM_UNCACHED_OFFSET;
 
-/// Maximum TTF file size copied into uncached AP PSRAM (`12 MiB`, inside the 21 MiB AP window).
-const PSRAM_FONT_MAX_BYTES: usize = 12 * 1024 * 1024;
+/// Total AP PSRAM window length (`0x1B60_0000 - 0x1A10_0000 = 21 MiB`).
+const PSRAM_AP_WINDOW_BYTES: usize = (mem::PSRAM_AP_END - mem::PSRAM_AP_BASE) as usize;
 
-/// Streaming copy chunk size into uncached PSRAM (4 KiB = 2 SPI NAND pages).
-const PSRAM_COPY_CHUNK: usize = 4096;
+/// Maximum TTF file size copied into uncached AP PSRAM (`18 MiB`, `0x3A10_0000..0x3B30_0000`).
+///
+/// Leaves `3 MiB` free at the top of the `21 MiB` AP PSRAM window (well clear of `analog_boot`'s
+/// `0x3B5F_FC00` probe tail; framebuffers, GPU workspace, and glyph atlas all live in DTCM).
+const PSRAM_FONT_MAX_BYTES: usize = 18 * 1024 * 1024;
 
-/// Watchdog feed & Embassy cooperative yield cadence while streaming TTF into PSRAM (64 KiB).
+// Compile-time guard: ensure font PSRAM window stays strictly inside AP PSRAM with >= 2 MiB margin.
+const _: () = {
+    assert!(PSRAM_FONT_MAX_BYTES + 2 * 1024 * 1024 <= PSRAM_AP_WINDOW_BYTES);
+};
+
+/// Watchdog feed & Embassy cooperative yield cadence while streaming TTF into PSRAM (64 KiB = 32 NAND pages).
 const PSRAM_YIELD_INTERVAL_BYTES: usize = 64 * 1024;
 
-/// Single-chunk RAM read cache size for direct SPI NAND streaming fallback.
+/// Single page-cache slot size for direct SPI NAND streaming fallback (matches 2 KiB NAND page).
 const NAND_STREAM_CACHE_BYTES: usize = 2048;
 
-/// Offline font filenames probed inside the `nand_font` LittleFS partition in priority order.
-const FONT_CANDIDATES: [&str; 3] = [
+/// Number of 2 KiB LRU page-cache slots for direct SPI NAND streaming fallback (`8 × 2 KiB = 16 KiB`).
+/// Keeps `cmap`, `hmtx`, `loca`, and `glyf` pages simultaneously hot without thrashing.
+const NAND_STREAM_CACHE_SLOTS: usize = 8;
+
+/// Maximum byte length of a dynamically discovered `.ttf` filename stored in static `.bss`.
+const MAX_FONT_NAME_BYTES: usize = 64;
+
+/// Maximum number of `.ttf` candidates collected when scanning `nand_font` root.
+const MAX_DISCOVERED_FONTS: usize = 16;
+
+/// Preferred CJK master filenames probed first before scanning `nand_font` root.
+const PREFERRED_CJK_CANDIDATES: [&str; 2] = [
     "SourceHanSansCN_Regular.ttf",
     "sh_sans_cn_reg_sub.ttf",
-    "RobotoCondensed-Light.ttf",
 ];
+
+/// Final explicit Latin fallback filename tried if no larger `.ttf` succeeded.
+const FALLBACK_LATIN_CANDIDATE: &str = "RobotoCondensed-Light.ttf";
 
 // ============================================================================
 // Static 64-Byte Aligned DTCM Graphics Buffers (`.bss`, zero flash footprint)
@@ -118,36 +144,68 @@ pub fn init_graphics_buffers() -> Option<GraphicsBuffers> {
 // Unified Streaming / PSRAM FontData Source
 // ============================================================================
 
-struct NandStreamCache {
+struct NandCacheSlot {
     valid_start: usize,
     valid_len: usize,
+    last_use: u32,
     buf: [u8; NAND_STREAM_CACHE_BYTES],
+}
+
+impl NandCacheSlot {
+    const EMPTY: Self = Self {
+        valid_start: 0,
+        valid_len: 0,
+        last_use: 0,
+        buf: [0u8; NAND_STREAM_CACHE_BYTES],
+    };
+}
+
+struct NandStreamCache {
+    tick: u32,
+    slots: [NandCacheSlot; NAND_STREAM_CACHE_SLOTS],
 }
 
 impl NandStreamCache {
     const fn new() -> Self {
         Self {
-            valid_start: 0,
-            valid_len: 0,
-            buf: [0u8; NAND_STREAM_CACHE_BYTES],
+            tick: 0,
+            slots: [NandCacheSlot::EMPTY; NAND_STREAM_CACHE_SLOTS],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tick = 0;
+        for slot in &mut self.slots {
+            slot.valid_start = 0;
+            slot.valid_len = 0;
+            slot.last_use = 0;
         }
     }
 }
 
-/// Streaming [`FontData`] adapter over an open SPI NAND LittleFS file with a 2 KiB page cache.
+struct StaticNandCache(UnsafeCell<RefCell<NandStreamCache>>);
+// SAFETY: Used exclusively by the single-instance `NandFontSource` inside `display_ui_task`.
+unsafe impl Sync for StaticNandCache {}
+
+static NAND_STREAM_CACHE: StaticNandCache =
+    StaticNandCache(UnsafeCell::new(RefCell::new(NandStreamCache::new())));
+
+/// Streaming [`FontData`] adapter over an open SPI NAND LittleFS file with an 8-slot × 2 KiB
+/// static `.bss` LRU page cache and `LfsVolume`'s internal CTZ block-index cache.
 pub struct NandFontSource {
     vol: LfsVolume<NandPartitionReader<'static, ReadOnly>>,
     file: LfsFile,
-    cache: RefCell<NandStreamCache>,
+    cache: &'static RefCell<NandStreamCache>,
 }
 
 impl NandFontSource {
-    fn new(vol: LfsVolume<NandPartitionReader<'static, ReadOnly>>, file: LfsFile) -> Self {
-        Self {
-            vol,
-            file,
-            cache: RefCell::new(NandStreamCache::new()),
-        }
+    fn new(
+        vol: LfsVolume<NandPartitionReader<'static, ReadOnly>>,
+        file: LfsFile,
+        cache: &'static RefCell<NandStreamCache>,
+    ) -> Self {
+        cache.borrow_mut().clear();
+        Self { vol, file, cache }
     }
 
     fn into_volume(self) -> LfsVolume<NandPartitionReader<'static, ReadOnly>> {
@@ -173,21 +231,38 @@ impl FontData for NandFontSource {
             let cur = offset + done;
             let rem = want - done;
 
-            // Fast path: serve from the 2 KiB page-aligned RAM cache window.
+            // Fast path: serve from any hit inside the 8-slot × 2 KiB LRU page cache.
             let mut cache = self.cache.borrow_mut();
-            let cache_end = cache.valid_start + cache.valid_len;
-            if cache.valid_len > 0 && cur >= cache.valid_start && cur < cache_end {
-                let rel = cur - cache.valid_start;
-                let take = (cache_end - cur).min(rem);
-                out[done..done + take].copy_from_slice(&cache.buf[rel..rel + take]);
+            let mut hit_idx: Option<usize> = None;
+            for (i, slot) in cache.slots.iter().enumerate() {
+                if slot.valid_len > 0
+                    && cur >= slot.valid_start
+                    && cur < slot.valid_start + slot.valid_len
+                {
+                    hit_idx = Some(i);
+                    break;
+                }
+            }
+
+            if let Some(idx) = hit_idx {
+                let tick = cache.tick.wrapping_add(1);
+                cache.tick = tick;
+                let slot = &mut cache.slots[idx];
+                slot.last_use = tick;
+                let rel = cur - slot.valid_start;
+                let take = (slot.valid_len - rel).min(rem);
+                out[done..done + take].copy_from_slice(&slot.buf[rel..rel + take]);
                 done += take;
                 continue;
             }
 
-            // Large unaligned read (> 2 KiB): read directly into caller buffer.
+            // Large unaligned read (>= 2 KiB): read directly into caller buffer without polluting LRU.
             if rem >= NAND_STREAM_CACHE_BYTES {
                 drop(cache);
-                match self.vol.read_at(&self.file, cur as u32, &mut out[done..done + rem]) {
+                match self
+                    .vol
+                    .read_at(&self.file, cur as u32, &mut out[done..done + rem])
+                {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         done += n;
@@ -196,19 +271,47 @@ impl FontData for NandFontSource {
                 }
             }
 
+            // Pick an empty slot or the least-recently-used slot (wrap-safe age comparison).
+            let now_tick = cache.tick;
+            let mut victim_idx = 0usize;
+            let mut oldest_age = 0u32;
+            for (i, slot) in cache.slots.iter().enumerate() {
+                if slot.valid_len == 0 {
+                    victim_idx = i;
+                    break;
+                }
+                let age = now_tick.wrapping_sub(slot.last_use);
+                if age >= oldest_age {
+                    oldest_age = age;
+                    victim_idx = i;
+                }
+            }
+
             // Refill 2 KiB page-aligned cache window from SPI NAND LittleFS.
             let aligned = cur & !(NAND_STREAM_CACHE_BYTES - 1);
             let read_len = NAND_STREAM_CACHE_BYTES.min(total - aligned);
+            let tick = cache.tick.wrapping_add(1);
+            cache.tick = tick;
+            let slot = &mut cache.slots[victim_idx];
             match self
                 .vol
-                .read_at(&self.file, aligned as u32, &mut cache.buf[..read_len])
+                .read_at(&self.file, aligned as u32, &mut slot.buf[..read_len])
             {
                 Ok(n) if n > 0 => {
-                    cache.valid_start = aligned;
-                    cache.valid_len = n;
+                    slot.valid_start = aligned;
+                    slot.valid_len = n;
+                    slot.last_use = tick;
+                    if cur >= aligned && cur < aligned + n {
+                        let rel = cur - aligned;
+                        let take = (n - rel).min(rem);
+                        out[done..done + take].copy_from_slice(&slot.buf[rel..rel + take]);
+                        done += take;
+                    } else {
+                        break;
+                    }
                 }
                 _ => {
-                    cache.valid_len = 0;
+                    slot.valid_len = 0;
                     break;
                 }
             }
@@ -222,7 +325,7 @@ impl FontData for NandFontSource {
 pub enum FirmwareFontData {
     /// Full TTF file cached in uncached AP PSRAM (`0x3A10_0000..`) for zero-latency access.
     Psram(&'static [u8]),
-    /// Direct streaming over SPI NAND LittleFS when PSRAM is unavailable or font > 12 MiB.
+    /// Direct streaming over SPI NAND LittleFS when PSRAM is unavailable or font > 18 MiB.
     Nand(NandFontSource),
 }
 
@@ -244,8 +347,8 @@ impl FontData for FirmwareFontData {
     }
 }
 
-// Static `.bss` holders so neither `NandBbt` (~1.8 KiB) nor `NandFontSource` (~2.1 KiB)
-// ever occupies the 32 KiB Cortex-M55 stack or duplicates inside Embassy task arenas.
+// Static `.bss` holders so neither `NandBbt` (~1.8 KiB) nor `NandFontSource` nor discovered
+// filenames ever bloat the 32 KiB Cortex-M55 stack or duplicate inside Embassy task arenas.
 static NAND_FLASH: NandFlash<ReadOnly> = NandFlash::new();
 
 struct StaticBbt(UnsafeCell<MaybeUninit<NandBbt>>);
@@ -254,8 +357,12 @@ unsafe impl Sync for StaticBbt {}
 struct StaticFontData(UnsafeCell<MaybeUninit<FirmwareFontData>>);
 unsafe impl Sync for StaticFontData {}
 
+struct StaticFontName(UnsafeCell<[u8; MAX_FONT_NAME_BYTES]>);
+unsafe impl Sync for StaticFontName {}
+
 static NAND_BBT_SLOT: StaticBbt = StaticBbt(UnsafeCell::new(MaybeUninit::uninit()));
 static FONT_DATA_SLOT: StaticFontData = StaticFontData(UnsafeCell::new(MaybeUninit::uninit()));
+static FONT_NAME_SLOT: StaticFontName = StaticFontName(UnsafeCell::new([0u8; MAX_FONT_NAME_BYTES]));
 static FONT_MOUNT_RAN: AtomicBool = AtomicBool::new(false);
 
 /// Successfully mounted offline TrueType font handle.
@@ -267,29 +374,64 @@ pub struct MountedFont {
     pub in_psram: bool,
 }
 
-/// Runtime-probe uncached AP PSRAM (`0x3A10_0000`) with a reversible test pattern.
-fn probe_uncached_psram() -> bool {
-    const PAT0: u32 = 0xA55A_5AA5;
-    const PAT1: u32 = !PAT0;
+/// Persist a discovered font filename in static `.bss` so [`MountedFont::name`] is `&'static str`.
+///
+/// # Safety
+/// Must be called at most once inside the `FONT_MOUNT_RAN`-guarded single-run initializer.
+unsafe fn leak_font_name(name: &str) -> &'static str {
+    let bytes = name.as_bytes();
+    let len = bytes.len().min(MAX_FONT_NAME_BYTES);
+    let slot = unsafe { &mut *FONT_NAME_SLOT.0.get() };
+    slot[..len].copy_from_slice(&bytes[..len]);
+    core::str::from_utf8(&slot[..len]).unwrap_or("unknown.ttf")
+}
+
+/// Runtime-probe uncached AP PSRAM across `[PSRAM_FONT_BASE, PSRAM_FONT_BASE + size)` with
+/// reversible non-aliasing test patterns at both the base and top of the requested span.
+fn probe_uncached_psram_range(size: usize) -> bool {
+    const PAT_LO0: u32 = 0xA55A_5AA5;
+    const PAT_LO1: u32 = !PAT_LO0;
+    const PAT_HI0: u32 = 0x3C69_C396;
+    const PAT_HI1: u32 = !PAT_HI0;
+
+    if size < 16 || size > PSRAM_FONT_MAX_BYTES {
+        return false;
+    }
+
+    let hi_off = ((size - 8) & !3) as u32;
+    let lo_addr = PSRAM_FONT_BASE;
+    let hi_addr = PSRAM_FONT_BASE.wrapping_add(hi_off);
 
     unsafe {
-        let p0 = PSRAM_FONT_BASE as *mut u32;
-        let p1 = (PSRAM_FONT_BASE + 4) as *mut u32;
-        let orig0 = read_volatile(p0);
-        let orig1 = read_volatile(p1);
+        let p_lo0 = lo_addr as *mut u32;
+        let p_lo1 = (lo_addr + 4) as *mut u32;
+        let p_hi0 = hi_addr as *mut u32;
+        let p_hi1 = (hi_addr + 4) as *mut u32;
 
-        write_volatile(p0, PAT0);
-        write_volatile(p1, PAT1);
+        let orig_lo0 = read_volatile(p_lo0);
+        let orig_lo1 = read_volatile(p_lo1);
+        let orig_hi0 = read_volatile(p_hi0);
+        let orig_hi1 = read_volatile(p_hi1);
+
+        // Write distinct patterns to both ends simultaneously to catch address wrap/aliasing.
+        write_volatile(p_lo0, PAT_LO0);
+        write_volatile(p_lo1, PAT_LO1);
+        write_volatile(p_hi0, PAT_HI0);
+        write_volatile(p_hi1, PAT_HI1);
         cortex_m::asm::dsb();
 
-        let got0 = read_volatile(p0);
-        let got1 = read_volatile(p1);
+        let got_lo0 = read_volatile(p_lo0);
+        let got_lo1 = read_volatile(p_lo1);
+        let got_hi0 = read_volatile(p_hi0);
+        let got_hi1 = read_volatile(p_hi1);
 
-        write_volatile(p0, orig0);
-        write_volatile(p1, orig1);
+        write_volatile(p_hi0, orig_hi0);
+        write_volatile(p_hi1, orig_hi1);
+        write_volatile(p_lo0, orig_lo0);
+        write_volatile(p_lo1, orig_lo1);
         cortex_m::asm::dsb();
 
-        got0 == PAT0 && got1 == PAT1
+        got_lo0 == PAT_LO0 && got_lo1 == PAT_LO1 && got_hi0 == PAT_HI0 && got_hi1 == PAT_HI1
     }
 }
 
@@ -300,8 +442,144 @@ fn is_truetype_sfnt(hdr: [u8; 4]) -> bool {
     tag == 0x0001_0000 || tag == 0x7472_7565 // 0x00010000 or 'true'
 }
 
-/// Stream a LittleFS font file into uncached AP PSRAM (`0x3A10_0000..`), feeding the SP805
-/// watchdog and yielding cooperatively every 64 KiB so BLE diagnostics remain responsive.
+/// Case-insensitive check for a `.ttf` filename suffix.
+#[inline]
+fn has_ttf_extension(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.len() < 5 {
+        return false;
+    }
+    let tail = &b[b.len() - 4..];
+    tail[0] == b'.'
+        && (tail[1] == b't' || tail[1] == b'T')
+        && (tail[2] == b't' || tail[2] == b'T')
+        && (tail[3] == b'f' || tail[3] == b'F')
+}
+
+#[derive(Clone, Copy)]
+struct FontCandidate {
+    name: [u8; MAX_FONT_NAME_BYTES],
+    len: u8,
+    size: u32,
+}
+
+impl FontCandidate {
+    const EMPTY: Self = Self {
+        name: [0u8; MAX_FONT_NAME_BYTES],
+        len: 0,
+        size: 0,
+    };
+
+    fn from_name(name: &str, size: u32) -> Option<Self> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_FONT_NAME_BYTES {
+            return None;
+        }
+        let mut buf = [0u8; MAX_FONT_NAME_BYTES];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Some(Self {
+            name: buf,
+            len: bytes.len() as u8,
+            size,
+        })
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.len as usize]).unwrap_or("")
+    }
+}
+
+/// Collect candidate `.ttf` filenames in priority order:
+/// 1. Known preferred CJK names (`SourceHanSansCN_Regular.ttf`, `sh_sans_cn_reg_sub.ttf`)
+/// 2. Any other `.ttf` regular files in `nand_font` root sorted by descending file size
+///    (so renamed CJK master fonts always beat small Latin-only subsets)
+/// 3. Explicit `RobotoCondensed-Light.ttf` fallback if not already included.
+fn collect_font_candidates(
+    vol: &LfsVolume<NandPartitionReader<'static, ReadOnly>>,
+) -> ([FontCandidate; MAX_DISCOVERED_FONTS + 3], usize, usize) {
+    let mut list = [FontCandidate::EMPTY; MAX_DISCOVERED_FONTS + 3];
+    let mut count = 0usize;
+
+    // 1. Preferred CJK names first.
+    for &name in &PREFERRED_CJK_CANDIDATES {
+        if let Some(c) = FontCandidate::from_name(name, u32::MAX) {
+            list[count] = c;
+            count += 1;
+        }
+    }
+
+    // 2. Discover any `.ttf` files present in `nand_font` root via directory listing.
+    let mut discovered = [FontCandidate::EMPTY; MAX_DISCOVERED_FONTS];
+    let mut disc_count = 0usize;
+    let mut root_entries = 0usize;
+
+    orange_boot::watchdog_feed();
+    vol.list_root(|name, size| {
+        root_entries += 1;
+        if size < 12 || !has_ttf_extension(name) {
+            return;
+        }
+        if PREFERRED_CJK_CANDIDATES.contains(&name) {
+            return;
+        }
+        let Some(cand) = FontCandidate::from_name(name, size) else {
+            return;
+        };
+        if disc_count < MAX_DISCOVERED_FONTS {
+            discovered[disc_count] = cand;
+            disc_count += 1;
+        } else {
+            // Keep the largest `MAX_DISCOVERED_FONTS` `.ttf` files if root has > 16 fonts.
+            let mut min_i = 0usize;
+            for i in 1..MAX_DISCOVERED_FONTS {
+                if discovered[i].size < discovered[min_i].size {
+                    min_i = i;
+                }
+            }
+            if cand.size > discovered[min_i].size {
+                discovered[min_i] = cand;
+            }
+        }
+    });
+
+    // Sort discovered `.ttf` entries by descending byte size (largest CJK font first).
+    for i in 1..disc_count {
+        let key = discovered[i];
+        let mut j = i;
+        while j > 0 && discovered[j - 1].size < key.size {
+            discovered[j] = discovered[j - 1];
+            j -= 1;
+        }
+        discovered[j] = key;
+    }
+
+    let mut has_fallback_latin = false;
+    for item in &discovered[..disc_count] {
+        if item.as_str() == FALLBACK_LATIN_CANDIDATE {
+            has_fallback_latin = true;
+        }
+        if count < list.len() {
+            list[count] = *item;
+            count += 1;
+        }
+    }
+
+    // 3. Explicit Latin fallback last if not already discovered in root listing.
+    if !has_fallback_latin
+        && count < list.len()
+        && let Some(c) = FontCandidate::from_name(FALLBACK_LATIN_CANDIDATE, 0)
+    {
+        list[count] = c;
+        count += 1;
+    }
+
+    (list, count, root_entries)
+}
+
+/// Stream a LittleFS font file into uncached AP PSRAM (`0x3A10_0000..`) in single-pass NAND page
+/// order via [`orange_storage::LfsFileStreamer`], feeding the SP805 watchdog and yielding
+/// cooperatively every 64 KiB (32 pages) so BLE diagnostics remain responsive and WDT never trips.
 async fn load_file_to_psram(
     vol: &LfsVolume<NandPartitionReader<'static, ReadOnly>>,
     file: &LfsFile,
@@ -310,27 +588,29 @@ async fn load_file_to_psram(
     if size < 12 || size > PSRAM_FONT_MAX_BYTES {
         return None;
     }
+    if !probe_uncached_psram_range(size) {
+        return None;
+    }
 
-    // SAFETY: `probe_uncached_psram()` passed, `0x3A10_0000..0x3AD0_0000` is mapped RW Normal NC
-    // in MPU region 11 inside AP's 21 MiB PSRAM window, and `mount_offline_font` runs once.
+    // SAFETY: `probe_uncached_psram_range(size)` verified non-aliasing RW memory across
+    // `PSRAM_FONT_BASE..PSRAM_FONT_BASE + size` inside AP's 21 MiB uncached PSRAM window
+    // (MPU region 11), and `mount_offline_font` runs at most once per boot.
     let dst = unsafe { core::slice::from_raw_parts_mut(PSRAM_FONT_BASE as *mut u8, size) };
-    let mut off = 0usize;
-    let mut since_yield = 0usize;
+    orange_boot::watchdog_feed();
+    let mut streamer = vol.stream_file(file, size).ok()?;
 
-    while off < size {
-        let chunk_len = PSRAM_COPY_CHUNK.min(size - off);
-        match vol.read_at(file, off as u32, &mut dst[off..off + chunk_len]) {
+    while !streamer.is_done() {
+        match streamer.read_next_chunk(vol, dst, PSRAM_YIELD_INTERVAL_BYTES) {
             Ok(0) | Err(_) => return None,
-            Ok(n) => {
-                off += n;
-                since_yield += n;
-                if since_yield >= PSRAM_YIELD_INTERVAL_BYTES {
-                    since_yield = 0;
-                    orange_boot::watchdog_feed();
-                    yield_now().await;
-                }
+            Ok(_) => {
+                orange_boot::watchdog_feed();
+                yield_now().await;
             }
         }
+    }
+
+    if streamer.bytes_read() != size {
+        return None;
     }
 
     cortex_m::asm::dsb();
@@ -394,9 +674,21 @@ pub async fn mount_offline_font(nand_ok: bool) -> Option<MountedFont> {
         vol.block_size() / 1024
     );
 
-    let psram_ok = probe_uncached_psram();
+    let (candidates, cand_count, root_entries) = collect_font_candidates(&vol);
+    log_println!(
+        "[FONT] root scan: {} entries, {} TTF candidates",
+        root_entries,
+        cand_count
+    );
 
-    for &name in &FONT_CANDIDATES {
+    let psram_base_ok = probe_uncached_psram_range(64);
+    // SAFETY: `NAND_STREAM_CACHE` is owned exclusively by this single-run initializer / `FONT_DATA_SLOT`.
+    let nand_cache_ref: &'static RefCell<NandStreamCache> =
+        unsafe { &*NAND_STREAM_CACHE.0.get() };
+
+    for cand in &candidates[..cand_count] {
+        let name = cand.as_str();
+        orange_boot::watchdog_feed();
         let Ok(file) = vol.open(name) else {
             continue;
         };
@@ -419,8 +711,8 @@ pub async fn mount_offline_font(nand_ok: bool) -> Option<MountedFont> {
             continue;
         }
 
-        // Preferred path: copy TTF into uncached PSRAM for zero-latency glyph rasterization.
-        if psram_ok && (size as usize) <= PSRAM_FONT_MAX_BYTES {
+        // Preferred path: single-pass stream into uncached AP PSRAM (up to 18 MiB).
+        if psram_base_ok && (size as usize) <= PSRAM_FONT_MAX_BYTES {
             log_println!(
                 "[FONT] streaming '{}' ({} KiB) -> PSRAM 0x{:08X}...",
                 name,
@@ -431,23 +723,30 @@ pub async fn mount_offline_font(nand_ok: bool) -> Option<MountedFont> {
             if let Some(slice) = load_file_to_psram(&vol, &file).await {
                 match TtfFont::parse(slice) {
                     Ok(ttf) => {
+                        let static_name = unsafe { leak_font_name(name) };
                         let data_ref: &'static FirmwareFontData = unsafe {
                             let slot = &mut *FONT_DATA_SLOT.0.get();
                             slot.write(FirmwareFontData::Psram(slice));
                             slot.assume_init_ref()
                         };
                         let elapsed_ms = orange_hal::time::now_ms().saturating_sub(t0_ms);
+                        let kbps = if elapsed_ms > 0 {
+                            ((size as u64) * 1000) / ((elapsed_ms as u64) * 1024)
+                        } else {
+                            0
+                        };
                         log_println!(
-                            "[FONT] ready '{}' ({} KiB, {} glyphs, PSRAM, {}ms)",
-                            name,
+                            "[FONT] ready '{}' ({} KiB, {} glyphs, PSRAM, {}ms, {} KiB/s)",
+                            static_name,
                             size / 1024,
                             ttf.num_glyphs,
-                            elapsed_ms
+                            elapsed_ms,
+                            kbps
                         );
                         return Some(MountedFont {
                             ttf,
                             data: data_ref,
-                            name,
+                            name: static_name,
                             size_bytes: size,
                             in_psram: true,
                         });
@@ -461,11 +760,12 @@ pub async fn mount_offline_font(nand_ok: bool) -> Option<MountedFont> {
             log_println!("[FONT] PSRAM copy '{}' failed -> trying NAND stream", name);
         }
 
-        // Direct SPI NAND LittleFS streaming fallback (PSRAM unavailable or file > 12 MiB).
-        let src = NandFontSource::new(vol, file);
+        // Direct SPI NAND LittleFS streaming fallback (PSRAM unavailable or file > 18 MiB).
+        let src = NandFontSource::new(vol, file, nand_cache_ref);
         orange_boot::watchdog_feed();
         match TtfFont::parse(&src) {
             Ok(ttf) => {
+                let static_name = unsafe { leak_font_name(name) };
                 let data_ref: &'static FirmwareFontData = unsafe {
                     let slot = &mut *FONT_DATA_SLOT.0.get();
                     slot.write(FirmwareFontData::Nand(src));
@@ -473,14 +773,14 @@ pub async fn mount_offline_font(nand_ok: bool) -> Option<MountedFont> {
                 };
                 log_println!(
                     "[FONT] ready '{}' ({} KiB, {} glyphs, NAND-stream)",
-                    name,
+                    static_name,
                     size / 1024,
                     ttf.num_glyphs
                 );
                 return Some(MountedFont {
                     ttf,
                     data: data_ref,
-                    name,
+                    name: static_name,
                     size_bytes: size,
                     in_psram: false,
                 });

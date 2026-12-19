@@ -12,7 +12,7 @@ use orange_hal::ispi::RtcDateTime;
 use orange_protocol::music::MusicControl;
 use orange_protocol::notify::NotifyMessage;
 use orange_protocol::reader::ReaderProgress;
-use orange_protocol::system::{GlassesStatus, SystemMessage};
+use orange_protocol::system::{GlassesStatus, SettingsSync, SystemMessage};
 use orange_protocol::AppPayload;
 
 /// Unified OS event delivered to `display_ui_task` (`OrangeShell` + `OrangeAppSet`).
@@ -67,6 +67,7 @@ pub enum BleOutbound {
     ReaderProgress(ReaderProgress),
     RequestReaderChunk { book_id: u32, offset: u32 },
     GlassesStatus(GlassesStatus),
+    SettingsSync(SettingsSync),
 }
 
 /// Primary inbound event channel feeding `display_ui_task`.
