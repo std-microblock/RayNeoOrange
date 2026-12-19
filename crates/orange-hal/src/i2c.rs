@@ -4,6 +4,7 @@
 //! (24 MHz source -> 400 kHz Fast Mode, IOMUX/CMU bring-up via [`crate::silicon::enable_i2c_bus`],
 //! TX abort bit-9 recovery, and split STOP-between-messages register reads for `MAX77713`).
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use orange_pac::{base, cmu, modify32, read32, write32};
 
 // DesignWare APB I2C register offsets
@@ -44,6 +45,53 @@ const ABRT_SBYTE_NORSTRT: u32 = 1 << 9;
 
 // Hardware FIFO depth guard for pipelined multi-byte reads
 const MAX_INFLIGHT_READS: usize = 7;
+
+const NUM_I2C_BUSES: usize = 5;
+
+/// Per-bus mutual exclusion locks replacing global `critical_section::with`, so
+/// Cortex-M55 interrupts (`BT_RX_READY`, `DISPLAY`, `GPU`, `SysTick`, `WATCHDOG`)
+/// stay 100% enabled across blocking transfers and 12–125 ms NACK/timeout waits.
+static I2C_LOCKS: [AtomicBool; NUM_I2C_BUSES] = [const { AtomicBool::new(false) }; NUM_I2C_BUSES];
+
+/// Tracks buses already configured for 400 kHz Fast Mode so subsequent `BesI2c::new(bus)`
+/// calls (e.g. `sensors_task` sharing Bus 1 while `imu_task` is actively polling at 200 Hz)
+/// skip destructive `IC_ENABLE = 0` resets.
+static I2C_INIT_DONE: [AtomicBool; NUM_I2C_BUSES] =
+    [const { AtomicBool::new(false) }; NUM_I2C_BUSES];
+
+struct I2cBusGuard {
+    bus_idx: usize,
+}
+
+impl I2cBusGuard {
+    #[inline]
+    fn acquire(bus: I2cBus) -> Result<Self, I2cError> {
+        let bus_idx = bus as usize;
+        if bus_idx >= NUM_I2C_BUSES {
+            return Err(I2cError::InvalidBus);
+        }
+        let lock = &I2C_LOCKS[bus_idx];
+        let timeout = bus.timeout_slow_ticks();
+        let start = BesI2c::slow_ticks();
+        while lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            if BesI2c::slow_ticks().wrapping_sub(start) > timeout {
+                return Err(I2cError::Timeout);
+            }
+            core::hint::spin_loop();
+        }
+        Ok(Self { bus_idx })
+    }
+}
+
+impl Drop for I2cBusGuard {
+    #[inline]
+    fn drop(&mut self) {
+        I2C_LOCKS[self.bus_idx].store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum I2cError {
@@ -90,10 +138,23 @@ pub struct BesI2c {
 impl BesI2c {
     /// Enable silicon IOMUX/CMU clocks for `bus` and configure the DesignWare I2C controller
     /// in 7-bit Fast Mode (400 kHz @ 24 MHz source) master mode.
+    ///
+    /// Idempotent per bus: if `bus` has already been initialized at 400 kHz Fast Mode,
+    /// returns a handle immediately without disrupting an active bus with `IC_ENABLE = 0`.
     pub fn new(bus: I2cBus) -> Self {
+        let idx = bus as usize;
+        if idx < NUM_I2C_BUSES && I2C_INIT_DONE[idx].load(Ordering::Acquire) {
+            return Self { bus };
+        }
+        let Ok(_guard) = I2cBusGuard::acquire(bus) else {
+            return Self { bus };
+        };
+        if idx < NUM_I2C_BUSES && I2C_INIT_DONE[idx].load(Ordering::Acquire) {
+            return Self { bus };
+        }
         crate::silicon::enable_i2c_bus(bus);
         let base = bus.base_addr();
-        critical_section::with(|_| unsafe {
+        unsafe {
             write32(base + IC_INTR_MASK, 0);
             let _ = read32(base + IC_CLR_INTR);
             write32(base + IC_ENABLE, 0);
@@ -112,7 +173,10 @@ impl BesI2c {
             write32(base + IC_CON, 0x65);
             let _ = read32(base + IC_CLR_TX_ABRT);
             let _ = read32(base + IC_CLR_INTR);
-        });
+        }
+        if idx < NUM_I2C_BUSES {
+            I2C_INIT_DONE[idx].store(true, Ordering::Release);
+        }
         Self { bus }
     }
 
@@ -205,39 +269,38 @@ impl BesI2c {
         if bytes.is_empty() {
             return Err(I2cError::Empty);
         }
+        let _guard = I2cBusGuard::acquire(self.bus)?;
         let timeout = self.bus.timeout_slow_ticks();
-        critical_section::with(|_| {
-            self.begin(addr);
-            let base = self.bus.base_addr();
-            let start = Self::slow_ticks();
-            let mut idx = 0usize;
-            let res = loop {
+        self.begin(addr);
+        let base = self.bus.base_addr();
+        let start = Self::slow_ticks();
+        let mut idx = 0usize;
+        let res = loop {
+            if let Err(e) = self.check_abort() {
+                break Err(e);
+            }
+            let st = unsafe { read32(base + IC_STATUS) };
+            if idx < bytes.len() {
+                if (st & STAT_TFNF) != 0 {
+                    let mut cmd = bytes[idx] as u32;
+                    if idx + 1 == bytes.len() {
+                        cmd |= CMD_STOP;
+                    }
+                    unsafe { write32(base + IC_DATA_CMD, cmd) };
+                    idx += 1;
+                }
+            } else if (st & (STAT_TFE | STAT_ACTIVITY)) == STAT_TFE {
                 if let Err(e) = self.check_abort() {
                     break Err(e);
                 }
-                let st = unsafe { read32(base + IC_STATUS) };
-                if idx < bytes.len() {
-                    if (st & STAT_TFNF) != 0 {
-                        let mut cmd = bytes[idx] as u32;
-                        if idx + 1 == bytes.len() {
-                            cmd |= CMD_STOP;
-                        }
-                        unsafe { write32(base + IC_DATA_CMD, cmd) };
-                        idx += 1;
-                    }
-                } else if (st & (STAT_TFE | STAT_ACTIVITY)) == STAT_TFE {
-                    if let Err(e) = self.check_abort() {
-                        break Err(e);
-                    }
-                    break Ok(());
-                }
-                if Self::slow_ticks().wrapping_sub(start) > timeout {
-                    break Err(I2cError::Timeout);
-                }
-            };
-            self.end();
-            res
-        })
+                break Ok(());
+            }
+            if Self::slow_ticks().wrapping_sub(start) > timeout {
+                break Err(I2cError::Timeout);
+            }
+        };
+        self.end();
+        res
     }
 
     /// Read raw bytes from a 7-bit I2C device.
@@ -245,40 +308,39 @@ impl BesI2c {
         if out.is_empty() {
             return Err(I2cError::Empty);
         }
+        let _guard = I2cBusGuard::acquire(self.bus)?;
         let timeout = self.bus.timeout_slow_ticks();
-        critical_section::with(|_| {
-            self.begin(addr);
-            let base = self.bus.base_addr();
-            let start = Self::slow_ticks();
-            let mut tx = 0usize;
-            let mut rx = 0usize;
-            let res = loop {
-                if let Err(e) = self.check_abort() {
-                    break Err(e);
+        self.begin(addr);
+        let base = self.bus.base_addr();
+        let start = Self::slow_ticks();
+        let mut tx = 0usize;
+        let mut rx = 0usize;
+        let res = loop {
+            if let Err(e) = self.check_abort() {
+                break Err(e);
+            }
+            let st = unsafe { read32(base + IC_STATUS) };
+            if tx < out.len() && (tx - rx) < MAX_INFLIGHT_READS && (st & STAT_TFNF) != 0 {
+                let mut cmd = CMD_READ;
+                if tx + 1 == out.len() {
+                    cmd |= CMD_STOP;
                 }
-                let st = unsafe { read32(base + IC_STATUS) };
-                if tx < out.len() && (tx - rx) < MAX_INFLIGHT_READS && (st & STAT_TFNF) != 0 {
-                    let mut cmd = CMD_READ;
-                    if tx + 1 == out.len() {
-                        cmd |= CMD_STOP;
-                    }
-                    unsafe { write32(base + IC_DATA_CMD, cmd) };
-                    tx += 1;
+                unsafe { write32(base + IC_DATA_CMD, cmd) };
+                tx += 1;
+            }
+            if rx < out.len() && (unsafe { read32(base + IC_STATUS) } & STAT_RFNE) != 0 {
+                out[rx] = unsafe { (read32(base + IC_DATA_CMD) & 0xFF) as u8 };
+                rx += 1;
+                if rx == out.len() {
+                    break Ok(());
                 }
-                if rx < out.len() && (unsafe { read32(base + IC_STATUS) } & STAT_RFNE) != 0 {
-                    out[rx] = unsafe { (read32(base + IC_DATA_CMD) & 0xFF) as u8 };
-                    rx += 1;
-                    if rx == out.len() {
-                        break Ok(());
-                    }
-                }
-                if Self::slow_ticks().wrapping_sub(start) > timeout {
-                    break Err(I2cError::Timeout);
-                }
-            };
-            self.end();
-            res
-        })
+            }
+            if Self::slow_ticks().wrapping_sub(start) > timeout {
+                break Err(I2cError::Timeout);
+            }
+        };
+        self.end();
+        res
     }
 
     /// Combined write-then-read transaction (repeated start).
@@ -294,53 +356,52 @@ impl BesI2c {
         if read_buf.is_empty() {
             return self.write(addr, write_buf);
         }
+        let _guard = I2cBusGuard::acquire(self.bus)?;
         let timeout = self.bus.timeout_slow_ticks();
-        critical_section::with(|_| {
-            self.begin(addr);
-            let base = self.bus.base_addr();
-            let start = Self::slow_ticks();
-            let mut w_idx = 0usize;
-            let mut r_tx = 0usize;
-            let mut r_rx = 0usize;
-            let res = loop {
-                if let Err(e) = self.check_abort() {
-                    break Err(e);
+        self.begin(addr);
+        let base = self.bus.base_addr();
+        let start = Self::slow_ticks();
+        let mut w_idx = 0usize;
+        let mut r_tx = 0usize;
+        let mut r_rx = 0usize;
+        let res = loop {
+            if let Err(e) = self.check_abort() {
+                break Err(e);
+            }
+            let st = unsafe { read32(base + IC_STATUS) };
+            if w_idx < write_buf.len() {
+                if (st & STAT_TFNF) != 0 {
+                    unsafe { write32(base + IC_DATA_CMD, write_buf[w_idx] as u32) };
+                    w_idx += 1;
                 }
-                let st = unsafe { read32(base + IC_STATUS) };
-                if w_idx < write_buf.len() {
-                    if (st & STAT_TFNF) != 0 {
-                        unsafe { write32(base + IC_DATA_CMD, write_buf[w_idx] as u32) };
-                        w_idx += 1;
-                    }
-                } else if r_tx < read_buf.len()
-                    && (r_tx - r_rx) < MAX_INFLIGHT_READS
-                    && (st & STAT_TFNF) != 0
-                {
-                    let mut cmd = CMD_READ;
-                    if r_tx == 0 {
-                        cmd |= CMD_RESTART;
-                    }
-                    if r_tx + 1 == read_buf.len() {
-                        cmd |= CMD_STOP;
-                    }
-                    unsafe { write32(base + IC_DATA_CMD, cmd) };
-                    r_tx += 1;
+            } else if r_tx < read_buf.len()
+                && (r_tx - r_rx) < MAX_INFLIGHT_READS
+                && (st & STAT_TFNF) != 0
+            {
+                let mut cmd = CMD_READ;
+                if r_tx == 0 {
+                    cmd |= CMD_RESTART;
                 }
+                if r_tx + 1 == read_buf.len() {
+                    cmd |= CMD_STOP;
+                }
+                unsafe { write32(base + IC_DATA_CMD, cmd) };
+                r_tx += 1;
+            }
 
-                if r_rx < read_buf.len() && (unsafe { read32(base + IC_STATUS) } & STAT_RFNE) != 0 {
-                    read_buf[r_rx] = unsafe { (read32(base + IC_DATA_CMD) & 0xFF) as u8 };
-                    r_rx += 1;
-                    if r_rx == read_buf.len() {
-                        break Ok(());
-                    }
+            if r_rx < read_buf.len() && (unsafe { read32(base + IC_STATUS) } & STAT_RFNE) != 0 {
+                read_buf[r_rx] = unsafe { (read32(base + IC_DATA_CMD) & 0xFF) as u8 };
+                r_rx += 1;
+                if r_rx == read_buf.len() {
+                    break Ok(());
                 }
-                if Self::slow_ticks().wrapping_sub(start) > timeout {
-                    break Err(I2cError::Timeout);
-                }
-            };
-            self.end();
-            res
-        })
+            }
+            if Self::slow_ticks().wrapping_sub(start) > timeout {
+                break Err(I2cError::Timeout);
+            }
+        };
+        self.end();
+        res
     }
 
     /// Convenience helper: read a single 8-bit register using repeated START.

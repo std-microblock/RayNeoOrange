@@ -128,6 +128,7 @@ static DISP_LCDC_RESET_DONE: AtomicBool = AtomicBool::new(false);
 static DISP_CLOCKS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GPU_ENABLED: AtomicBool = AtomicBool::new(false);
 static GPU_AWAKE: AtomicBool = AtomicBool::new(false);
+static GPU_USES_PLL1: AtomicBool = AtomicBool::new(false);
 
 /// Pad internal resistor pull configuration for [`configure_pad`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -778,8 +779,14 @@ pub fn enable_display_clocks() {
     DISP_CLOCKS_ACTIVE.store(true, Ordering::Release);
 }
 
+/// Return `true` while the BEST1700 display/LCDC clocks are active and out of reset.
+#[inline]
+pub fn display_clocks_active() -> bool {
+    DISP_CLOCKS_ACTIVE.load(Ordering::Acquire)
+}
+
 /// Gate off the BEST1700 display clocks (`CMU +0x004, +0x034, +0x104, +0x164, +0x17C, +0x188`)
-/// without disturbing an active GPU via shared bus refcounting (`DISP_BUS_0E_USERS`).
+/// and release `PLL1_USER_DISPLAY` without disturbing an active GPU via shared bus/PLL1 refcounting.
 pub fn disable_display_clocks() {
     if !DISP_CLOCKS_ACTIVE.swap(false, Ordering::AcqRel) {
         return;
@@ -800,6 +807,7 @@ pub fn disable_display_clocks() {
         write32(base::CMU + CMU_XCLK_DIS, 0x0000_0080);
         write32(base::CMU + cmu::DISP_CLK_CLR, 0x0000_1F00);
     }
+    pll1_disable(PLL1_USER_DISPLAY);
 }
 
 // ============================================================================
@@ -815,6 +823,7 @@ pub fn disable_display_clocks() {
 pub fn set_gpu_freq_mhz(mhz: u32) {
     match mhz {
         0 => {
+            GPU_USES_PLL1.store(false, Ordering::Release);
             pll1_disable(PLL1_USER_GPU);
         }
         24 => {
@@ -823,6 +832,7 @@ pub fn set_gpu_freq_mhz(mhz: u32) {
                 let _ = read32(base::CMU);
                 cortex_m::asm::dsb();
             });
+            GPU_USES_PLL1.store(false, Ordering::Release);
             pll1_disable(PLL1_USER_GPU);
         }
         48 => {
@@ -831,6 +841,7 @@ pub fn set_gpu_freq_mhz(mhz: u32) {
                 let _ = read32(base::CMU);
                 cortex_m::asm::dsb();
             });
+            GPU_USES_PLL1.store(false, Ordering::Release);
             pll1_disable(PLL1_USER_GPU);
         }
         96 => {
@@ -839,10 +850,12 @@ pub fn set_gpu_freq_mhz(mhz: u32) {
                 let _ = read32(base::CMU);
                 cortex_m::asm::dsb();
             });
+            GPU_USES_PLL1.store(false, Ordering::Release);
             pll1_disable(PLL1_USER_GPU);
         }
         _ => {
             let div = (mhz.saturating_add(199) / mhz).clamp(1, 5);
+            GPU_USES_PLL1.store(true, Ordering::Release);
             pll1_enable(PLL1_USER_GPU);
             critical_section::with(|_| unsafe {
                 modify32(base::CMU + CMU_GPU_PLL_GATE, |v| v | GPU_PLL_GATE_BIT);
@@ -928,11 +941,15 @@ pub fn disable_gpu_clocks() {
     GPU_ENABLED.store(false, Ordering::Release);
 }
 
-/// Ungate GPU clocks without resetting GPU state or touching the PSC domain.
+/// Ungate GPU clocks (re-enabling `PLL1_USER_GPU` first if configured for PLL1)
+/// without resetting GPU state or touching the PSC domain.
 /// Safe no-op if the GPU is not enabled or is already awake.
 pub fn gpu_wakeup() {
     if !GPU_ENABLED.load(Ordering::Acquire) || GPU_AWAKE.load(Ordering::Acquire) {
         return;
+    }
+    if GPU_USES_PLL1.load(Ordering::Acquire) {
+        pll1_enable(PLL1_USER_GPU);
     }
     disp_bus_0e_enable(DISP_BUS_0E_USER_GPU);
     unsafe {
@@ -943,8 +960,8 @@ pub fn gpu_wakeup() {
     GPU_AWAKE.store(true, Ordering::Release);
 }
 
-/// Gate off GPU clocks for light sleep without asserting resets or powering down PSC.
-/// Safe no-op if the GPU is not enabled or is already asleep.
+/// Gate off GPU clocks and release `PLL1_USER_GPU` for light sleep without asserting resets
+/// or powering down PSC. Safe no-op if the GPU is not enabled or is already asleep.
 pub fn gpu_sleep() {
     if !GPU_ENABLED.load(Ordering::Acquire) || !GPU_AWAKE.load(Ordering::Acquire) {
         return;
@@ -956,6 +973,9 @@ pub fn gpu_sleep() {
         cmu_write_synced(cmu::CLK_DISABLE_2, GPU_CLK2_MASK, true);
     }
     disp_bus_0e_disable(DISP_BUS_0E_USER_GPU);
+    if GPU_USES_PLL1.load(Ordering::Acquire) {
+        pll1_disable(PLL1_USER_GPU);
+    }
 }
 
 /// Return `true` when GPU clocks are enabled, awake, and the PSC display domain reports ready.

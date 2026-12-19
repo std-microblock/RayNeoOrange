@@ -460,13 +460,15 @@ unsafe extern "C" fn itcm_fast_ota_flash_and_reset(
         itcm_dsb_isb();
 
         // 4. Full byte-for-byte + bit-by-bit IEEE 802.3 CRC-32 readback from uncached `0x30A9_2000`
-        //    (zero NOR `.rodata` tables!).
+        //    (zero NOR `.rodata` tables!). Feed SP805 WDT inline every 32 KiB.
         let mut verified = ok;
         if verified {
-            itcm_feed_wdt();
             let mut crc = 0xFFFF_FFFFu32;
             let mut i = 0u32;
             while i < len {
+                if (i & 0x7FFF) == 0 {
+                    itcm_feed_wdt();
+                }
                 let actual = read_volatile((FAST_OTA_UNCACHED.wrapping_add(i)) as *const u8);
                 let expect = read_volatile(src_ptr.add(i as usize));
                 if actual != expect {

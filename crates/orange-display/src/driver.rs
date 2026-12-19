@@ -317,6 +317,10 @@ impl DisplayController {
                 return Err(e);
             }
         };
+        if limit_l != PANEL_CURRENT_LIMIT_SAFE || limit_r != PANEL_CURRENT_LIMIT_SAFE {
+            self.power_off();
+            return Err(DisplayError::PanelSetupFailed);
+        }
 
         // Step 7: Probe & configure MAX77713 pixel supply (0x70 on preferred bus then fallback).
         // If MAX77713 is absent (e.g., Renode), 0x2B stays LOW safely and init continues.
@@ -360,6 +364,7 @@ impl DisplayController {
         }
 
         // Gate display clocks off while idle between frames (re-enabled on each frame/cmd).
+        self.streaming = false;
         silicon::disable_display_clocks();
 
         orange_hal::log_println!(
@@ -398,13 +403,17 @@ impl DisplayController {
         // Drive chip selects LOW so no voltage leaks into unpowered panels.
         self.select_eyes(true, true);
 
-        unsafe {
-            write32(base::LCDC + LCDC_IRQ_ENA, 0);
-            write32(base::LCDC + LCDC_IRQ_STATUS, 0);
-        }
-        if self.streaming {
-            self.end_streaming();
-        } else {
+        // Only touch LCDC MMIO registers while LCDC clocks are active & out of reset
+        // (writing 0x401C_xxxx after disable_display_clocks() causes an AHB bus hang / BusFault
+        // on real BEST1700 silicon).
+        if self.streaming || silicon::display_clocks_active() {
+            if silicon::display_clocks_active() {
+                unsafe {
+                    write32(base::LCDC + LCDC_IRQ_ENA, 0);
+                    write32(base::LCDC + LCDC_IRQ_STATUS, 0);
+                }
+            }
+            self.streaming = false;
             silicon::disable_display_clocks();
         }
         self.hw_rows_programmed = None;
@@ -1079,16 +1088,27 @@ impl DisplayController {
             return Err(DisplayError::PanelSetupFailed);
         }
 
-        // Diagnostic read-backs (offsets & current limit)
+        // Diagnostic read-backs (offsets) & mandatory current-limit read-back (0x3D == 0x31).
         let _ = self.read_panel_reg(Eye::Left, PANEL_REG_COL_OFFSET);
         let _ = self.read_panel_reg(Eye::Right, PANEL_REG_COL_OFFSET);
         let _ = self.read_panel_reg(Eye::Left, PANEL_REG_ROW_OFFSET);
         let _ = self.read_panel_reg(Eye::Right, PANEL_REG_ROW_OFFSET);
-        let lim_l = self.read_panel_reg(Eye::Left, PANEL_REG_PIXEL_CURRENT);
-        let lim_r = self.read_panel_reg(Eye::Right, PANEL_REG_PIXEL_CURRENT);
+        let mut lim_l = self.read_panel_reg(Eye::Left, PANEL_REG_PIXEL_CURRENT);
+        let mut lim_r = self.read_panel_reg(Eye::Right, PANEL_REG_PIXEL_CURRENT);
 
         // Re-assert mandatory current restriction per display.md §3 step 9.
         self.write_panel_reg_both(PANEL_REG_PIXEL_CURRENT, PANEL_CURRENT_LIMIT_SAFE)?;
+
+        // Mandatory safety gate: both panels MUST confirm 0x3D == 0x31 before enabling MAX77713.
+        // If the initial read-back did not match, verify once after the re-assert above.
+        if lim_l != PANEL_CURRENT_LIMIT_SAFE || lim_r != PANEL_CURRENT_LIMIT_SAFE {
+            time::delay_ms(1);
+            lim_l = self.read_panel_reg(Eye::Left, PANEL_REG_PIXEL_CURRENT);
+            lim_r = self.read_panel_reg(Eye::Right, PANEL_REG_PIXEL_CURRENT);
+            if lim_l != PANEL_CURRENT_LIMIT_SAFE || lim_r != PANEL_CURRENT_LIMIT_SAFE {
+                return Err(DisplayError::PanelSetupFailed);
+            }
+        }
         Ok((lim_l, lim_r))
     }
 
