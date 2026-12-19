@@ -11,7 +11,7 @@
 //!   - `nand_resource_a`:  80 entries @ `+0x268` (default physical blocks `161..241`)
 //!   - `nand_resource_b`:  80 entries @ `+0x428` (default physical blocks `385..465`)
 //!   - `nand_data`:       539 entries @ `+0x4C8` (default physical blocks `465..1004`;
-//!                        crosses the 2 KiB page boundary at `+0x800` through `+0x8FE`)
+//!     crosses the 2 KiB page boundary at `+0x800` through `+0x8FE`)
 //! - When Block 0 is blank (`0xFF`) or contains no valid record (e.g. Renode), falls back
 //!   cleanly to identity mapping (`phys_block = part_start_block + logical_block`).
 
@@ -59,10 +59,10 @@ pub const NAND_DATA_MAP_OFFSET: usize = 0x4C8;
 
 // Compile-time offset sanity checks matching the 4 KiB slot layout.
 const _: () = {
-    assert!(NAND_FONT_MAP_OFFSET % 2 == 0);
-    assert!(NAND_RESOURCE_A_MAP_OFFSET % 2 == 0);
-    assert!(NAND_RESOURCE_B_MAP_OFFSET % 2 == 0);
-    assert!(NAND_DATA_MAP_OFFSET % 2 == 0);
+    assert!(NAND_FONT_MAP_OFFSET.is_multiple_of(2));
+    assert!(NAND_RESOURCE_A_MAP_OFFSET.is_multiple_of(2));
+    assert!(NAND_RESOURCE_B_MAP_OFFSET.is_multiple_of(2));
+    assert!(NAND_DATA_MAP_OFFSET.is_multiple_of(2));
     assert!(NAND_FONT_MAP_OFFSET + NAND_FONT_BLOCKS * 2 <= PAGE_SIZE);
     assert!(NAND_DATA_MAP_OFFSET + NAND_DATA_BLOCKS * 2 <= BBT_SLOT_SIZE);
 };

@@ -570,10 +570,10 @@ async fn send_ble_outbound(bt: &mut BtController, msg: BleOutbound) {
             ReaderMessage::RequestChunk { book_id, offset }.encode(&mut buf),
         ),
     };
-    if let Ok(len) = encoded {
-        if let Err(e) = bt.send_rnlink_frame(biz, false, &buf[..len]).await {
-            log_println!("[BT] outbound send err {:?} (biz={:?})", e, biz);
-        }
+    if let Ok(len) = encoded
+        && let Err(e) = bt.send_rnlink_frame(biz, false, &buf[..len]).await
+    {
+        log_println!("[BT] outbound send err {:?} (biz={:?})", e, biz);
     }
 }
 

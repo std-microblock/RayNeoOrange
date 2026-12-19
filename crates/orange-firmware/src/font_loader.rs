@@ -2,7 +2,7 @@
 //!
 //! # Static DTCM Buffers (64-byte DMA aligned, `.bss` zero-initialized)
 //! - [`GLYPH_ATLAS`]: `GlyphAtlas<512, 256, 256>` (~146 KiB `A8` LRU glyph atlas)
-//! - [`MASK_TEXTURES`]: [`GpuMaskTextures`] (~4.2 KiB pre-baked `L8` radial dimming & edge-fade ramps)
+//! - [`MASK_TEXTURES`][]: [`GpuMaskTextures`] (~4.2 KiB pre-baked `L8` radial dimming & edge-fade ramps)
 //! - [`NAND_STREAM_CACHE`]: 8-slot × 2 KiB LRU page cache (`16 KiB` `.bss`, zero stack usage)
 //!
 //! # Safe Offline Font Mount Order
@@ -331,6 +331,7 @@ impl FontData for NandFontSource {
 }
 
 /// Concrete firmware [`FontData`] source (single monomorphization for [`Gc265Backend`]).
+#[allow(clippy::large_enum_variant)]
 pub enum FirmwareFontData {
     /// Full TTF file cached in uncached AP PSRAM (`0x3A10_0000..`) for zero-latency access.
     Psram(&'static [u8]),
@@ -403,7 +404,7 @@ fn probe_uncached_psram_range(size: usize) -> bool {
     const PAT_HI0: u32 = 0x3C69_C396;
     const PAT_HI1: u32 = !PAT_HI0;
 
-    if size < 16 || size > PSRAM_FONT_MAX_BYTES {
+    if !(16..=PSRAM_FONT_MAX_BYTES).contains(&size) {
         return false;
     }
 
@@ -594,7 +595,7 @@ async fn load_file_to_psram(
     file: &LfsFile,
 ) -> Option<&'static [u8]> {
     let size = file.size() as usize;
-    if size < 12 || size > PSRAM_FONT_MAX_BYTES {
+    if !(12..=PSRAM_FONT_MAX_BYTES).contains(&size) {
         return None;
     }
     if !probe_uncached_psram_range(size) {
@@ -740,7 +741,7 @@ pub async fn mount_offline_font(nand_ok: bool) -> Option<MountedFont> {
                         };
                         let elapsed_ms = orange_hal::time::now_ms().saturating_sub(t0_ms);
                         let kbps = if elapsed_ms > 0 {
-                            ((size as u64) * 1000) / ((elapsed_ms as u64) * 1024)
+                            ((size as u64) * 1000) / (elapsed_ms * 1024)
                         } else {
                             0
                         };
