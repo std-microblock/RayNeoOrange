@@ -32,7 +32,9 @@ use core::f32::consts::FRAC_PI_2;
 use core::fmt::Write as _;
 
 use heapless::{String, Vec};
-use orange_anim::{DefaultAnimBank, SpringPreset, anim_id, clamp, clamp01, smoothstep};
+use orange_anim::{
+    AnimId, DefaultAnimBank, EaseKind, Spring1D, SpringPreset, anim_id, clamp, clamp01, smoothstep,
+};
 use orange_app_sdk::{
     AppCapabilities, AppId, AppInput, OrangeApp, ShellCmd, ShellCmdQueue, SystemSnapshot,
 };
@@ -128,6 +130,27 @@ pub const ROLL_MAX_SPEED_MULT: f32 = 2.6;
 pub const ROLL_REWIND_MULT: f32 = -0.35;
 /// Exponential roll multiplier smoothing time constant (`80 ms`).
 const ROLL_FILTER_TAU_S: f32 = 0.08;
+/// Exponential scroll velocity ramp-up time constant in `AutoRollSpeed` (`80 ms`).
+const AUTO_VEL_RAMP_TAU_S: f32 = 0.08;
+/// Settling tolerance (px) for the smooth optical-crown [`Spring1D`] glide.
+const CROWN_SCROLL_EPS: f32 = 0.05;
+/// Top/EOF clamping threshold (px) used to gate `continuous_render` at document boundaries.
+const BOUNDARY_CLAMP_EPS: f32 = 0.1;
+
+/// Uninterrupted reading duration (`3.0 s`) before subtle top/bottom reading HUD gently auto-fades.
+pub const HUD_FADE_DELAY_S: f32 = 3.0;
+/// Awake top/bottom reading HUD opacity (`190 / 255`).
+pub const HUD_ALPHA_AWAKE: u8 = 190;
+/// Faded top/bottom reading HUD opacity after uninterrupted reading (`60 / 255`).
+pub const HUD_ALPHA_FADED: u8 = 60;
+/// Duration (`0.65 s`) of the smooth HUD auto-fade tween (`190 -> 60`).
+const HUD_FADE_OUT_DURATION_S: f32 = 0.65;
+/// Duration (`0.22 s`) of the smooth HUD wake-up tween (`cur -> 190`).
+const HUD_WAKE_DURATION_S: f32 = 0.22;
+/// Maximum wall-time step (`0.50 s`) credited to the HUD auto-fade timer per idle tick.
+const MAX_HUD_DT_S: f32 = 0.50;
+/// Retained tween ID for subtle top/bottom reading HUD auto-fade.
+const ID_HUD_ALPHA: AnimId = anim_id!("reader_hud_alpha");
 
 /// Default base auto-scroll speed (`14.0 px/s` ≈ 0.64 lines/s).
 pub const DEFAULT_BASE_SPEED_PX_S: f32 = 14.0;
@@ -267,8 +290,10 @@ pub struct ReaderApp {
     paused: bool,
     scroll_y: f32,
     scroll_velocity: f32,
+    crown_scroll_spring: Spring1D,
     base_speed_px_s: f32,
     roll_multiplier: f32,
+    last_roll_target_mult: f32,
 
     // --- 3DoF head-motion tracking ---
     zero_pitch_deg: f32,
@@ -278,9 +303,11 @@ pub struct ReaderApp {
     needs_pitch_calibration: bool,
     imu_credit_s: f32,
 
-    // --- Subtle UI feedback & BLE sync throttling ---
+    // --- Subtle UI feedback, HUD auto-fade & BLE sync throttling ---
     recal_flash_s: f32,
     mode_flash_s: f32,
+    hud_idle_s: f32,
+    hud_dimmed: bool,
     last_reported_permille: u16,
     progress_cooldown_s: f32,
     requested_offset: Option<u32>,
@@ -315,8 +342,10 @@ impl ReaderApp {
             paused: false,
             scroll_y: 0.0,
             scroll_velocity: 0.0,
+            crown_scroll_spring: Spring1D::new(0.0, SpringPreset::Critical),
             base_speed_px_s: DEFAULT_BASE_SPEED_PX_S,
             roll_multiplier: 1.0,
+            last_roll_target_mult: 1.0,
 
             zero_pitch_deg: 0.0,
             last_pitch_deg: 0.0,
@@ -327,6 +356,8 @@ impl ReaderApp {
 
             recal_flash_s: 0.0,
             mode_flash_s: 0.0,
+            hud_idle_s: 0.0,
+            hud_dimmed: false,
             last_reported_permille: 0,
             progress_cooldown_s: 0.0,
             requested_offset: None,
@@ -350,6 +381,8 @@ impl ReaderApp {
         self.total_bytes = self.text_len as u32;
         self.scroll_y = 0.0;
         self.scroll_velocity = 0.0;
+        self.crown_scroll_spring.snap(0.0);
+        self.wake_hud();
         self.last_reported_permille = 0;
         self.requested_offset = None;
         self.chunk_req_cooldown_s = 0.0;
@@ -372,12 +405,15 @@ impl ReaderApp {
         }
         self.mode = mode;
         self.mode_flash_s = MODE_FLASH_DURATION_S;
+        self.wake_hud();
         match mode {
             ReaderMode::AutoRollSpeed => {
                 self.paused = false;
                 let target_mult = roll_target_multiplier(self.last_roll_deg);
                 self.roll_multiplier = target_mult;
-                self.scroll_velocity = self.base_speed_px_s * target_mult;
+                self.last_roll_target_mult = target_mult;
+                // Ramp smoothly from 0.0 instead of snapping velocity instantaneously.
+                self.scroll_velocity = 0.0;
             }
             ReaderMode::PitchFollow => {
                 self.paused = false;
@@ -436,6 +472,105 @@ impl ReaderApp {
     #[inline]
     pub const fn scroll_y(&self) -> f32 {
         self.scroll_y
+    }
+
+    /// Projected landing vertical scroll offset including any in-flight smooth crown spring glide.
+    #[inline]
+    pub fn scroll_target_y(&self) -> f32 {
+        let rem = self.crown_scroll_spring.target() - self.crown_scroll_spring.value();
+        clamp(self.scroll_y + rem, 0.0, self.max_scroll_y())
+    }
+
+    /// Whether the subtle top/bottom reading HUD has entered its auto-faded state (`alpha 60`).
+    #[inline]
+    pub const fn is_hud_dimmed(&self) -> bool {
+        self.hud_dimmed
+    }
+
+    /// Reset the uninterrupted reading timer and wake the top/bottom reading HUD back to `190`.
+    #[inline]
+    fn wake_hud(&mut self) {
+        self.hud_idle_s = 0.0;
+        self.hud_dimmed = false;
+    }
+
+    /// Returns `true` while the smooth optical-crown [`Spring1D`] glide is still settling.
+    #[inline]
+    fn is_crown_scrolling(&self) -> bool {
+        !self.crown_scroll_spring.is_settled(CROWN_SCROLL_EPS)
+    }
+
+    /// Queue a clamped smooth vertical scroll delta driven by `crown_scroll_spring`.
+    fn add_crown_scroll_delta(&mut self, delta_y: f32) {
+        if !delta_y.is_finite() || delta_y == 0.0 {
+            return;
+        }
+        let max_y = self.max_scroll_y();
+        let rem = self.crown_scroll_spring.target() - self.crown_scroll_spring.value();
+        let target_y = clamp(self.scroll_y + rem + delta_y, 0.0, max_y);
+        let new_rem = target_y - self.scroll_y;
+        if libm::fabsf(new_rem) <= CROWN_SCROLL_EPS && !self.is_crown_scrolling() {
+            self.crown_scroll_spring.snap(0.0);
+            return;
+        }
+        let cur = self.crown_scroll_spring.value();
+        self.crown_scroll_spring.set_target(cur + new_rem);
+    }
+
+    /// Advance the optical-crown scroll spring by `dt` and return the incremental pixel delta.
+    fn step_crown_spring(&mut self, dt: f32) -> f32 {
+        if !self.is_crown_scrolling() {
+            return 0.0;
+        }
+        let prev = self.crown_scroll_spring.value();
+        let mut rem_dt = dt;
+        while rem_dt > 1e-6 {
+            let h = if rem_dt > Spring1D::MAX_DT {
+                Spring1D::MAX_DT
+            } else {
+                rem_dt
+            };
+            self.crown_scroll_spring.step(h);
+            rem_dt -= h;
+        }
+        if self.crown_scroll_spring.is_settled(CROWN_SCROLL_EPS) {
+            let total_dy = self.crown_scroll_spring.target() - prev;
+            self.crown_scroll_spring.snap(0.0);
+            total_dy
+        } else {
+            self.crown_scroll_spring.value() - prev
+        }
+    }
+
+    /// Returns `true` only when vertical text motion is genuinely advancing (excluding roll
+    /// pause plateaus and boundary-clamped top/EOF stalls so GPU & display clocks can sleep).
+    fn needs_continuous_render(&self) -> bool {
+        if self.is_crown_scrolling() {
+            return true;
+        }
+
+        let max_y = self.max_scroll_y();
+        let can_scroll_down = self.scroll_y < max_y - BOUNDARY_CLAMP_EPS;
+        let can_scroll_up = self.scroll_y > BOUNDARY_CLAMP_EPS;
+
+        if self.scroll_velocity > 0.05 && can_scroll_down {
+            return true;
+        }
+        if self.scroll_velocity < -0.05 && can_scroll_up {
+            return true;
+        }
+
+        if self.mode == ReaderMode::AutoRollSpeed && !self.paused {
+            let target_mult = roll_target_multiplier(self.last_roll_deg);
+            if target_mult > 0.005 && can_scroll_down {
+                return true;
+            }
+            if target_mult < -0.005 && can_scroll_up {
+                return true;
+            }
+        }
+
+        false
     }
 
     #[inline]
@@ -501,6 +636,7 @@ impl ReaderApp {
         }
         self.scroll_velocity = 0.0;
         self.recal_flash_s = RECAL_FLASH_DURATION_S;
+        self.wake_hud();
     }
 
     #[inline]
@@ -736,6 +872,8 @@ impl ReaderApp {
         self.lines.clear();
         self.scroll_y = 0.0;
         self.scroll_velocity = 0.0;
+        self.crown_scroll_spring.snap(0.0);
+        self.wake_hud();
         self.layout_dirty = true;
         self.text_revision = self.text_revision.wrapping_add(1);
         self.last_reported_permille = self.progress_permille();
@@ -766,6 +904,7 @@ impl ReaderApp {
             self.lines.clear();
             self.scroll_y = 0.0;
             self.scroll_velocity = 0.0;
+            self.crown_scroll_spring.snap(0.0);
             self.total_bytes = chunk.offset.saturating_add(chunk.text.len() as u32);
             self.last_reported_permille = 0;
         } else if chunk.book_id != self.book_id {
@@ -804,6 +943,7 @@ impl ReaderApp {
             self.lines.clear();
             self.scroll_y = 0.0;
             self.scroll_velocity = 0.0;
+            self.crown_scroll_spring.snap(0.0);
             self.append_utf8(chunk.text.as_str());
         }
 
@@ -812,10 +952,18 @@ impl ReaderApp {
 
     // --- Core physics & BLE telemetry ---
 
-    fn step_physics(&mut self, dt: f32, cmds: &mut ShellCmdQueue) {
+    fn step_physics(&mut self, dt: f32, hud_dt: f32, cmds: &mut ShellCmdQueue) {
         self.recal_flash_s = (self.recal_flash_s - dt).max(0.0);
         self.mode_flash_s = (self.mode_flash_s - dt).max(0.0);
         self.progress_cooldown_s = (self.progress_cooldown_s - dt).max(0.0);
+
+        if !self.hud_dimmed && hud_dt > 0.0 {
+            self.hud_idle_s += hud_dt;
+            if self.hud_idle_s >= HUD_FADE_DELAY_S {
+                self.hud_idle_s = HUD_FADE_DELAY_S;
+                self.hud_dimmed = true;
+            }
+        }
 
         if self.chunk_req_cooldown_s > 0.0 {
             self.chunk_req_cooldown_s = (self.chunk_req_cooldown_s - dt).max(0.0);
@@ -825,11 +973,20 @@ impl ReaderApp {
             }
         }
 
+        let max_y = self.max_scroll_y();
         match self.mode {
             ReaderMode::PitchFollow => {
                 let rel_pitch = self.relative_pitch_deg();
                 let target_vel = pitch_target_velocity(rel_pitch);
-                if target_vel == 0.0 {
+                let blocked_down = target_vel > 0.0 && self.scroll_y >= max_y - BOUNDARY_CLAMP_EPS;
+                let blocked_up = target_vel < 0.0 && self.scroll_y <= BOUNDARY_CLAMP_EPS;
+                if blocked_down {
+                    self.scroll_y = max_y;
+                    self.scroll_velocity = 0.0;
+                } else if blocked_up {
+                    self.scroll_y = 0.0;
+                    self.scroll_velocity = 0.0;
+                } else if target_vel == 0.0 {
                     if libm::fabsf(self.scroll_velocity) > 0.0 {
                         // Smooth exponential braking inside comfortable deadzone.
                         let decay = libm::expf(-dt / PITCH_BRAKE_TAU_S);
@@ -858,27 +1015,50 @@ impl ReaderApp {
                     if libm::fabsf(self.roll_multiplier - target_mult) < 0.002 {
                         self.roll_multiplier = target_mult;
                     }
-                    self.scroll_velocity = self.base_speed_px_s * self.roll_multiplier;
-                    if target_mult == 0.0 && libm::fabsf(self.scroll_velocity) < 0.02 {
+                    let target_vel = self.base_speed_px_s * self.roll_multiplier;
+                    let blocked_down =
+                        target_vel > 0.0 && self.scroll_y >= max_y - BOUNDARY_CLAMP_EPS;
+                    let blocked_up = target_vel < 0.0 && self.scroll_y <= BOUNDARY_CLAMP_EPS;
+                    if blocked_down {
+                        self.scroll_y = max_y;
                         self.scroll_velocity = 0.0;
+                    } else if blocked_up {
+                        self.scroll_y = 0.0;
+                        self.scroll_velocity = 0.0;
+                    } else {
+                        let vel_alpha = 1.0 - libm::expf(-dt / AUTO_VEL_RAMP_TAU_S);
+                        self.scroll_velocity += (target_vel - self.scroll_velocity) * vel_alpha;
+                        if target_mult == 0.0
+                            && libm::fabsf(self.scroll_velocity) < VELOCITY_STOP_EPS
+                        {
+                            self.scroll_velocity = 0.0;
+                        }
                     }
                 }
             }
         }
 
-        // Integrate subpixel vertical scroll with clean boundary clamping.
-        if self.scroll_velocity != 0.0 {
-            let max_y = self.max_scroll_y();
-            let next_y = self.scroll_y + self.scroll_velocity * dt;
+        // Advance smooth optical-crown scroll spring and integrate combined subpixel motion.
+        let spring_dy = self.step_crown_spring(dt);
+        let vel_dy = self.scroll_velocity * dt;
+        let total_dy = vel_dy + spring_dy;
+        if total_dy != 0.0 {
+            let next_y = self.scroll_y + total_dy;
             if next_y <= 0.0 {
                 self.scroll_y = 0.0;
                 if self.scroll_velocity < 0.0 {
                     self.scroll_velocity = 0.0;
                 }
+                if spring_dy < 0.0 {
+                    self.crown_scroll_spring.snap(0.0);
+                }
             } else if next_y >= max_y {
                 self.scroll_y = max_y;
                 if self.scroll_velocity > 0.0 {
                     self.scroll_velocity = 0.0;
+                }
+                if spring_dy > 0.0 {
+                    self.crown_scroll_spring.snap(0.0);
                 }
             } else {
                 self.scroll_y = next_y;
@@ -989,10 +1169,38 @@ impl ReaderApp {
         painter.apply_edge_fade(0.0, 0.0, EDGE_FADE_TOP, EDGE_FADE_BOTTOM);
     }
 
+    /// Sample the smooth auto-fade tween (`190 -> 60` after `3.0 s` uninterrupted reading,
+    /// waking cleanly back to `190` on interaction) without leaving `has_active()` stuck `true`.
+    fn sample_hud_alpha(&self, anim: &mut DefaultAnimBank) -> u8 {
+        let awake = f32::from(HUD_ALPHA_AWAKE);
+        let faded = f32::from(HUD_ALPHA_FADED);
+        let alpha_f = if anim.get(ID_HUD_ALPHA).is_none() && !self.hud_dimmed {
+            anim.tween(ID_HUD_ALPHA, awake, awake, 0.0, EaseKind::Linear)
+        } else if self.hud_dimmed {
+            anim.tween(
+                ID_HUD_ALPHA,
+                awake,
+                faded,
+                HUD_FADE_OUT_DURATION_S,
+                EaseKind::EaseOutCubic,
+            )
+        } else {
+            anim.tween(
+                ID_HUD_ALPHA,
+                faded,
+                awake,
+                HUD_WAKE_DURATION_S,
+                EaseKind::EaseOutCubic,
+            )
+        };
+        clamp(libm::roundf(alpha_f), 0.0, 255.0) as u8
+    }
+
     fn render_header<B: RenderBackend>(
         &self,
         painter: &mut StereoPainter<'_, B>,
         anim: &mut DefaultAnimBank,
+        hud_alpha: u8,
     ) {
         painter.with_abs_depth(depth::CHROME, |p| {
             // Left: minimal single-line title + chapter (`《三体》 · 第三章`), zero boxes!
@@ -1012,7 +1220,7 @@ impl ReaderApp {
                 HEADER_Y,
                 HEADER_FONT_PX,
                 luma::BRIGHT,
-                235,
+                hud_alpha,
                 TextAlign::Left,
             );
 
@@ -1026,7 +1234,7 @@ impl ReaderApp {
                 HEADER_Y,
                 HEADER_FONT_PX,
                 luma::TEXT,
-                220,
+                luma::scale_alpha(hud_alpha, 0.94),
                 TextAlign::Right,
             );
 
@@ -1061,7 +1269,7 @@ impl ReaderApp {
             let mode_boost =
                 anim.spring(anim_id!("reader_mode_boost"), mode_boost_target, SpringPreset::Gentle);
             let mode_luma = luma::lerp_luma(luma::DIM, luma::BRIGHT, mode_boost);
-            let mode_alpha = luma::scale_alpha(230, 0.78 + 0.22 * mode_boost);
+            let mode_alpha = luma::lerp_luma(hud_alpha, 230, mode_boost);
 
             let mode_label_x = CONTENT_RIGHT - prog_w - 10.0;
             p.draw_text(
@@ -1091,7 +1299,7 @@ impl ReaderApp {
                 1.0,
                 luma::SUBTLE,
                 luma::TEXT,
-                210,
+                luma::scale_alpha(hud_alpha, 0.90),
             );
         });
     }
@@ -1236,6 +1444,7 @@ impl ReaderApp {
         &self,
         painter: &mut StereoPainter<'_, B>,
         anim: &mut DefaultAnimBank,
+        hud_alpha: u8,
     ) {
         let level_playing = !self.paused && self.is_roll_level();
         let vis_target = if level_playing { 0.38 } else { 1.0 };
@@ -1271,7 +1480,7 @@ impl ReaderApp {
         const HALF_SPAN: f32 = 0.34; // ±19.5° shallow optical smile arc
 
         painter.with_abs_depth(depth::CHROME, |p| {
-            let track_a = luma::scale_alpha(180, vis);
+            let track_a = luma::scale_alpha(hud_alpha, vis * 0.80);
             p.stroke_arc(
                 ARC_CX,
                 ARC_CY,
@@ -1293,7 +1502,7 @@ impl ReaderApp {
                 1.0,
                 true,
                 luma::DIM,
-                luma::scale_alpha(205, vis),
+                luma::scale_alpha(hud_alpha, vis * 0.88),
             );
 
             // Active sweep arc from 1.0x center to current multiplier (always positive clockwise sweep!)
@@ -1312,7 +1521,7 @@ impl ReaderApp {
                     sweep_rad,
                     1.6,
                     luma::BRIGHT,
-                    luma::scale_alpha(235, vis),
+                    luma::scale_alpha(hud_alpha, vis),
                 );
             }
 
@@ -1325,7 +1534,7 @@ impl ReaderApp {
                 dot_y,
                 2.0,
                 luma::BRIGHT,
-                luma::scale_alpha(250, vis),
+                luma::scale_alpha(hud_alpha, vis),
             );
 
             // Compact multiplier readout (`1.0x`, `2.6x`, `0.0x`, `-0.35x`, or `暂停`)
@@ -1347,7 +1556,7 @@ impl ReaderApp {
                 211.0,
                 HUD_FONT_PX,
                 text_luma,
-                luma::scale_alpha(235, vis),
+                luma::scale_alpha(hud_alpha, vis),
                 TextAlign::Center,
             );
         });
@@ -1365,8 +1574,7 @@ impl OrangeApp for ReaderApp {
         AppCapabilities {
             imu_pointer: false,
             uses_imu_spatial: true,
-            continuous_render: libm::fabsf(self.scroll_velocity) > 0.05
-                || (self.mode == ReaderMode::AutoRollSpeed && !self.paused),
+            continuous_render: self.needs_continuous_render(),
             allow_nod_confirm: false,
         }
     }
@@ -1375,10 +1583,14 @@ impl OrangeApp for ReaderApp {
         // Lock the wearer's current comfortable head pitch on the first incoming IMU sample.
         self.needs_pitch_calibration = true;
         self.scroll_velocity = 0.0;
+        self.crown_scroll_spring.snap(0.0);
         self.imu_credit_s = 0.0;
         self.recal_flash_s = 0.0;
+        self.wake_hud();
         if self.mode == ReaderMode::AutoRollSpeed {
-            self.roll_multiplier = roll_target_multiplier(self.last_roll_deg);
+            let target_mult = roll_target_multiplier(self.last_roll_deg);
+            self.roll_multiplier = target_mult;
+            self.last_roll_target_mult = target_mult;
         }
     }
 
@@ -1401,12 +1613,15 @@ impl OrangeApp for ReaderApp {
             AppInput::TempleTap => match self.mode {
                 ReaderMode::AutoRollSpeed => {
                     self.paused = !self.paused;
+                    self.wake_hud();
                     if self.paused {
                         self.scroll_velocity = 0.0;
                     } else {
                         let target_mult = roll_target_multiplier(self.last_roll_deg);
                         self.roll_multiplier = target_mult;
-                        self.scroll_velocity = self.base_speed_px_s * target_mult;
+                        self.last_roll_target_mult = target_mult;
+                        // Ramp smoothly from 0.0 instead of snapping velocity instantaneously.
+                        self.scroll_velocity = 0.0;
                     }
                 }
                 ReaderMode::PitchFollow => {
@@ -1417,11 +1632,11 @@ impl OrangeApp for ReaderApp {
                 if steps == 0 {
                     return;
                 }
+                self.wake_hud();
                 let s = steps as f32;
-                let max_y = self.max_scroll_y();
                 match self.mode {
                     ReaderMode::PitchFollow => {
-                        self.scroll_y = clamp(self.scroll_y + s * LINE_HEIGHT, 0.0, max_y);
+                        self.add_crown_scroll_delta(s * LINE_HEIGHT);
                     }
                     ReaderMode::AutoRollSpeed => {
                         self.base_speed_px_s = clamp(
@@ -1434,7 +1649,7 @@ impl OrangeApp for ReaderApp {
                         } else {
                             LINE_HEIGHT * 0.5
                         };
-                        self.scroll_y = clamp(self.scroll_y + s * step_px, 0.0, max_y);
+                        self.add_crown_scroll_delta(s * step_px);
                     }
                 }
                 self.maybe_emit_telemetry(cmds);
@@ -1453,6 +1668,14 @@ impl OrangeApp for ReaderApp {
                 }
                 self.has_imu_sample = true;
 
+                if self.mode == ReaderMode::AutoRollSpeed && !self.paused {
+                    let new_target_mult = roll_target_multiplier(self.last_roll_deg);
+                    if libm::fabsf(new_target_mult - self.last_roll_target_mult) > 0.05 {
+                        self.last_roll_target_mult = new_target_mult;
+                        self.wake_hud();
+                    }
+                }
+
                 if self.needs_pitch_calibration {
                     self.zero_pitch_deg = self.last_pitch_deg;
                     self.needs_pitch_calibration = false;
@@ -1460,8 +1683,9 @@ impl OrangeApp for ReaderApp {
 
                 if dt_s.is_finite() && dt_s > 0.0 {
                     let dt = clamp(dt_s, 0.0, MAX_DT_S);
-                    self.step_physics(dt, cmds);
-                    self.imu_credit_s = clamp(self.imu_credit_s + dt, 0.0, MAX_DT_S);
+                    let hud_dt = clamp(dt_s, 0.0, MAX_HUD_DT_S);
+                    self.step_physics(dt, hud_dt, cmds);
+                    self.imu_credit_s = clamp(self.imu_credit_s + hud_dt, 0.0, MAX_HUD_DT_S);
                 }
             }
             AppInput::NodConfirm | AppInput::PointerClick(_) => {}
@@ -1493,13 +1717,14 @@ impl OrangeApp for ReaderApp {
         if !dt_s.is_finite() || dt_s <= 0.0 {
             return;
         }
-        let dt = clamp(dt_s, 0.0, MAX_DT_S);
-        let credit = self.imu_credit_s.min(dt);
+        let hud_dt_raw = clamp(dt_s, 0.0, MAX_HUD_DT_S);
+        let credit = self.imu_credit_s.min(hud_dt_raw);
         self.imu_credit_s = (self.imu_credit_s - credit).max(0.0);
-        let rem_dt = (dt - credit).max(0.0);
+        let rem_hud_dt = (hud_dt_raw - credit).max(0.0);
+        let rem_phys_dt = rem_hud_dt.min(MAX_DT_S);
 
-        if rem_dt > 1e-5 {
-            self.step_physics(rem_dt, cmds);
+        if rem_hud_dt > 1e-5 {
+            self.step_physics(rem_phys_dt, rem_hud_dt, cmds);
         } else {
             self.maybe_emit_telemetry(cmds);
         }
@@ -1517,10 +1742,12 @@ impl OrangeApp for ReaderApp {
         hasher.write_str(self.title.as_str());
         hasher.write_str(self.chapter.as_str());
         hasher.write_f32_quantized(self.scroll_y, 0.1);
+        hasher.write_f32_quantized(self.scroll_target_y(), 0.1);
         hasher.write_u16(self.progress_permille());
         hasher.write_f32_quantized(self.base_speed_px_s, 0.5);
         hasher.write_bool(self.recal_flash_s > 0.0);
         hasher.write_bool(self.mode_flash_s > 0.0);
+        hasher.write_bool(self.hud_dimmed);
 
         match self.mode {
             ReaderMode::PitchFollow => {
@@ -1562,16 +1789,19 @@ impl OrangeApp for ReaderApp {
             self.layout_dirty = false;
         }
 
+        // Sample smooth top/bottom reading HUD auto-fade opacity (`190 -> 60`).
+        let hud_alpha = self.sample_hud_alpha(anim);
+
         // 1. Scrolling body text + top/bottom optical edge fade.
         self.render_body(painter);
 
         // 2. Minimal single-line top header + 1px progress hairline (zero cards/boxes).
-        self.render_header(painter, anim);
+        self.render_header(painter, anim, hud_alpha);
 
         // 3. Mode-specific subtle peripheral motion indicator.
         match self.mode {
             ReaderMode::PitchFollow => self.render_pitch_indicator(painter, anim),
-            ReaderMode::AutoRollSpeed => self.render_roll_speed_arc(painter, anim),
+            ReaderMode::AutoRollSpeed => self.render_roll_speed_arc(painter, anim, hud_alpha),
         }
     }
 }

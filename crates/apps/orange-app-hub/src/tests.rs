@@ -11,7 +11,7 @@ use orange_ui::{
     VIEWPORT_CY, depth, luma,
 };
 
-use crate::{CLOCK_NODE_INDEX, HUB_NODES, HubApp};
+use crate::{CLOCK_NODE_INDEX, HUB_NODES, HubApp, wrap_deg_180};
 
 #[derive(Debug, Clone, PartialEq)]
 enum MockCmd {
@@ -455,12 +455,21 @@ fn confirm_launches_all_four_apps_and_recenters_clock() {
         assert_eq!(hub.focused_app(), Some(expected_app));
         assert!(cmds.is_empty());
 
+        let expected_anchor = hub.projected_node_anchor(hub.focused_index());
+        // Before camera settles, anchor is the live off-center projected icon coordinate!
+        assert!(
+            (expected_anchor.0 - VIEWPORT_CX).abs() > 20.0
+                || (expected_anchor.1 - VIEWPORT_CY).abs() > 20.0,
+            "expected off-center live icon anchor before pan settles, got {expected_anchor:?}"
+        );
+
         hub.on_input(trigger, &sys, &mut anim, &mut cmds);
         assert_eq!(cmds.len(), 1);
         match &cmds[0] {
             ShellCmd::OpenApp { app, anchor } => {
                 assert_eq!(*app, expected_app);
-                assert_eq!(*anchor, (VIEWPORT_CX, VIEWPORT_CY));
+                assert!((anchor.0 - expected_anchor.0).abs() < 1e-4);
+                assert!((anchor.1 - expected_anchor.1).abs() < 1e-4);
             }
             other => panic!("expected OpenApp, got {:?}", other),
         }
@@ -781,4 +790,138 @@ fn light_home_keeps_surrounding_icons_very_faint_until_crown_or_head_turn() {
         revealed_alpha
     );
     assert!(revealed_frame.has_text("导航"));
+}
+
+#[test]
+fn crown_hold_pose_wraps_yaw_across_180_deg_without_camera_jump() {
+    assert!((wrap_deg_180(0.0)).abs() < 1e-5);
+    assert!((wrap_deg_180(-179.9 - 179.8) - 0.3).abs() < 1e-4);
+    assert!((wrap_deg_180(179.8 - (-179.9)) - (-0.3)).abs() < 1e-4);
+    assert!((wrap_deg_180(540.0) - 180.0).abs() < 1e-4);
+    assert_eq!(wrap_deg_180(f32::NAN), 0.0);
+
+    let mut hub = HubApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    // Establish initial IMU pose right near +180° boundary, then step via crown to Music (+148, -48).
+    hub.on_input(
+        AppInput::ImuMotion {
+            yaw_deg: 179.8,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            yaw_rate_dps: 0.0,
+            pitch_rate_dps: 0.0,
+            dt_s: 1.0 / 60.0,
+        },
+        &sys,
+        &mut anim,
+        &mut cmds,
+    );
+    assert!(hub.focus_app(AppId::Music));
+    assert_eq!(hub.focused_app(), Some(AppId::Music));
+    for _ in 0..140 {
+        hub.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
+    let (settled_x, settled_y) = hub.camera().pan();
+    assert!((settled_x - 148.0).abs() < 0.05 && (settled_y - (-48.0)).abs() < 0.05);
+
+    // Micro-tremor (+0.3°) crossing +179.8° -> -179.9° MUST stay inside crown_hold_pose!
+    for _ in 0..30 {
+        hub.on_input(
+            AppInput::ImuMotion {
+                yaw_deg: -179.9,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+                yaw_rate_dps: 1.0,
+                pitch_rate_dps: 0.0,
+                dt_s: 1.0 / 60.0,
+            },
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        hub.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
+    assert_eq!(
+        hub.focused_app(),
+        Some(AppId::Music),
+        "crossing ±180° with 0.3° tremor must not break crown_hold_pose"
+    );
+    let (hold_x, hold_y) = hub.camera().pan();
+    assert!(
+        (hold_x - 148.0).abs() < 0.1 && (hold_y - (-48.0)).abs() < 0.1,
+        "camera must not jump when yaw wraps across ±180°, got ({hold_x}, {hold_y})"
+    );
+
+    // Intentional turn across ±180° (-2.5° from 179.8° -> 177.3°, or +2.5° -> -177.7°) pans smoothly!
+    hub.on_input(
+        AppInput::ImuMotion {
+            yaw_deg: -177.7,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            yaw_rate_dps: 18.0,
+            pitch_rate_dps: 0.0,
+            dt_s: 1.0 / 60.0,
+        },
+        &sys,
+        &mut anim,
+        &mut cmds,
+    );
+    let (tx, _) = hub.camera().target();
+    assert!(
+        tx > 140.0,
+        "post-breakout pan across ±180° must move smoothly rightward (not jump negative), got tx={tx}"
+    );
+}
+
+#[test]
+fn clock_colon_stays_crisp_and_uniform_without_frozen_dimming_and_focus_glow_renders() {
+    let mut hub = HubApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    hub.on_enter(&sys);
+
+    // Advance arbitrary frames that previously would leave `cos(colon_phase)` frozen dim.
+    for _ in 0..105 {
+        hub.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
+    let frame = settle_frames(&mut hub, &sys, &mut anim, 1);
+    let (_, hh_luma, hh_alpha, _) = frame.text_cmd("18").expect("hour text missing");
+    let (_, colon_luma, colon_alpha, _) = frame.text_cmd(":").expect("colon text missing");
+    assert_eq!(colon_luma, hh_luma, "colon luminance must match clock digits");
+    assert_eq!(colon_alpha, hh_alpha, "colon alpha must stay crisp (255)");
+    assert_eq!(colon_alpha, 255);
+
+    // Focusing an app reveals minimal focus glow underline & dot (still zero card rects).
+    hub.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    let focus_frame = settle_frames(&mut hub, &sys, &mut anim, 140);
+    assert!(!focus_frame.has_any_card_rect());
+    assert!(
+        focus_frame.cmds.iter().any(|c| matches!(
+            c,
+            MockCmd::StrokeLine {
+                luma: luma::BRIGHT,
+                alpha,
+                depth: d,
+                ..
+            } if *alpha > 100 && (*d - 5.5).abs() < 0.1
+        )),
+        "focused app should display subtle minimal focus glow underline"
+    );
+    assert!(
+        focus_frame.cmds.iter().any(|c| matches!(
+            c,
+            MockCmd::FillCircle {
+                luma: luma::BRIGHT,
+                alpha,
+                depth: d,
+                ..
+            } if *alpha > 150 && (*d - 5.5).abs() < 0.1
+        )),
+        "focused app should display subtle minimal focus glow dot"
+    );
 }

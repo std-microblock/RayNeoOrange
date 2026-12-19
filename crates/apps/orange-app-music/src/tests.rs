@@ -1132,3 +1132,199 @@ fn formatting_helpers_mm_ss_and_hint_utf8_safe() {
     assert!(hint.len() <= 64);
     assert!(hint.starts_with("♪ "));
 }
+
+#[test]
+fn live_end_of_track_disables_continuous_render_note_tilt_and_sleeps_dirty_tracker() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut dirty = DirtyTracker::new();
+
+    // Switch to live Companion track near its end (`179_800 / 180_000 ms`).
+    let meta = MusicMeta {
+        playing: true,
+        volume_pct: 75,
+        duration_ms: 180_000,
+        position_ms: 179_800,
+        title: hs("夜曲"),
+        artist: hs("周杰伦"),
+    };
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::Meta(meta)),
+        &sys,
+        &mut cmds,
+    );
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::LyricLine(make_line(
+            0,
+            175_000,
+            5_000,
+            "为你弹奏肖邦的夜曲",
+        ))),
+        &sys,
+        &mut cmds,
+    );
+
+    let caps_mid = app.capabilities();
+    assert!(!caps_mid.imu_pointer);
+    assert!(!caps_mid.uses_imu_spatial);
+    assert!(caps_mid.continuous_render);
+
+    // Render one active frame so note tilt begins oscillating and verify unused `music_scroll_line` is absent.
+    app.tick(0.10, &sys, &mut anim, &mut cmds);
+    let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    assert!(
+        anim.get(anim_id!("music_scroll_line")).is_none(),
+        "unused ID_SCROLL_LINE must not be inserted into AnimBank"
+    );
+
+    // Advance past end-of-track (`duration_ms = 180_000`).
+    app.tick(0.20, &sys, &mut anim, &mut cmds);
+    assert_eq!(app.position_ms(), 180_000);
+    assert!(app.playing());
+    assert!(
+        !app.capabilities().continuous_render,
+        "live end-of-track must set continuous_render == false even while playing flag is true"
+    );
+
+    // Let note-tilt spring settle cleanly to 0.0.
+    let mut final_frame = MockBackend::new();
+    for _ in 0..120 {
+        cmds.clear();
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        let (frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+        final_frame = frame;
+    }
+    assert!(!anim.has_active(), "note-tilt spring must settle at live EOF");
+    let note_rot = final_frame
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawIcon {
+                icon: Icon::MusicNote,
+                rot_rad,
+                ..
+            } => Some(*rot_rad),
+            _ => None,
+        })
+        .expect("header MusicNote icon missing");
+    assert!(
+        note_rot.abs() < 1e-4,
+        "note-tilt oscillation must stop at live EOF, got {note_rot}"
+    );
+
+    // DirtyTracker sleeps with zero redraws at live EOF.
+    let mut h0 = StateHasher::new();
+    app.state_hash(&mut h0);
+    let hash0 = h0.finish();
+    dirty.update(
+        hash0,
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    dirty.mark_rendered();
+
+    for _ in 0..10 {
+        cmds.clear();
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        let mut h = StateHasher::new();
+        app.state_hash(&mut h);
+        dirty.update(
+            h.finish(),
+            anim.has_active(),
+            app.capabilities().continuous_render,
+        );
+        assert!(
+            !dirty.needs_render(),
+            "settled live end-of-track must perform zero redraws"
+        );
+    }
+}
+
+#[test]
+fn apply_meta_slews_ble_jitter_smoothly_and_snaps_large_seeks() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    // Enter live track at 30_000 ms (snaps immediately on track change).
+    let base_meta = MusicMeta {
+        playing: true,
+        volume_pct: 70,
+        duration_ms: 240_000,
+        position_ms: 30_000,
+        title: hs("青花瓷"),
+        artist: hs("周杰伦"),
+    };
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::Meta(base_meta.clone())),
+        &sys,
+        &mut cmds,
+    );
+    assert_eq!(app.position_ms(), 30_000);
+
+    // Minor forward BLE jitter (+240 ms < 600 ms): must NOT hard-jump immediately!
+    let mut jitter_fwd = base_meta.clone();
+    jitter_fwd.position_ms = 30_240;
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::Meta(jitter_fwd)),
+        &sys,
+        &mut cmds,
+    );
+    assert_eq!(
+        app.position_ms(),
+        30_000,
+        "BLE delta < 600ms must slew smoothly instead of jumping immediately"
+    );
+
+    // Tick 100 ms: position advances 100 ms + partial slew (~111 ms), strictly between 30_100 and 30_340.
+    app.tick(0.10, &sys, &mut anim, &mut cmds);
+    let pos_mid = app.position_ms();
+    assert!(
+        pos_mid > 30_150 && pos_mid < 30_320,
+        "expected partial smooth slew at 100ms, got {pos_mid}"
+    );
+
+    // Tick remaining 900 ms (total 1.0s elapsed -> true timeline is 30_240 + 1_000 = 31_240 ms).
+    for _ in 0..9 {
+        app.tick(0.10, &sys, &mut anim, &mut cmds);
+    }
+    assert!(
+        app.position_ms().abs_diff(31_240) <= 2,
+        "slewed position must converge accurately to 31_240 ms, got {}",
+        app.position_ms()
+    );
+
+    // Minor backward BLE jitter (-180 ms): also slews smoothly without jumping backward!
+    let mut jitter_back = base_meta.clone();
+    jitter_back.position_ms = 31_060;
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::Meta(jitter_back)),
+        &sys,
+        &mut cmds,
+    );
+    assert!(
+        app.position_ms().abs_diff(31_240) <= 2,
+        "backward BLE jitter must not hard-jump immediately"
+    );
+    for _ in 0..10 {
+        app.tick(0.10, &sys, &mut anim, &mut cmds);
+    }
+    assert!(
+        app.position_ms().abs_diff(32_060) <= 2,
+        "backward jitter slew must converge to 32_060 ms, got {}",
+        app.position_ms()
+    );
+
+    // Large seek (>= 600 ms): snaps immediately!
+    let mut seek_meta = base_meta;
+    seek_meta.position_ms = 90_000;
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::Meta(seek_meta)),
+        &sys,
+        &mut cmds,
+    );
+    assert_eq!(app.position_ms(), 90_000);
+}

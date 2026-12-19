@@ -261,6 +261,7 @@ pub struct SettingsApp {
     selected_idx: usize,
     scroll_spring: Spring1D,
     rollback_armed: bool,
+    exiting: bool,
     pitch_cooldown_s: f32,
     imu_dt_accum: f32,
     cached: CachedDisplayedSettings,
@@ -280,6 +281,7 @@ impl SettingsApp {
             selected_idx: 0,
             scroll_spring: Spring1D::new(0.0, SpringPreset::Snappy),
             rollback_armed: false,
+            exiting: false,
             pitch_cooldown_s: 0.0,
             imu_dt_accum: 0.0,
             cached: CachedDisplayedSettings::DEFAULT,
@@ -505,13 +507,27 @@ impl SettingsApp {
         let mut val_buf: String<32> = String::new();
         self.format_row_value(row, sys, &mut val_buf);
 
+        // Only set 2.5D tilt while actively scrolling and measurably non-zero; keeping static/zero
+        // rows at `Tilt25D::ZERO` avoids redundant `set_tilt` calls and preserves StereoTrack replay.
+        let tilt = if self.is_scroll_settled() || self.exiting {
+            Tilt25D::ZERO
+        } else {
+            let speed_t = clamp01(libm::fabsf(self.scroll_spring.velocity()) / 4.0);
+            let eff_pitch = proj.pitch_tilt * speed_t;
+            if libm::fabsf(eff_pitch) <= 1e-3 {
+                Tilt25D::ZERO
+            } else {
+                Tilt25D::new(eff_pitch, 0.0, 0.0)
+            }
+        };
+
         let layer = VisualProps {
             depth: proj.depth,
             opacity: proj.opacity,
             offset_x: VIEWPORT_CX,
             offset_y: proj.screen_y,
             scale: proj.scale,
-            tilt: Tilt25D::new(proj.pitch_tilt, 0.0, 0.0),
+            tilt,
         };
 
         painter.with_layer(layer, |p| {
@@ -675,6 +691,7 @@ impl OrangeApp for SettingsApp {
     fn on_enter(&mut self, sys: &SystemSnapshot) {
         self.sync_snapshot(sys);
         self.rollback_armed = false;
+        self.exiting = false;
         self.pitch_cooldown_s = 0.0;
         self.imu_dt_accum = 0.0;
         self.scroll_spring.snap(self.selected_idx as f32);
@@ -682,9 +699,10 @@ impl OrangeApp for SettingsApp {
 
     fn on_exit(&mut self) {
         self.rollback_armed = false;
+        self.exiting = true;
         self.pitch_cooldown_s = 0.0;
         self.imu_dt_accum = 0.0;
-        self.scroll_spring.snap(self.selected_idx as f32);
+        // Preserve current `scroll_spring` position so `CloseToHub` shrinks smoothly without a frame-0 pop.
     }
 
     fn on_input(
@@ -762,12 +780,16 @@ impl OrangeApp for SettingsApp {
     ) {
         self.sync_snapshot(sys);
 
-        // Keep the anim-bank scroll mirror synchronized with `scroll_spring` so `DirtyTracker`
-        // runs at 60 Hz while moving and immediately gates to zero idle redraws once settled.
-        if self.is_scroll_settled() {
-            anim.snap(ANIM_SCROLL_SYNC, self.selected_idx as f32);
-        } else {
-            let _ = anim.spring(ANIM_SCROLL_SYNC, self.selected_idx as f32, SpringPreset::Snappy);
+        // Keep the anim-bank scroll mirror synchronized with `scroll_spring` while active so
+        // `DirtyTracker` runs at 60 Hz while moving and immediately gates to zero idle redraws
+        // once settled. Skip touching `AnimBank` while rendering as an outgoing `CloseToHub` layer.
+        if !self.exiting {
+            if self.is_scroll_settled() {
+                anim.snap(ANIM_SCROLL_SYNC, self.selected_idx as f32);
+            } else {
+                let _ =
+                    anim.spring(ANIM_SCROLL_SYNC, self.selected_idx as f32, SpringPreset::Snappy);
+            }
         }
 
         let scroll_pos = self.scroll_spring.value();
@@ -832,6 +854,7 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq)]
     enum MockCmd {
+        SetTilt(Tilt25D),
         StrokeRect,
         FillRect,
         StrokeLine {
@@ -884,6 +907,9 @@ mod tests {
             self.current_depth = depth_px;
         }
         fn set_clip(&mut self, _clip: Option<RectF>) {}
+        fn set_tilt(&mut self, tilt: Tilt25D) {
+            self.cmds.push(MockCmd::SetTilt(tilt));
+        }
         fn fill_rect(&mut self, _r: RectF, _radius: f32, _luma: u8, _alpha: u8) {
             self.cmds.push(MockCmd::FillRect);
         }
@@ -1704,5 +1730,70 @@ mod tests {
                 "row {i} missing centered value {exp_val}"
             );
         }
+    }
+
+    #[test]
+    fn on_exit_preserves_mid_scroll_position_and_static_rows_skip_tilt25d() {
+        let mut app = SettingsApp::new();
+        let sys = SystemSnapshot::default();
+        let mut anim = DefaultAnimBank::new();
+        let mut cmds = ShellCmdQueue::new();
+        let mut hits = HitTable::new();
+
+        app.on_enter(&sys);
+
+        // Static / settled render must NEVER call `set_tilt`!
+        let mut static_backend = MockBackend::default();
+        {
+            let mut painter = StereoPainter::new(&mut static_backend);
+            app.render(&mut painter, &sys, &mut anim, &mut hits);
+        }
+        assert!(
+            !static_backend
+                .cmds
+                .iter()
+                .any(|c| matches!(c, MockCmd::SetTilt(_))),
+            "static settled settings list must not needlessly emit SetTilt"
+        );
+
+        // Start scrolling to row 4 and advance 1 frame so `scroll_spring` is mid-flight.
+        app.on_input(AppInput::CrownRotate(4), &sys, &mut anim, &mut cmds);
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        let mid_scroll_pos = app.scroll_position();
+        assert!(
+            mid_scroll_pos > 0.0 && mid_scroll_pos < 4.0,
+            "expected mid-flight scroll position, got {mid_scroll_pos}"
+        );
+
+        // Trigger `on_exit()` mid-scroll: MUST NOT abruptly snap `scroll_spring` to 4.0!
+        app.on_exit();
+        assert!(
+            (app.scroll_position() - mid_scroll_pos).abs() < 1e-6,
+            "on_exit() must preserve mid-scroll position for smooth CloseToHub without frame-0 pop"
+        );
+
+        // Outgoing `CloseToHub` render stays clean without setting Tilt25D or re-activating AnimBank.
+        let mut fresh_anim = DefaultAnimBank::new();
+        let mut exit_backend = MockBackend::default();
+        {
+            let mut painter = StereoPainter::new(&mut exit_backend);
+            app.render(&mut painter, &sys, &mut fresh_anim, &mut hits);
+        }
+        assert!(
+            !fresh_anim.has_active(),
+            "outgoing CloseToHub render must not spawn active ANIM_SCROLL_SYNC"
+        );
+        assert!(
+            !exit_backend
+                .cmds
+                .iter()
+                .any(|c| matches!(c, MockCmd::SetTilt(_))),
+            "outgoing CloseToHub render must not needlessly emit SetTilt"
+        );
+
+        // Re-entering later resets cleanly to settled `selected_idx`.
+        app.on_enter(&sys);
+        assert!((app.scroll_position() - 4.0).abs() < 1e-6);
+        assert!(app.is_scroll_settled());
     }
 }

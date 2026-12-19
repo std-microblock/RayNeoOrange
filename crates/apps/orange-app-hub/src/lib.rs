@@ -4,7 +4,7 @@
 //! Designed with a **de-cardified, icon-first spatial aesthetic** tailored for dual-eye
 //! monochrome green AR waveguides (`540 × 220`):
 //! - At virtual canvas origin `(0.0, 0.0)` sits the pure typographic **Time & Date centerpiece**
-//!   (`HH:MM` with subtle breathing colon, `周X · MM月DD日`, and optional minimal live nav/music
+//!   (`HH:MM` with crisp uniform colon, `周X · MM月DD日`, and optional minimal live nav/music
 //!   hint — zero bulky box).
 //! - When `sys.light_home` is enabled and resting on the center clock, the hub renders an
 //!   ultra-minimal airy clock while keeping surrounding icons whisper-faint until the wearer
@@ -20,7 +20,6 @@
 //!   elements melt cleanly into thin air, and `capabilities().continuous_render` drops to `false`
 //!   the moment `SpatialCamera` settles for zero idle GPU/display power drain.
 
-use core::f32::consts::TAU;
 use core::fmt::Write as _;
 
 use heapless::String;
@@ -31,7 +30,7 @@ use orange_app_sdk::{
 use orange_icons::Icon;
 use orange_ui::{
     HitTable, RectF, RenderBackend, SpatialCamera, StateHasher, StereoPainter, TextAlign, Tilt25D,
-    VIEWPORT_CX, VIEWPORT_CY, VisualProps, depth, draw_center_focus_brackets, luma, widget_id,
+    VIEWPORT_CX, VisualProps, depth, draw_center_focus_brackets, luma, widget_id,
 };
 
 /// Total number of spatial hub nodes (`Center Clock` + 4 surrounding OS Apps).
@@ -143,8 +142,19 @@ const LIGHT_HOME_REVEAL_START_PX: f32 = 18.0;
 const LIGHT_HOME_REVEAL_FULL_PX: f32 = 68.0;
 /// Quantization step (px) for camera pan in `state_hash` to suppress sub-threshold wakeups.
 const PAN_HASH_QUANT_PX: f32 = 0.25;
-/// Gentle breathing speed (rad/s) for the clock colon when frames are actively rendered.
-const COLON_BREATH_RAD_PER_S: f32 = 1.8;
+
+/// Wrap an angular difference in degrees cleanly into `(-180.0, 180.0]`.
+#[inline]
+pub fn wrap_deg_180(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let mut d = libm::fmodf(deg + 180.0, 360.0);
+    if d <= 0.0 {
+        d += 360.0;
+    }
+    d - 180.0
+}
 
 /// Four-in-One Spatial Virtual Desktop Hub implementing [`OrangeApp`].
 #[derive(Debug, Clone)]
@@ -155,12 +165,10 @@ pub struct HubApp {
     // IMU coexistence & magnetic focus state
     has_imu_pose: bool,
     last_imu_yaw: f32,
+    unwrapped_imu_yaw: f32,
     last_imu_pitch: f32,
     crown_hold_pose: Option<(f32, f32)>,
     stepped_in_imu: bool,
-
-    // Subtle breathing colon phase (never hashed, never forces continuous render)
-    colon_phase: f32,
 
     // Cached SystemSnapshot fields for deterministic `state_hash(&self, ...)`
     last_hour: u8,
@@ -192,10 +200,10 @@ impl HubApp {
             focused_index: CLOCK_NODE_INDEX,
             has_imu_pose: false,
             last_imu_yaw: 0.0,
+            unwrapped_imu_yaw: 0.0,
             last_imu_pitch: 0.0,
             crown_hold_pose: None,
             stepped_in_imu: false,
-            colon_phase: 0.0,
             last_hour: 0,
             last_minute: 0,
             last_month: 0,
@@ -249,7 +257,7 @@ impl HubApp {
         self.camera.focus_on(node.world_x, node.world_y);
         if self.has_imu_pose {
             self.camera
-                .recenter_imu(self.last_imu_yaw, self.last_imu_pitch);
+                .recenter_imu(self.unwrapped_imu_yaw, self.last_imu_pitch);
             self.crown_hold_pose = Some((self.last_imu_yaw, self.last_imu_pitch));
         }
     }
@@ -312,14 +320,22 @@ impl HubApp {
         (best_idx, best_dist)
     }
 
+    /// Live projected screen coordinate `(tr.screen_x, tr.screen_y)` for spatial node `index`.
+    #[inline]
+    pub fn projected_node_anchor(&self, index: usize) -> (f32, f32) {
+        let idx = index % HUB_NODE_COUNT;
+        let node = HUB_NODES[idx];
+        let focus = if idx == self.focused_index { 1.0 } else { 0.0 };
+        let tr = self.camera.project_item(node.world_x, node.world_y, focus);
+        (tr.screen_x, tr.screen_y)
+    }
+
     /// Confirm the currently focused node: open an App or recenter onto the Center Clock.
     fn confirm_focused(&mut self, cmds: &mut ShellCmdQueue) {
         match HUB_NODES[self.focused_index].kind {
             HubNodeKind::App(app) => {
-                let _ = cmds.push(ShellCmd::OpenApp {
-                    app,
-                    anchor: (VIEWPORT_CX, VIEWPORT_CY),
-                });
+                let anchor = self.projected_node_anchor(self.focused_index);
+                let _ = cmds.push(ShellCmd::OpenApp { app, anchor });
             }
             HubNodeKind::Clock => {
                 self.recenter_to_clock();
@@ -355,6 +371,11 @@ impl HubApp {
             0.0
         };
 
+        if self.has_imu_pose {
+            self.unwrapped_imu_yaw += wrap_deg_180(yaw_deg - self.last_imu_yaw);
+        } else {
+            self.unwrapped_imu_yaw = yaw_deg;
+        }
         self.has_imu_pose = true;
         self.last_imu_yaw = yaw_deg;
         self.last_imu_pitch = pitch_deg;
@@ -363,7 +384,9 @@ impl HubApp {
 
         // If user just stepped via optical crown, ignore micro-tremor until head actually turns.
         if let Some((hold_yaw, hold_pitch)) = self.crown_hold_pose {
-            let head_delta = libm::hypotf(yaw_deg - hold_yaw, pitch_deg - hold_pitch);
+            let dyaw = wrap_deg_180(yaw_deg - hold_yaw);
+            let dpitch = pitch_deg - hold_pitch;
+            let head_delta = libm::hypotf(dyaw, dpitch);
             if head_delta < CROWN_IMU_BREAKOUT_DEG && head_speed_dps < CROWN_IMU_BREAKOUT_DPS {
                 self.camera.step(safe_dt);
                 self.snap_camera_if_settled();
@@ -374,7 +397,8 @@ impl HubApp {
         }
 
         // Compute clamped raw IMU world target without advancing the spring yet (zero jitter!).
-        self.camera.update_from_imu(yaw_deg, pitch_deg, 0.0);
+        self.camera
+            .update_from_imu(self.unwrapped_imu_yaw, pitch_deg, 0.0);
         let (raw_x, raw_y) = self.camera.target();
         let (nearest_idx, nearest_dist) = Self::nearest_node(raw_x, raw_y);
         let nearest = HUB_NODES[nearest_idx];
@@ -482,10 +506,9 @@ impl HubApp {
             let _ = write!(date_str, "{:02}月{:02}日", sys.month, sys.day);
         }
 
-        let colon_breath = 0.5 + 0.5 * libm::cosf(self.colon_phase);
         let digit_luma = luma::lerp_luma(luma::DIM, luma::BRIGHT, tr.focus_01);
-        let colon_luma = luma::lerp_luma(145, luma::BRIGHT, colon_breath * tr.focus_01);
-        let colon_alpha = luma::lerp_luma(170, 255, colon_breath);
+        let colon_luma = digit_luma;
+        let colon_alpha = 255u8;
         let date_luma = luma::lerp_luma(luma::SUBTLE, luma::TEXT, tr.focus_01);
 
         // Live nav/music hint is shown cleanly underneath when not in airy light_home resting mode.
@@ -685,6 +708,30 @@ impl HubApp {
                 let sub_alpha = luma::scale_alpha(215, sub_t);
                 p.draw_text(subtitle, 0.0, 33.5, 10, luma::DIM, sub_alpha, TextAlign::Center);
             }
+
+            // Subtle minimal focus glow underline & center beacon dot beneath focused icon (no boxy card!)
+            if tr.focus_01 > 0.25 && reveal_01 > 0.35 {
+                let glow_t = smoothstep(0.25, 0.92, tr.focus_01) * reveal_01;
+                let accent_y = if !subtitle.is_empty() { 43.0 } else { 30.5 };
+                let half_w = lerp(3.0, 11.0, glow_t);
+                p.stroke_line(
+                    -half_w,
+                    accent_y,
+                    half_w,
+                    accent_y,
+                    1.2,
+                    true,
+                    luma::BRIGHT,
+                    luma::scale_alpha(175, glow_t),
+                );
+                p.fill_circle(
+                    0.0,
+                    accent_y,
+                    1.8,
+                    luma::BRIGHT,
+                    luma::scale_alpha(230, glow_t),
+                );
+            }
         });
 
         let hit_rect = RectF::from_center(tr.screen_x, tr.screen_y, 76.0 * scale, 64.0 * scale);
@@ -790,7 +837,7 @@ impl OrangeApp for HubApp {
         self.camera.focus_on(node.world_x, node.world_y);
         if self.has_imu_pose {
             self.camera
-                .recenter_imu(self.last_imu_yaw, self.last_imu_pitch);
+                .recenter_imu(self.unwrapped_imu_yaw, self.last_imu_pitch);
             self.crown_hold_pose = Some((self.last_imu_yaw, self.last_imu_pitch));
         }
     }
@@ -824,12 +871,10 @@ impl OrangeApp for HubApp {
             AppInput::PointerClick(wid) => {
                 for (idx, node) in HUB_NODES.iter().enumerate() {
                     if widget_id!("hub_node", idx) == wid {
+                        let anchor = self.projected_node_anchor(idx);
                         self.focus_index(idx);
                         if let HubNodeKind::App(app) = node.kind {
-                            let _ = cmds.push(ShellCmd::OpenApp {
-                                app,
-                                anchor: (VIEWPORT_CX, VIEWPORT_CY),
-                            });
+                            let _ = cmds.push(ShellCmd::OpenApp { app, anchor });
                         }
                         break;
                     }
@@ -868,10 +913,6 @@ impl OrangeApp for HubApp {
         } else if safe_dt > 0.0 {
             self.camera.step(safe_dt);
             self.snap_camera_if_settled();
-        }
-
-        if safe_dt > 0.0 {
-            self.colon_phase = (self.colon_phase + safe_dt * COLON_BREATH_RAD_PER_S) % TAU;
         }
     }
 

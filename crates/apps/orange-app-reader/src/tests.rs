@@ -10,13 +10,15 @@ use orange_icons::Icon;
 use orange_protocol::AppPayload;
 use orange_protocol::reader::{BookMeta, BookTextChunk, ReaderMessage};
 use orange_ui::{
-    HitTable, RectF, RenderBackend, StateHasher, StereoPainter, TextAlign, Tilt25D, luma,
+    DirtyTracker, HitTable, RectF, RenderBackend, StateHasher, StereoPainter, TextAlign, Tilt25D,
+    luma,
 };
 
 use crate::{
-    BODY_FONT_PX, CONTENT_X, EDGE_FADE_BOTTOM, EDGE_FADE_TOP, LINE_HEIGHT, MAX_BASE_SPEED_PX_S,
-    MIN_BASE_SPEED_PX_S, ROLL_MAX_SPEED_MULT, ROLL_REWIND_MULT, ReaderApp, ReaderMode,
-    TEXT_BUF_CAP, pitch_target_velocity, roll_target_multiplier,
+    BODY_FONT_PX, CONTENT_X, EDGE_FADE_BOTTOM, EDGE_FADE_TOP, HUD_ALPHA_AWAKE, HUD_ALPHA_FADED,
+    HUD_FADE_DELAY_S, LINE_HEIGHT, MAX_BASE_SPEED_PX_S, MIN_BASE_SPEED_PX_S, ROLL_MAX_SPEED_MULT,
+    ROLL_REWIND_MULT, ReaderApp, ReaderMode, TEXT_BUF_CAP, pitch_target_velocity,
+    roll_target_multiplier,
 };
 
 fn hs<const N: usize>(s: &str) -> HString<N> {
@@ -480,21 +482,46 @@ fn auto_roll_speed_level_accelerate_pause_and_rewind() {
     let mut anim = DefaultAnimBank::new();
     let mut cmds = ShellCmdQueue::new();
 
-    // CrownPress switches PitchFollow -> AutoRollSpeed.
+    // CrownPress switches PitchFollow -> AutoRollSpeed, ramping scroll_velocity smoothly from 0.0.
     app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
     assert_eq!(app.mode(), ReaderMode::AutoRollSpeed);
     assert!(!app.is_paused());
+    assert_eq!(
+        app.scroll_velocity(),
+        0.0,
+        "toggling into AutoRollSpeed must ramp smoothly from 0.0 instead of snapping"
+    );
     assert!(app.capabilities().continuous_render);
 
-    // 1. Level head (roll = 2.0°) for 1.0s -> steady 1.0x upward scroll.
+    // First frame ramps smoothly upward (strictly between 0 and target base speed).
+    app.on_input(imu_motion(0.0, 2.0, 0.02), &sys, &mut anim, &mut cmds);
+    app.tick(0.02, &sys, &mut anim, &mut cmds);
+    let v_ramp_1 = app.scroll_velocity();
+    assert!(
+        v_ramp_1 > 0.0 && v_ramp_1 < app.base_speed_px_s() * 0.5,
+        "expected gentle velocity ramp on first frame, got {v_ramp_1}"
+    );
+
+    // 1. Level head (roll = 2.0°) for 1.0s -> ramps up and settles to steady 1.0x upward scroll.
+    for _ in 0..49 {
+        app.on_input(imu_motion(0.0, 2.0, 0.02), &sys, &mut anim, &mut cmds);
+        app.tick(0.02, &sys, &mut anim, &mut cmds);
+    }
+    assert!(
+        (app.scroll_velocity() - app.base_speed_px_s()).abs() < 0.2,
+        "expected velocity to converge to base speed {}, got {}",
+        app.base_speed_px_s(),
+        app.scroll_velocity()
+    );
+    let y_steady_start = app.scroll_y();
     for _ in 0..50 {
         app.on_input(imu_motion(0.0, 2.0, 0.02), &sys, &mut anim, &mut cmds);
         app.tick(0.02, &sys, &mut anim, &mut cmds);
     }
-    let level_dist = app.scroll_y();
+    let level_dist = app.scroll_y() - y_steady_start;
     assert!(
         (level_dist - app.base_speed_px_s()).abs() < 0.5,
-        "expected ~{} px in 1s at 1.0x, got {level_dist}",
+        "expected ~{} px in 1s at steady 1.0x, got {level_dist}",
         app.base_speed_px_s()
     );
 
@@ -515,12 +542,17 @@ fn auto_roll_speed_level_accelerate_pause_and_rewind() {
         "right tilt should scroll >2.2x faster ({fast_dist} vs {level_dist})"
     );
 
-    // 3. Tilt head LEFT into pause plateau (-15.5°) -> slows to 0.0x and holds steady!
-    for _ in 0..40 {
+    // 3. Tilt head LEFT into pause plateau (-15.5°) -> slows to 0.0x, holds steady, and sleeps GPU!
+    for _ in 0..50 {
         app.on_input(imu_motion(0.0, -15.5, 0.02), &sys, &mut anim, &mut cmds);
         app.tick(0.02, &sys, &mut anim, &mut cmds);
     }
     assert!(app.roll_speed_multiplier().abs() < 0.01);
+    assert_eq!(app.scroll_velocity(), 0.0);
+    assert!(
+        !app.capabilities().continuous_render,
+        "roll-paused plateau (0.0x) must disable continuous_render"
+    );
     let y_paused_tilt = app.scroll_y();
     for _ in 0..20 {
         app.on_input(imu_motion(0.0, -15.5, 0.02), &sys, &mut anim, &mut cmds);
@@ -530,6 +562,7 @@ fn auto_roll_speed_level_accelerate_pause_and_rewind() {
         (app.scroll_y() - y_paused_tilt).abs() < 0.01,
         "head tilted in -14°..-17° should pause scroll cleanly"
     );
+    assert!(!app.capabilities().continuous_render);
 
     // 4. Tilt head further LEFT past -17° (-25.0°) -> gently rewinds at -0.35x!
     let y_before_rewind = app.scroll_y();
@@ -545,7 +578,7 @@ fn auto_roll_speed_level_accelerate_pause_and_rewind() {
     );
     assert!(app.roll_speed_multiplier() < -0.32);
 
-    // 5. TempleTap immediately toggles pause (GPU sleeps!) and resume.
+    // 5. TempleTap immediately toggles pause (GPU sleeps!) and smooth-ramp resume.
     app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
     assert!(app.is_paused());
     assert_eq!(app.scroll_velocity(), 0.0);
@@ -557,9 +590,23 @@ fn auto_roll_speed_level_accelerate_pause_and_rewind() {
     }
     assert_eq!(app.scroll_y(), y_tapped_pause);
 
+    // Level head then unpause via TempleTap -> starts at 0.0 velocity and ramps smoothly!
+    app.on_input(imu_motion(0.0, 0.0, 0.02), &sys, &mut anim, &mut cmds);
+    app.tick(0.02, &sys, &mut anim, &mut cmds);
     app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
     assert!(!app.is_paused());
+    assert_eq!(
+        app.scroll_velocity(),
+        0.0,
+        "TempleTap unpause must ramp velocity smoothly from 0.0"
+    );
     assert!(app.capabilities().continuous_render);
+    app.tick(0.02, &sys, &mut anim, &mut cmds);
+    assert!(
+        app.scroll_velocity() > 0.0 && app.scroll_velocity() < app.base_speed_px_s() * 0.5,
+        "expected gradual velocity ramp after unpause, got {}",
+        app.scroll_velocity()
+    );
 }
 
 #[test]
@@ -569,10 +616,31 @@ fn crown_switches_modes_and_adjusts_scroll_and_speed() {
     let mut anim = DefaultAnimBank::new();
     let mut cmds = ShellCmdQueue::new();
 
-    // PitchFollow: CrownRotate finely scrolls by LINE_HEIGHT per detent.
+    // PitchFollow: CrownRotate queues a smooth Spring1D glide (no abrupt 22px frame-0 jump!).
     app.on_input(AppInput::CrownRotate(3), &sys, &mut anim, &mut cmds);
+    assert_eq!(
+        app.scroll_y(),
+        0.0,
+        "CrownRotate must glide smoothly via Spring1D instead of jumping instantaneously"
+    );
+    assert!((app.scroll_target_y() - 3.0 * LINE_HEIGHT).abs() < 1e-4);
+    assert!(app.capabilities().continuous_render);
+
+    // One frame moves partway nonlinearly.
+    app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    assert!(app.scroll_y() > 0.0 && app.scroll_y() < 3.0 * LINE_HEIGHT);
+
+    // Settle spring cleanly to exact 3.0 * LINE_HEIGHT, then GPU sleeps.
+    for _ in 0..60 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
     assert!((app.scroll_y() - 3.0 * LINE_HEIGHT).abs() < 1e-4);
+    assert!(!app.capabilities().continuous_render);
+
     app.on_input(AppInput::CrownRotate(-1), &sys, &mut anim, &mut cmds);
+    for _ in 0..60 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
     assert!((app.scroll_y() - 2.0 * LINE_HEIGHT).abs() < 1e-4);
 
     // CrownPress -> AutoRollSpeed.
@@ -583,6 +651,8 @@ fn crown_switches_modes_and_adjusts_scroll_and_speed() {
     let init_y = app.scroll_y();
     app.on_input(AppInput::CrownRotate(2), &sys, &mut anim, &mut cmds);
     assert!(app.base_speed_px_s() > init_speed);
+    assert!(app.scroll_target_y() > init_y);
+    app.tick(0.05, &sys, &mut anim, &mut cmds);
     assert!(app.scroll_y() > init_y);
 
     // Speed clamps cleanly within [MIN_BASE_SPEED_PX_S, MAX_BASE_SPEED_PX_S].
@@ -597,6 +667,10 @@ fn crown_switches_modes_and_adjusts_scroll_and_speed() {
     assert_eq!(app.mode(), ReaderMode::PitchFollow);
     assert!((app.zero_pitch_deg() - (-13.5)).abs() < 1e-4);
     assert_eq!(app.scroll_velocity(), 0.0);
+    // Let residual crown spring settle, then continuous_render must return false.
+    for _ in 0..60 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
     assert!(!app.capabilities().continuous_render);
 }
 
@@ -744,8 +818,7 @@ fn mock_backend_renders_decardified_typography_and_both_mode_indicators() {
     assert!(
         backend
             .cmds
-            .iter()
-            .any(|c| *c == MockCmd::EdgeFade(0.0, 0.0, EDGE_FADE_TOP, EDGE_FADE_BOTTOM)),
+            .contains(&MockCmd::EdgeFade(0.0, 0.0, EDGE_FADE_TOP, EDGE_FADE_BOTTOM)),
         "expected apply_edge_fade(0.0, 0.0, 38.0, 32.0)"
     );
 
@@ -911,4 +984,195 @@ fn cjk_wrapper_handles_mixed_scripts_kinsoku_and_chunk_first_replacement() {
     assert_eq!(app.line_count(), 2);
     assert_eq!(app.line_text(0), Some("第一行实时同步文本"));
     assert_eq!(app.line_text(1), Some("第二行实时同步文本"));
+}
+
+#[test]
+fn power_gating_disables_continuous_render_on_roll_pause_and_eof_or_top_clamp() {
+    let mut app = ReaderApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    app.on_enter(&sys);
+    app.set_mode(ReaderMode::AutoRollSpeed);
+    assert!(app.capabilities().continuous_render);
+
+    // 1. Rewinding while clamped at top (scroll_y <= 0.1) must disable continuous_render.
+    for _ in 0..30 {
+        app.on_input(imu_motion(0.0, -25.0, 0.05), &sys, &mut anim, &mut cmds);
+        app.tick(0.05, &sys, &mut anim, &mut cmds);
+    }
+    assert!(app.scroll_y() <= 0.1);
+    assert_eq!(app.scroll_velocity(), 0.0);
+    assert!(
+        !app.capabilities().continuous_render,
+        "AutoRollSpeed rewinding at top clamp must return continuous_render == false"
+    );
+
+    // 2. Scroll to middle, then enter roll pause plateau (-15.5°, target 0.0x) -> continuous_render == false!
+    for _ in 0..30 {
+        app.on_input(imu_motion(0.0, 0.0, 0.05), &sys, &mut anim, &mut cmds);
+        app.tick(0.05, &sys, &mut anim, &mut cmds);
+    }
+    assert!(app.scroll_y() > 10.0 && app.scroll_y() < app.max_scroll_y() - 10.0);
+    assert!(app.capabilities().continuous_render);
+
+    for _ in 0..40 {
+        app.on_input(imu_motion(0.0, -15.5, 0.05), &sys, &mut anim, &mut cmds);
+        app.tick(0.05, &sys, &mut anim, &mut cmds);
+    }
+    assert_eq!(app.target_roll_multiplier(), 0.0);
+    assert_eq!(app.scroll_velocity(), 0.0);
+    assert!(
+        !app.capabilities().continuous_render,
+        "AutoRollSpeed on roll pause plateau (0.0x) must return continuous_render == false"
+    );
+
+    // 3. Scroll all the way to EOF (scroll_y >= max_scroll_y() - 0.1) -> continuous_render == false!
+    for _ in 0..300 {
+        app.on_input(imu_motion(0.0, 22.0, 0.05), &sys, &mut anim, &mut cmds);
+        app.tick(0.05, &sys, &mut anim, &mut cmds);
+    }
+    assert!(
+        (app.scroll_y() - app.max_scroll_y()).abs() <= 0.1,
+        "expected EOF {}, got {}",
+        app.max_scroll_y(),
+        app.scroll_y()
+    );
+    assert_eq!(app.scroll_velocity(), 0.0);
+    assert!(
+        !app.capabilities().continuous_render,
+        "AutoRollSpeed clamped at EOF must return continuous_render == false"
+    );
+
+    // Rewinding away from EOF wakes continuous_render again.
+    app.on_input(imu_motion(0.0, -25.0, 0.05), &sys, &mut anim, &mut cmds);
+    assert!(app.capabilities().continuous_render);
+}
+
+#[test]
+fn reading_hud_auto_fades_after_3s_and_wakes_on_interaction_with_clean_clock_gating() {
+    let mut app = ReaderApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut hits: HitTable<32> = HitTable::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut dirty = DirtyTracker::new();
+
+    app.on_enter(&sys);
+    app.on_input(imu_motion(0.0, 0.0, 0.016), &sys, &mut anim, &mut cmds);
+
+    // Initial render: HUD awake at alpha 190, zero active animations -> static reading clock-gates!
+    let mut backend = MockBackend::new();
+    {
+        anim.begin_frame(0.016);
+        let mut p = StereoPainter::new(&mut backend);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    assert!(!app.is_hud_dimmed());
+    assert!(
+        !anim.has_active(),
+        "initial static reading frame must have anim.has_active() == false"
+    );
+    let header_awake = backend
+        .text_cmds()
+        .find(|(t, _, _, _, _, _, _)| *t == "《三体》 · 第三章")
+        .expect("header present");
+    assert_eq!(header_awake.5, HUD_ALPHA_AWAKE);
+
+    // Still awake just before 3.0s (e.g. 2.5s of idle ticks).
+    for _ in 0..10 {
+        app.tick(0.25, &sys, &mut anim, &mut cmds);
+    }
+    assert!(!app.is_hud_dimmed());
+
+    // Crossing 3.0s uninterrupted reading triggers auto-fade!
+    for _ in 0..3 {
+        app.tick(0.25, &sys, &mut anim, &mut cmds);
+    }
+    assert!(HUD_FADE_DELAY_S <= 3.01 && app.is_hud_dimmed());
+
+    // First frame after fade trigger activates the smooth fade tween.
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut b = MockBackend::new();
+        let mut p = StereoPainter::new(&mut b);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    assert!(anim.has_active(), "fade tween must animate smoothly");
+
+    // Advance 1.0s (> 0.65s fade duration): HUD settles at alpha 60 and anim.has_active() == false!
+    for _ in 0..60 {
+        anim.begin_frame(1.0 / 60.0);
+        let mut b = MockBackend::new();
+        let mut p = StereoPainter::new(&mut b);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+        backend = b;
+    }
+    let header_faded = backend
+        .text_cmds()
+        .find(|(t, _, _, _, _, _, _)| *t == "《三体》 · 第三章")
+        .expect("header present after fade");
+    assert_eq!(header_faded.5, HUD_ALPHA_FADED);
+    assert!(
+        !anim.has_active(),
+        "completed HUD fade tween must leave anim.has_active() == false"
+    );
+
+    // DirtyTracker confirms static reading clock-gates completely after fade settles!
+    let settled_hash = hash_of(&app);
+    dirty.update(
+        settled_hash,
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    dirty.mark_rendered();
+    app.tick(0.25, &sys, &mut anim, &mut cmds);
+    dirty.update(
+        hash_of(&app),
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    assert!(
+        !dirty.needs_render(),
+        "static reading after HUD auto-fade must perform zero redraws"
+    );
+
+    // Crown rotation wakes HUD smoothly back to 190 and settles cleanly!
+    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    assert!(!app.is_hud_dimmed());
+    for _ in 0..60 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        anim.begin_frame(1.0 / 60.0);
+        let mut b = MockBackend::new();
+        let mut p = StereoPainter::new(&mut b);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+        backend = b;
+    }
+    let header_woken = backend
+        .text_cmds()
+        .find(|(t, _, _, _, _, _, _)| *t == "《三体》 · 第三章")
+        .expect("header present after wake");
+    assert_eq!(header_woken.5, HUD_ALPHA_AWAKE);
+    assert!(!anim.has_active());
+    assert!(!app.capabilities().continuous_render);
+
+    // Re-fade, then verify TempleTap and CrownPress (mode switch) also wake HUD!
+    for _ in 0..14 {
+        app.tick(0.25, &sys, &mut anim, &mut cmds);
+    }
+    assert!(app.is_hud_dimmed());
+    app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+    assert!(!app.is_hud_dimmed());
+
+    for _ in 0..14 {
+        app.tick(0.25, &sys, &mut anim, &mut cmds);
+    }
+    assert!(app.is_hud_dimmed());
+    app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
+    assert!(!app.is_hud_dimmed());
 }

@@ -78,8 +78,16 @@ const EDGE_FADE_BOTTOM: f32 = 28.0;
 /// Maximum dt accepted in a single [`MusicApp::tick`] step (guards against sleep-wake spikes).
 const MAX_TICK_DT_S: f32 = 0.25;
 
+/// Maximum BLE timestamp delta (ms) smoothly slewed instead of hard-jumping (`< 600 ms`).
+const BLE_POS_SLEW_THRESHOLD_MS: f32 = 600.0;
+
+/// Exponential slew time constant (`160 ms`) for absorbing BLE position jitter without stutter.
+const BLE_POS_SLEW_TAU_S: f32 = 0.16;
+
+/// Residual slew tolerance (`0.5 ms`) snapped directly to target to avoid asymptotic drift.
+const BLE_POS_SLEW_SNAP_EPS_MS: f32 = 0.5;
+
 /// Retained animation identifiers for non-lyric micro-motion.
-const ID_SCROLL_LINE: AnimId = anim_id!("music_scroll_line");
 const ID_PULSE: AnimId = anim_id!("music_pulse");
 const ID_NOTE_TILT: AnimId = anim_id!("music_note_tilt");
 
@@ -239,6 +247,8 @@ pub struct MusicApp {
     volume_pct: u8,
     duration_ms: u32,
     position_ms_f: f32,
+    /// Remaining BLE timing jitter offset (ms) smoothly slewed into `position_ms_f`.
+    pos_slew_error_ms: f32,
     title: String<64>,
     artist: String<48>,
     lines: Vec<MusicLyricLine, MAX_LYRIC_LINES>,
@@ -276,6 +286,7 @@ impl MusicApp {
             volume_pct: 72,
             duration_ms: 0,
             position_ms_f: 0.0,
+            pos_slew_error_ms: 0.0,
             title: String::new(),
             artist: String::new(),
             lines: Vec::new(),
@@ -365,7 +376,15 @@ impl MusicApp {
     /// Update playback position directly (useful for testing or deterministic simulation).
     pub fn set_position_ms(&mut self, pos_ms: u32) {
         self.position_ms_f = pos_ms as f32;
+        self.pos_slew_error_ms = 0.0;
         self.update_active_slot();
+    }
+
+    /// Returns `true` when playback is actively advancing (not paused, and in live Companion
+    /// mode has not reached the end of the track).
+    #[inline]
+    fn is_actively_advancing(&self) -> bool {
+        self.playing && (!self.live_mode || self.position_ms_f < self.duration_ms as f32)
     }
 
     /// Load a built-in demo track by modulo index and reset lyric scroll cleanly.
@@ -377,6 +396,7 @@ impl MusicApp {
         self.artist = track.artist;
         self.duration_ms = track.duration_ms;
         self.position_ms_f = track.initial_pos_ms as f32;
+        self.pos_slew_error_ms = 0.0;
         self.lines = track.lines;
         self.scroll_needs_snap = true;
         self.hint_dirty = true;
@@ -390,6 +410,7 @@ impl MusicApp {
             self.live_mode = true;
             self.lines.clear();
             self.active_slot = None;
+            self.pos_slew_error_ms = 0.0;
             self.scroll_needs_snap = true;
             self.lyrics_revision = self.lyrics_revision.wrapping_add(1);
         }
@@ -398,16 +419,30 @@ impl MusicApp {
     /// Apply an inbound [`MusicMeta`] packet from the Companion App.
     fn apply_meta(&mut self, meta: &MusicMeta, cmds: &mut ShellCmdQueue) {
         let first_live = !self.live_mode;
+        let track_changed = first_live || self.title != meta.title || self.artist != meta.artist;
         self.enter_live_mode_if_needed();
 
-        if first_live || self.title != meta.title || self.artist != meta.artist {
+        if track_changed {
             self.hint_dirty = true;
         }
 
         self.playing = meta.playing;
         self.volume_pct = meta.volume_pct.min(100);
         self.duration_ms = meta.duration_ms;
-        self.position_ms_f = meta.position_ms as f32;
+
+        let new_pos = meta.position_ms as f32;
+        let pos_delta = new_pos - self.position_ms_f;
+        if track_changed
+            || libm::fabsf(pos_delta) >= BLE_POS_SLEW_THRESHOLD_MS
+            || libm::fabsf(pos_delta) <= BLE_POS_SLEW_SNAP_EPS_MS
+        {
+            self.position_ms_f = new_pos;
+            self.pos_slew_error_ms = 0.0;
+        } else {
+            // Smoothly slew minor BLE jitter (< 600 ms) so karaoke sweep never stutters.
+            self.pos_slew_error_ms = pos_delta;
+        }
+
         self.title = meta.title.clone();
         self.artist = meta.artist.clone();
         self.update_active_slot();
@@ -515,13 +550,6 @@ impl MusicApp {
         }
 
         let active_slot = self.active_slot.unwrap_or(0).min(self.lines.len() - 1);
-        let active_line_idx_f = f32::from(self.lines[active_slot].line_index);
-        if self.scroll_needs_snap {
-            anim.snap(ID_SCROLL_LINE, active_line_idx_f);
-        } else {
-            let _ = anim.spring(ID_SCROLL_LINE, active_line_idx_f, SpringPreset::Gentle);
-        }
-
         let pos_ms = self.position_ms();
         let snap_now = self.scroll_needs_snap;
 
@@ -651,7 +679,7 @@ impl MusicApp {
             push_str_trunc(&mut header, "QQ音乐");
         }
 
-        let target_tilt = if self.playing {
+        let target_tilt = if self.is_actively_advancing() {
             libm::sinf(self.note_phase_rad) * 0.08
         } else {
             0.0
@@ -841,7 +869,7 @@ impl OrangeApp for MusicApp {
         AppCapabilities {
             imu_pointer: false,
             uses_imu_spatial: false,
-            continuous_render: self.playing,
+            continuous_render: self.is_actively_advancing(),
             allow_nod_confirm: false,
         }
     }
@@ -930,16 +958,36 @@ impl OrangeApp for MusicApp {
     ) {
         self.emit_live_hint_if_dirty(cmds);
 
-        if !self.playing || !dt_s.is_finite() || dt_s <= 0.0 {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
             return;
         }
 
         let dt = clamp(dt_s, 0.0, MAX_TICK_DT_S);
-        self.position_ms_f += dt * 1000.0;
-        self.note_phase_rad = (self.note_phase_rad + dt * 2.4) % TAU;
+        let advancing = self.is_actively_advancing();
+        let had_slew = self.pos_slew_error_ms != 0.0;
+
+        if !advancing && !had_slew {
+            return;
+        }
+
+        if advancing {
+            self.position_ms_f += dt * 1000.0;
+            self.note_phase_rad = (self.note_phase_rad + dt * 2.4) % TAU;
+        }
+
+        if had_slew {
+            let factor = 1.0 - libm::expf(-dt / BLE_POS_SLEW_TAU_S);
+            let step = self.pos_slew_error_ms * factor;
+            self.position_ms_f = (self.position_ms_f + step).max(0.0);
+            self.pos_slew_error_ms -= step;
+            if libm::fabsf(self.pos_slew_error_ms) <= BLE_POS_SLEW_SNAP_EPS_MS {
+                self.position_ms_f = (self.position_ms_f + self.pos_slew_error_ms).max(0.0);
+                self.pos_slew_error_ms = 0.0;
+            }
+        }
 
         if !self.live_mode {
-            if let Some(last) = self.lines.last() {
+            if advancing && let Some(last) = self.lines.last() {
                 let demo_end_ms = last
                     .start_ms
                     .saturating_add(u32::from(last.dur_ms))
@@ -950,8 +998,11 @@ impl OrangeApp for MusicApp {
                     return;
                 }
             }
-        } else if self.duration_ms > 0 && self.position_ms_f > (self.duration_ms as f32) {
+        } else if self.duration_ms > 0 && self.position_ms_f >= (self.duration_ms as f32) {
             self.position_ms_f = self.duration_ms as f32;
+            if self.pos_slew_error_ms > 0.0 {
+                self.pos_slew_error_ms = 0.0;
+            }
         }
 
         self.update_active_slot();
