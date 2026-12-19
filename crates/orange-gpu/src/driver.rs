@@ -102,7 +102,7 @@ pub struct GpuWorkspace {
     pub l8_fb: [u8; GPU_L8_BYTES],
     /// Hardware vector tessellation scratch buffer (`29,696` B for `540 × 220`).
     pub tess_buf: [u8; GPU_TESS_BYTES],
-    /// Primary 32 KiB (`8192`-word) GPU command buffer.
+    /// Primary 48 KiB (`12288`-word) GPU command buffer.
     pub cmd_buf: CommandBuffer<GPU_CMD_WORDS>,
     /// Dedicated 32-word command buffer for recovery flush and tessellation re-init.
     pub recovery_buf: CommandBuffer<32>,

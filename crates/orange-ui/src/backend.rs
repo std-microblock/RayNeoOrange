@@ -548,6 +548,32 @@ pub trait RenderBackend {
         align: TextAlign,
     );
 
+    /// Render text anchored at `(x, y)` with nominal `base_size_px` scaled continuously by `scale`.
+    ///
+    /// Default implementation quantizes `(base_size_px * scale).round()` and delegates to
+    /// [`Self::draw_text`] so lightweight test mocks remain compatible without extra boilerplate.
+    /// Hardware and software rasterizers override this to scale cached canonical-bucket `A8`
+    /// glyphs via bilinear filtering for zero staircase jitter and zero `GlyphAtlas` thrashing.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_scaled(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        base_size_px: u8,
+        scale: f32,
+        luma: u8,
+        alpha: u8,
+        align: TextAlign,
+    ) {
+        if alpha == 0 || text.is_empty() || base_size_px == 0 || !scale.is_finite() || scale <= 0.0
+        {
+            return;
+        }
+        let scaled_sz = clamp(libm::roundf((base_size_px as f32) * scale), 1.0, 255.0) as u8;
+        self.draw_text(text, x, y, scaled_sz, luma, alpha, align);
+    }
+
     /// Render text with a smooth horizontal brightness sweep (e.g., karaoke / QQ Music lyrics).
     ///
     /// Pixels left of `progress_01` across the text width illuminate at `bright_luma`,
@@ -566,6 +592,45 @@ pub trait RenderBackend {
         alpha: u8,
         align: TextAlign,
     );
+
+    /// Render text with a smooth horizontal brightness sweep at `base_size_px` scaled continuously
+    /// by `scale` (`feather_px` is already in screen coordinates).
+    ///
+    /// Default implementation quantizes `(base_size_px * scale).round()` and delegates to
+    /// [`Self::draw_text_sweep`].
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_sweep_scaled(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        base_size_px: u8,
+        scale: f32,
+        progress_01: f32,
+        feather_px: f32,
+        bright_luma: u8,
+        dim_luma: u8,
+        alpha: u8,
+        align: TextAlign,
+    ) {
+        if alpha == 0 || text.is_empty() || base_size_px == 0 || !scale.is_finite() || scale <= 0.0
+        {
+            return;
+        }
+        let scaled_sz = clamp(libm::roundf((base_size_px as f32) * scale), 1.0, 255.0) as u8;
+        self.draw_text_sweep(
+            text,
+            x,
+            y,
+            scaled_sz,
+            progress_01,
+            feather_px,
+            bright_luma,
+            dim_luma,
+            alpha,
+            align,
+        );
+    }
 
     /// Measure the `(width_px, height_px)` bounding box of `text` at `size_px`.
     fn measure_text(&self, text: &str, size_px: u8) -> (f32, f32);
@@ -1064,14 +1129,20 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
         align: TextAlign,
     ) {
         let a = self.effective_alpha(alpha);
-        if a == 0 || text.is_empty() || size_px == 0 || self.is_clip_empty() {
+        let cur = self.current();
+        if a == 0
+            || text.is_empty()
+            || size_px == 0
+            || !cur.scale.is_finite()
+            || cur.scale <= 0.0
+            || self.is_clip_empty()
+        {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
         let (tx, ty) = self.transform_point(x, y);
-        let scaled_sz = clamp(libm::roundf((size_px as f32) * cur.scale), 1.0, 255.0) as u8;
-        self.backend.draw_text(text, tx, ty, scaled_sz, luma, a, align);
+        self.backend
+            .draw_text_scaled(text, tx, ty, size_px, cur.scale, luma, a, align);
     }
 
     /// Render text with a smooth horizontal brightness sweep transformed by the active layer.
@@ -1090,18 +1161,24 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
         align: TextAlign,
     ) {
         let a = self.effective_alpha(alpha);
-        if a == 0 || text.is_empty() || size_px == 0 || self.is_clip_empty() {
+        let cur = self.current();
+        if a == 0
+            || text.is_empty()
+            || size_px == 0
+            || !cur.scale.is_finite()
+            || cur.scale <= 0.0
+            || self.is_clip_empty()
+        {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
         let (tx, ty) = self.transform_point(x, y);
-        let scaled_sz = clamp(libm::roundf((size_px as f32) * cur.scale), 1.0, 255.0) as u8;
-        self.backend.draw_text_sweep(
+        self.backend.draw_text_sweep_scaled(
             text,
             tx,
             ty,
-            scaled_sz,
+            size_px,
+            cur.scale,
             clamp01(progress_01),
             feather_px * cur.scale,
             bright_luma,

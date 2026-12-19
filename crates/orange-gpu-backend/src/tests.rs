@@ -1339,3 +1339,459 @@ fn reader_app_dense_chinese_page_fits_in_single_cmdbuf_with_stereo_replay() {
         stereo.patch_len,
     );
 }
+
+#[test]
+fn scaled_text_continuous_animation_zero_additional_atlas_misses_and_evictions() {
+    use crate::backend::select_raster_bucket;
+
+    let sh_bytes = load_font_bytes(r"fonts\SourceHanSansCN_Regular.ttf");
+    let sh = TtfFont::parse(sh_bytes.as_slice()).unwrap();
+
+    // 1. Verify canonical bucket selection invariants across resting, animated, and extreme scales.
+    assert_eq!(select_raster_bucket(16, 1.0), (16, 1.0));
+    assert_eq!(select_raster_bucket(16, 1.004), (16, 1.0));
+    assert_eq!(select_raster_bucket(16, 0.996), (16, 1.0));
+    assert_eq!(select_raster_bucket(14, 0.82), (14, 0.82));
+    assert_eq!(select_raster_bucket(14, 1.18), (14, 1.18));
+    assert_eq!(select_raster_bucket(44, 1.08), (44, 1.08));
+    // Extreme upscale steps up into canonical buckets `{12, 16, 20, 28, 48}` so blit_scale <= 1.5x.
+    let (r_up, s_up) = select_raster_bucket(14, 2.0);
+    assert_eq!(r_up, 28);
+    assert!((s_up - 1.0).abs() < 1e-5);
+    let (r_up2, s_up2) = select_raster_bucket(16, 3.0);
+    assert_eq!(r_up2, 48);
+    assert!((s_up2 - 1.0).abs() < 1e-5);
+    // Extreme downscale steps down cleanly into canonical buckets.
+    let (r_dn, s_dn) = select_raster_bucket(44, 0.40);
+    assert_eq!(r_dn, 16);
+    assert!((s_dn - (17.6 / 16.0)).abs() < 1e-4);
+    // Oversized base (> 48) clamps into 48px large cell tier without clipping.
+    let (r_big, s_big) = select_raster_bucket(64, 1.0);
+    assert_eq!(r_big, 48);
+    assert!((s_big - (64.0 / 48.0)).abs() < 1e-4);
+
+    // 2. Sweep scale continuously from 0.75 to 1.25 across 20 animation steps using StereoPainter:
+    //    must trigger ZERO additional GlyphAtlas misses, ZERO evictions, and ZERO dirty_generation
+    //    bumps after step 0 (including when settling back to 1.0)!
+    let mut cmd_buf = Box::new(CommandBuffer::<8192>::new());
+    let mut ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    let mut atlas = Box::new(GlyphAtlas::<512, 256, 256>::new());
+    let masks = Box::new(GpuMaskTextures::new_populated());
+    let tess = TessConfig::for_dimensions(GPU_VIEWPORT_W as u16, GPU_VIEWPORT_H as u16);
+
+    let mut misses_after_step0 = 0u32;
+    let mut gen_after_step0 = 0u32;
+    let mut prev_hits = 0u32;
+
+    for step in 0..=20usize {
+        let scale = if step < 20 {
+            0.75 + 0.50 * (step as f32) / 19.0
+        } else {
+            // Final step: settle cleanly to 1.0x resting fast path
+            1.0
+        };
+
+        let mut rec = Gpu25DRecorder::new(
+            &mut cmd_buf,
+            &mut ramps,
+            ramp_addrs(),
+            host_target(),
+            tess,
+        );
+        rec.begin_frame(0.0, 0.0);
+        {
+            let mut backend = Gc265Backend::new(
+                &mut rec,
+                &mut atlas,
+                ATLAS_ADDR,
+                masks.radial.source_desc(RADIAL_ADDR),
+                masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+            )
+            .with_font(&sh, sh_bytes.as_slice());
+
+            let mut painter = StereoPainter::new(&mut backend);
+            painter.clear(luma::BG);
+            painter.with_layer(
+                VisualProps::scaled_around(VIEWPORT_CX, VIEWPORT_CY, scale)
+                    .with_depth(depth::SURFACE),
+                |p| {
+                    p.draw_text(
+                        "复兴中路 18:47",
+                        VIEWPORT_CX,
+                        84.0,
+                        16,
+                        luma::BRIGHT,
+                        255,
+                        TextAlign::Center,
+                    );
+                    p.draw_text_sweep(
+                        "故事的小黄花",
+                        VIEWPORT_CX,
+                        132.0,
+                        18,
+                        0.48,
+                        14.0,
+                        luma::BRIGHT,
+                        luma::DIM,
+                        255,
+                        TextAlign::Center,
+                    );
+                },
+            );
+            assert!(!painter.backend().had_overflow());
+        }
+        rec.finish_commands().unwrap();
+        let _ = parse_state_writes(rec.cmd_buf().as_words());
+
+        if step == 0 {
+            misses_after_step0 = atlas.cache_misses();
+            gen_after_step0 = atlas.dirty_generation();
+            prev_hits = atlas.cache_hits();
+            assert!(misses_after_step0 >= 14, "step 0 should populate unique glyphs");
+            assert_eq!(atlas.evictions(), 0);
+        } else {
+            assert_eq!(
+                atlas.cache_misses(),
+                misses_after_step0,
+                "step {step} (scale={scale:.3}) caused unexpected GlyphAtlas miss!"
+            );
+            assert_eq!(
+                atlas.evictions(),
+                0,
+                "step {step} (scale={scale:.3}) caused unexpected GlyphAtlas eviction!"
+            );
+            assert_eq!(
+                atlas.dirty_generation(),
+                gen_after_step0,
+                "step {step} (scale={scale:.3}) dirtied GlyphAtlas unexpectedly!"
+            );
+            assert!(
+                atlas.cache_hits() > prev_hits,
+                "step {step} (scale={scale:.3}) should hit cached glyphs"
+            );
+            prev_hits = atlas.cache_hits();
+        }
+    }
+
+    // 3. Verify batched scaled A8 glyph run registers match `compute_image_deltas(BiLinear, ...)`
+    //    mathematically for non-1:1 scale (1.18x).
+    let scale = 1.18f32;
+    let sw = 18.0f32;
+    let sh_h = 20.0f32;
+    let dst_x = 123.4f32;
+    let dst_y = 67.8f32;
+    let dx_off = 2.5f32;
+    let dy_off = -1.25f32;
+    let quad = [orange_gpu::A8GlyphQuad {
+        src_x: 24,
+        src_y: 48,
+        src_w: sw as u16,
+        src_h: sh_h as u16,
+        dst_x,
+        dst_y,
+    }];
+    let atlas_src = orange_gpu::SourceDesc {
+        bus_addr: ATLAS_ADDR,
+        width: 512,
+        height: 256,
+        stride: 512,
+        format: SourceFormat::A8,
+        premultiplied: false,
+    };
+    {
+        let mut rec = Gpu25DRecorder::new(
+            &mut cmd_buf,
+            &mut ramps,
+            ramp_addrs(),
+            host_target(),
+            tess,
+        );
+        rec.begin_frame(dx_off, dy_off);
+        let emitted = rec
+            .draw_a8_glyph_run_scaled(&atlas_src, &quad, scale, luma::BRIGHT, 255)
+            .unwrap();
+        assert_eq!(emitted, 1);
+        rec.finish_commands().unwrap();
+    }
+    let writes = parse_state_writes(cmd_buf.as_words());
+    let find_f32 = |reg: u32| -> f32 {
+        writes
+            .iter()
+            .find(|&&(r, _)| r == reg)
+            .map(|&(_, v)| f32::from_bits(v))
+            .unwrap_or_else(|| panic!("missing reg {reg:#x}"))
+    };
+    let expected_mat = Matrix3::from_rows([
+        [scale, 0.0, dst_x + dx_off],
+        [0.0, scale, dst_y + dy_off],
+        [0.0, 0.0, 1.0],
+    ]);
+    let exp = compute_image_deltas(FilterMode::BiLinear, &expected_mat, sw, sh_h).unwrap();
+    assert!((find_f32(state::IMG_DX_U) - exp.ux).abs() < 1e-6);
+    assert!((find_f32(state::IMG_DY_V) - exp.vy).abs() < 1e-6);
+    assert!((find_f32(state::IMG_BASE_U) - exp.u0).abs() < 1e-5);
+    assert!((find_f32(state::IMG_BASE_V) - exp.v0).abs() < 1e-5);
+}
+
+#[test]
+fn scaled_text_and_sweep_left_to_right_stereo_replay_bit_exact() {
+    let sh_bytes = load_font_bytes(r"fonts\SourceHanSansCN_Regular.ttf");
+    let sh = TtfFont::parse(sh_bytes.as_slice()).unwrap();
+
+    let mut atlas = Box::new(GlyphAtlas::<512, 256, 256>::new());
+    let masks = Box::new(GpuMaskTextures::new_populated());
+    let tess = TessConfig::for_dimensions(GPU_VIEWPORT_W as u16, GPU_VIEWPORT_H as u16);
+
+    let record_eye = |eye_sign: f32,
+                      cmd_buf: &mut CommandBuffer<8192>,
+                      ramps: &mut [[u8; 256]; GPU_GRAD_SLOTS],
+                      atlas: &mut GlyphAtlas<512, 256, 256>,
+                      stereo: Option<&mut StereoTrack>| {
+        let mut rec = Gpu25DRecorder::new(cmd_buf, ramps, ramp_addrs(), host_target(), tess);
+        if let Some(st) = stereo {
+            rec = rec.with_stereo_track(st);
+        }
+        rec.begin_frame(0.0, 0.0);
+        {
+            let mut backend = Gc265Backend::new(
+                &mut rec,
+                atlas,
+                ATLAS_ADDR,
+                masks.radial.source_desc(RADIAL_ADDR),
+                masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+            )
+            .with_font(&sh, sh_bytes.as_slice());
+
+            let mut painter = StereoPainter::new(&mut backend);
+            painter.clear(luma::BG);
+            painter.set_eye(eye_sign, 1.0);
+
+            // Peripheral scaled-down Hub label (0.82x) at fractional depth 2.3 -> 2.5
+            painter.with_layer(
+                VisualProps::scaled_around(VIEWPORT_CX, 46.0, 0.82).with_depth(2.3),
+                |p| {
+                    p.draw_text(
+                        "复兴中路 18:47",
+                        VIEWPORT_CX,
+                        46.0,
+                        16,
+                        luma::TEXT,
+                        230,
+                        TextAlign::Center,
+                    );
+                },
+            );
+
+            // Focused scaled-up Hub label (1.18x) at ELEVATED depth
+            painter.with_layer(
+                VisualProps::scaled_around(VIEWPORT_CX, 88.0, 1.18).with_depth(depth::ELEVATED),
+                |p| {
+                    p.draw_text(
+                        "导航 · AR实景",
+                        VIEWPORT_CX,
+                        88.0,
+                        14,
+                        luma::BRIGHT,
+                        255,
+                        TextAlign::Center,
+                    );
+                },
+            );
+
+            // Scaled feathered & hard-edge karaoke sweeps inside a screen-fixed user clip
+            painter.with_clip(RectF::new(36.0, 108.0, 468.0, 96.0), |p| {
+                p.with_layer(
+                    VisualProps::scaled_around(VIEWPORT_CX, 134.0, 1.15).with_depth(depth::ELEVATED),
+                    |p2| {
+                        p2.draw_text_sweep(
+                            "故事的小黄花",
+                            VIEWPORT_CX,
+                            134.0,
+                            18,
+                            0.47,
+                            14.0,
+                            luma::BRIGHT,
+                            luma::DIM,
+                            255,
+                            TextAlign::Center,
+                        );
+                    },
+                );
+                p.with_layer(
+                    VisualProps::scaled_around(VIEWPORT_CX, 174.0, 0.88).with_depth(depth::SURFACE),
+                    |p2| {
+                        p2.draw_text_sweep(
+                            "随记忆一直晃到现在",
+                            VIEWPORT_CX,
+                            174.0,
+                            16,
+                            0.53,
+                            0.0,
+                            luma::BRIGHT,
+                            luma::SUBTLE,
+                            240,
+                            TextAlign::Center,
+                        );
+                    },
+                );
+            });
+
+            assert!(!painter.backend().had_overflow());
+        }
+        rec.finish_commands().unwrap();
+    };
+
+    let mut left_cmd = Box::new(CommandBuffer::<8192>::new());
+    let mut left_ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    let mut stereo = StereoTrack::new();
+    stereo.reset(true);
+    record_eye(1.0, &mut left_cmd, &mut left_ramps, &mut atlas, Some(&mut stereo));
+
+    assert!(
+        stereo.valid,
+        "Scaled text and scaled sweeps must preserve valid StereoTrack!"
+    );
+    assert!(stereo.patch_len > 0);
+    stereo.apply_to_cmdbuf(&mut left_cmd);
+
+    let mut direct_right_cmd = Box::new(CommandBuffer::<8192>::new());
+    let mut right_ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    record_eye(-1.0, &mut direct_right_cmd, &mut right_ramps, &mut atlas, None);
+
+    assert_eq!(
+        left_cmd.as_words().len(),
+        direct_right_cmd.as_words().len(),
+        "Patched Right scaled command buffer length must match direct Right recording"
+    );
+    for (idx, (&pw, &dw)) in left_cmd
+        .as_words()
+        .iter()
+        .zip(direct_right_cmd.as_words().iter())
+        .enumerate()
+    {
+        if pw != dw {
+            let pf = f32::from_bits(pw);
+            let df = f32::from_bits(dw);
+            assert!(
+                pf.is_finite() && df.is_finite() && (pf - df).abs() < 1e-5,
+                "Scaled stereo word mismatch at {idx}: patched={pw:#010x} ({pf}) vs direct={dw:#010x} ({df})"
+            );
+        }
+    }
+
+    // Verify scaled straddling glyph sweep emits exact contiguous disjoint strips (zero 1px seam!)
+    for &(feather, min_strips) in &[(0.0f32, 2usize), (12.0f32, 4usize)] {
+        let mut strip_cmd = Box::new(CommandBuffer::<8192>::new());
+        let mut strip_ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+        {
+            let mut rec = Gpu25DRecorder::new(
+                &mut strip_cmd,
+                &mut strip_ramps,
+                ramp_addrs(),
+                host_target(),
+                tess,
+            );
+            rec.begin_frame(0.0, 0.0);
+            let mut backend = Gc265Backend::new(
+                &mut rec,
+                &mut atlas,
+                ATLAS_ADDR,
+                masks.radial.source_desc(RADIAL_ADDR),
+                masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+            )
+            .with_font(&sh, sh_bytes.as_slice());
+            backend.set_eye(1.0, 1.0);
+            backend.set_depth(2.5);
+            backend.draw_text_sweep_scaled(
+                "复",
+                VIEWPORT_CX,
+                100.0,
+                20,
+                1.18,
+                0.50,
+                feather,
+                luma::BRIGHT,
+                luma::DIM,
+                255,
+                TextAlign::Center,
+            );
+            rec.finish_commands().unwrap();
+        }
+        let rects = parse_rect_draws(strip_cmd.as_words());
+        assert!(
+            rects.len() >= min_strips,
+            "Scaled straddling glyph (feather={feather}) expected >= {min_strips} strips, got {rects:?}"
+        );
+        for pair in rects.windows(2) {
+            let (_, ax, ay, aw, ah) = pair[0];
+            let (_, bx, by, _, bh) = pair[1];
+            assert_eq!(
+                ax + aw,
+                bx,
+                "Scaled sweep 1px seam/overlap detected (feather={feather}): {rects:?}"
+            );
+            assert_eq!((ay, ah), (by, bh));
+        }
+    }
+
+    // Dense 189-glyph ReaderApp page scaled to 0.94x (LongPressExit) must fit cleanly in CommandBuffer<8192>!
+    let lines = [
+        "夜色沿着光学波导边缘缓缓漫开街道上的路灯投下温暖光影",
+        "微弱的绿色微光悬浮在眼前两米处既不遮挡视线又清晰可读",
+        "复兴中路的梧桐树叶在晚风里轻轻沙沙作响行人陆续经过街角",
+        "单色微型显示器以极低功耗呈现细腻抗锯齿字形与流畅立体景深",
+        "硬件向量引擎将整行字形合批提交显著降低总线带宽与命令体积",
+        "左右眼共用同一份命令缓冲仅需轻量原位修补即可完成双目渲染",
+        "翻到下一页时页面边缘平滑过渡所有文字与图标保持零撕裂显示",
+    ];
+    let mut reader_cmd = Box::new(CommandBuffer::<8192>::new());
+    let mut reader_ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    let mut reader_stereo = StereoTrack::new();
+    reader_stereo.reset(true);
+    {
+        let mut rec = Gpu25DRecorder::new(
+            &mut reader_cmd,
+            &mut reader_ramps,
+            ramp_addrs(),
+            host_target(),
+            tess,
+        )
+        .with_stereo_track(&mut reader_stereo);
+        rec.begin_frame(0.0, 0.0);
+        let mut backend = Gc265Backend::new(
+            &mut rec,
+            &mut atlas,
+            ATLAS_ADDR,
+            masks.radial.source_desc(RADIAL_ADDR),
+            masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+        )
+        .with_font(&sh, sh_bytes.as_slice());
+
+        let mut painter = StereoPainter::new(&mut backend);
+        painter.clear(0);
+        painter.set_eye(1.0, 1.0);
+        painter.with_layer(
+            VisualProps::scaled_around(VIEWPORT_CX, VIEWPORT_CY, 0.94).with_depth(depth::SURFACE),
+            |p| {
+                for (i, line) in lines.iter().enumerate() {
+                    p.draw_text(
+                        line,
+                        32.0,
+                        28.0 + (i as f32) * 26.0,
+                        16,
+                        luma::TEXT,
+                        255,
+                        TextAlign::Left,
+                    );
+                }
+            },
+        );
+        assert!(
+            !painter.backend().had_overflow(),
+            "Scaled 189-glyph ReaderApp page must NOT overflow CommandBuffer<8192>!"
+        );
+    }
+    reader_cmd.encode_finish().unwrap();
+    assert!(reader_cmd.len_words() < 5500);
+    assert!(reader_stereo.valid && reader_stereo.tile_op_len <= 16);
+}

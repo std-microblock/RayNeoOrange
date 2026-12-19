@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use orange_font::{GlyphAtlas, TtfFont, fallback_line_height, measure_line};
+use orange_font::{GlyphAtlas, TtfFont, char_advance, fallback_line_height, measure_line};
 use orange_icons::{Icon, IconSink, TransformSink};
 use orange_ui::{RectF, RenderBackend, TextAlign, Tilt25D};
 
@@ -273,21 +273,22 @@ impl SoftBackend {
         self.pixels[idx] = out.round().clamp(0.0, 255.0) as u8;
     }
 
-    /// Compute the baseline Y coordinate corresponding to vertical-center anchor `y`.
+    /// Compute the baseline Y coordinate corresponding to vertical-center anchor `y`
+    /// for glyphs rasterized at `raster_px` and scaled by `blit_scale`.
     #[inline]
-    fn baseline_y(&self, y: f32, size_px: u8) -> f32 {
-        let sz = size_px.max(1);
+    fn baseline_y_scaled(&self, y: f32, raster_px: u8, blit_scale: f32) -> f32 {
+        let sz = raster_px.max(1);
         if let Some(ref f) = self.font {
-            y + f.optical_center_em * (sz as f32)
+            y + f.optical_center_em * (sz as f32) * blit_scale
         } else {
-            y + fallback_line_height(sz) * 0.35
+            y + fallback_line_height(sz) * 0.35 * blit_scale
         }
     }
 
     /// Blit one cached `A8` glyph from `self.atlas` at floating-point `(gx, gy)` with
-    /// bilinear subpixel sampling and an optional horizontal brightness sweep.
+    /// uniform `blit_scale`, bilinear subpixel sampling, and an optional horizontal brightness sweep.
     #[allow(clippy::too_many_arguments)]
-    fn blit_glyph(
+    fn blit_glyph_scaled(
         &mut self,
         atlas_x: u16,
         atlas_y: u16,
@@ -295,20 +296,31 @@ impl SoftBackend {
         h: u8,
         gx: f32,
         gy: f32,
+        blit_scale: f32,
         alpha: u8,
         sweep: Option<SweepParams>,
         solid_luma: u8,
     ) {
-        if w == 0 || h == 0 || atlas_x == 0 || atlas_y == 0 || alpha == 0 {
+        if w == 0
+            || h == 0
+            || atlas_x == 0
+            || atlas_y == 0
+            || alpha == 0
+            || !blit_scale.is_finite()
+            || blit_scale <= 1e-4
+        {
             return;
         }
         let stereo_dx = self.stereo_dx();
         let sgx = gx + stereo_dx;
         let sgy = gy;
-        let gw = w as f32;
-        let gh = h as f32;
+        let gw = (w as f32) * blit_scale;
+        let gh = (h as f32) * blit_scale;
+        let inv_scale = 1.0 / blit_scale;
+        let pad = blit_scale.max(1.0);
 
-        let (x0, y0, x1, y1) = self.clipped_bbox(sgx - 1.0, sgy - 1.0, sgx + gw + 1.0, sgy + gh + 1.0);
+        let (x0, y0, x1, y1) =
+            self.clipped_bbox(sgx - pad, sgy - pad, sgx + gw + pad, sgy + gh + pad);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -331,7 +343,7 @@ impl SoftBackend {
             {
                 continue;
             }
-            let v = (py as f32) - sgy;
+            let v = (fy_center - sgy) * inv_scale - 0.5;
             let iv = v.floor() as i32;
             let fv = v - (iv as f32);
             let row_off = (py as usize) * CANVAS_W;
@@ -343,7 +355,7 @@ impl SoftBackend {
                 {
                     continue;
                 }
-                let u = (px as f32) - sgx;
+                let u = (fx_center - sgx) * inv_scale - 0.5;
                 let iu = u.floor() as i32;
                 let fu = u - (iu as f32);
 
@@ -982,25 +994,50 @@ impl RenderBackend for SoftBackend {
         alpha: u8,
         align: TextAlign,
     ) {
-        if alpha == 0 || text.is_empty() || size_px == 0 {
+        self.draw_text_scaled(text, x, y, size_px, 1.0, luma, alpha, align);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_scaled(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        base_size_px: u8,
+        scale: f32,
+        luma: u8,
+        alpha: u8,
+        align: TextAlign,
+    ) {
+        if alpha == 0 || text.is_empty() || base_size_px == 0 || !scale.is_finite() || scale <= 0.0
+        {
             return;
         }
+        let (raster_px, blit_scale) = select_raster_bucket(base_size_px, scale);
         let start_x = match align {
             TextAlign::Left => x,
             TextAlign::Center => {
-                let (w, _) = self.measure_text(text, size_px);
-                x - w * 0.5
+                let (w, _) = self.measure_text(text, raster_px);
+                x - (w * blit_scale) * 0.5
             }
             TextAlign::Right => {
-                let (w, _) = self.measure_text(text, size_px);
-                x - w
+                let (w, _) = self.measure_text(text, raster_px);
+                x - (w * blit_scale)
             }
         };
-        let baseline_y = self.baseline_y(y, size_px);
+        let baseline_y = self.baseline_y_scaled(y, raster_px, blit_scale);
         let mut pen_x = start_x;
 
         for ch in text.chars() {
             if ch == '\r' || ch == '\n' {
+                continue;
+            }
+            if ch == ' ' || ch == '\u{00A0}' || ch == '\u{3000}' {
+                let (ttf_ref, data_ref) = match self.font {
+                    Some(ref f) => (Some(&f.ttf), Some(f.data.as_slice())),
+                    None => (None, None),
+                };
+                pen_x += char_advance(ttf_ref, data_ref, ch, raster_px) * blit_scale;
                 continue;
             }
             let entry = {
@@ -1008,24 +1045,25 @@ impl RenderBackend for SoftBackend {
                     Some(ref f) => (Some(&f.ttf), Some(f.data.as_slice())),
                     None => (None, None),
                 };
-                self.atlas.get_or_rasterize(ttf_ref, data_ref, ch, size_px)
+                self.atlas.get_or_rasterize(ttf_ref, data_ref, ch, raster_px)
             };
             if entry.w > 0 && entry.h > 0 {
-                let gx = pen_x + (entry.bearing_x as f32);
-                let gy = baseline_y - (entry.bearing_y as f32);
-                self.blit_glyph(
+                let gx = pen_x + (entry.bearing_x as f32) * blit_scale;
+                let gy = baseline_y - (entry.bearing_y as f32) * blit_scale;
+                self.blit_glyph_scaled(
                     entry.atlas_x,
                     entry.atlas_y,
                     entry.w,
                     entry.h,
                     gx,
                     gy,
+                    blit_scale,
                     alpha,
                     None,
                     luma,
                 );
             }
-            pen_x += entry.advance_x;
+            pen_x += entry.advance_x * blit_scale;
         }
     }
 
@@ -1043,20 +1081,53 @@ impl RenderBackend for SoftBackend {
         alpha: u8,
         align: TextAlign,
     ) {
-        if alpha == 0 || text.is_empty() || size_px == 0 {
+        self.draw_text_sweep_scaled(
+            text,
+            x,
+            y,
+            size_px,
+            1.0,
+            progress_01,
+            feather_px,
+            bright_luma,
+            dim_luma,
+            alpha,
+            align,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_sweep_scaled(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        base_size_px: u8,
+        scale: f32,
+        progress_01: f32,
+        feather_px: f32,
+        bright_luma: u8,
+        dim_luma: u8,
+        alpha: u8,
+        align: TextAlign,
+    ) {
+        if alpha == 0 || text.is_empty() || base_size_px == 0 || !scale.is_finite() || scale <= 0.0
+        {
             return;
         }
         let p = clamp01(progress_01);
         if bright_luma == dim_luma || p >= 1.0 {
-            self.draw_text(text, x, y, size_px, bright_luma, alpha, align);
+            self.draw_text_scaled(text, x, y, base_size_px, scale, bright_luma, alpha, align);
             return;
         }
         if p <= 0.0 {
-            self.draw_text(text, x, y, size_px, dim_luma, alpha, align);
+            self.draw_text_scaled(text, x, y, base_size_px, scale, dim_luma, alpha, align);
             return;
         }
 
-        let (line_w, _) = self.measure_text(text, size_px);
+        let (raster_px, blit_scale) = select_raster_bucket(base_size_px, scale);
+        let (raw_line_w, _) = self.measure_text(text, raster_px);
+        let line_w = raw_line_w * blit_scale;
         if line_w <= 0.0 {
             return;
         }
@@ -1074,11 +1145,19 @@ impl RenderBackend for SoftBackend {
             dim_luma: dim_luma as f32,
         };
 
-        let baseline_y = self.baseline_y(y, size_px);
+        let baseline_y = self.baseline_y_scaled(y, raster_px, blit_scale);
         let mut pen_x = line_left;
 
         for ch in text.chars() {
             if ch == '\r' || ch == '\n' {
+                continue;
+            }
+            if ch == ' ' || ch == '\u{00A0}' || ch == '\u{3000}' {
+                let (ttf_ref, data_ref) = match self.font {
+                    Some(ref f) => (Some(&f.ttf), Some(f.data.as_slice())),
+                    None => (None, None),
+                };
+                pen_x += char_advance(ttf_ref, data_ref, ch, raster_px) * blit_scale;
                 continue;
             }
             let entry = {
@@ -1086,24 +1165,25 @@ impl RenderBackend for SoftBackend {
                     Some(ref f) => (Some(&f.ttf), Some(f.data.as_slice())),
                     None => (None, None),
                 };
-                self.atlas.get_or_rasterize(ttf_ref, data_ref, ch, size_px)
+                self.atlas.get_or_rasterize(ttf_ref, data_ref, ch, raster_px)
             };
             if entry.w > 0 && entry.h > 0 {
-                let gx = pen_x + (entry.bearing_x as f32);
-                let gy = baseline_y - (entry.bearing_y as f32);
-                self.blit_glyph(
+                let gx = pen_x + (entry.bearing_x as f32) * blit_scale;
+                let gy = baseline_y - (entry.bearing_y as f32) * blit_scale;
+                self.blit_glyph_scaled(
                     entry.atlas_x,
                     entry.atlas_y,
                     entry.w,
                     entry.h,
                     gx,
                     gy,
+                    blit_scale,
                     alpha,
                     Some(sweep),
                     bright_luma,
                 );
             }
-            pen_x += entry.advance_x;
+            pen_x += entry.advance_x * blit_scale;
         }
     }
 
@@ -1225,6 +1305,32 @@ impl RenderBackend for SoftBackend {
 // ============================================================================
 // Analytical SDF & Scanline Area-Coverage Helpers
 // ============================================================================
+
+/// Canonical glyph rasterization buckets matching `Gc265Backend` and fitting cleanly inside
+/// `GlyphAtlas`'s `24×24` (`12, 16, 20`) and `48×48` (`28, 48`) cell tiers.
+const CANONICAL_RASTER_BUCKETS: [u8; 5] = [12, 16, 20, 28, 48];
+
+/// Select `(raster_px, blit_scale)` matching hardware `Gc265Backend` so smooth scale animations
+/// reuse cached glyphs without thrashing `GlyphAtlas`.
+#[inline]
+fn select_raster_bucket(base_size_px: u8, scale: f32) -> (u8, f32) {
+    let base = base_size_px.max(1);
+    if (scale - 1.0).abs() <= 0.005 && base <= 48 {
+        return (base, 1.0);
+    }
+    if (0.55..=1.50).contains(&scale) && base <= 48 {
+        return (base, scale);
+    }
+    let eff_px = (base as f32) * scale;
+    let mut raster_px = CANONICAL_RASTER_BUCKETS[CANONICAL_RASTER_BUCKETS.len() - 1];
+    for &bucket in &CANONICAL_RASTER_BUCKETS {
+        if eff_px <= (bucket as f32) * 1.25 {
+            raster_px = bucket;
+            break;
+        }
+    }
+    (raster_px, eff_px / (raster_px as f32))
+}
 
 #[inline]
 fn sanitize(v: f32) -> f32 {

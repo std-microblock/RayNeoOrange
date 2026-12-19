@@ -1296,8 +1296,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
     /// and emits only `12` words (`IMG_BASE_U/V/W`, `SRC_ORIGIN`, `RECT_DATA`, `FLUSH`) per
     /// same-sized glyph (3.8× smaller than per-glyph `encode_blit_tracked`, merging the whole
     /// string into a single [`StereoTrack`] tile rect).
-    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
-    #[inline(never)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn encode_a8_glyph_run_tracked(
         &mut self,
@@ -1310,14 +1309,58 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         blend: BlendMode,
         clip: Option<Rect>,
         reserve_words: usize,
+        stereo: Option<(&mut StereoTrack, i16)>,
+    ) -> Result<u16, GpuError> {
+        self.encode_a8_glyph_run_scaled_tracked(
+            target,
+            atlas_src,
+            glyphs,
+            dx_off,
+            dy_off,
+            1.0,
+            color_abgr,
+            blend,
+            clip,
+            reserve_words,
+            stereo,
+        )
+    }
+
+    /// High-speed batched uniformly scaled `A8` TrueType glyph-run encoder (`BiLinear` +
+    /// `ImageMode::Multiply`) with bit-exact [`StereoTrack`] horizontal patching.
+    ///
+    /// Maps each glyph's 1 px-padded source rect `(0..src_w, 0..src_h)` onto destination
+    /// `(dst_x + dx_off .. dst_x + dx_off + src_w * scale, dst_y + dy_off .. dst_y + dy_off + src_h * scale)`
+    /// using exact GC265 `BiLinear` deltas (`ux = 1 / (scale * src_w)`,
+    /// `u0 = (0.5 * (1/scale - 1) - tx / scale) / src_w`) without per-glyph `Matrix3::invert()`,
+    /// keeping the compact `12` words/glyph encoding and single merged [`StereoTrack`] tile rect.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_a8_glyph_run_scaled_tracked(
+        &mut self,
+        target: &SurfaceDesc,
+        atlas_src: &SourceDesc,
+        glyphs: &[A8GlyphQuad],
+        dx_off: f32,
+        dy_off: f32,
+        scale: f32,
+        color_abgr: u32,
+        blend: BlendMode,
+        clip: Option<Rect>,
+        reserve_words: usize,
         mut stereo: Option<(&mut StereoTrack, i16)>,
     ) -> Result<u16, GpuError> {
-        if glyphs.is_empty() {
+        if glyphs.is_empty() || !scale.is_finite() || scale <= 1e-4 {
             return Ok(0);
         }
         let Some(eff_bounds) = effective_clip_bounds(target.bounds(), clip) else {
             return Ok(0);
         };
+
+        let inv_scale = 1.0f32 / scale;
+        // Exact GC265 BiLinear center-bias: 0.5 * (inv_scale - 1.0) == 0.0 bit-exact at scale == 1.0.
+        let bias = 0.5f32 * inv_scale - 0.5f32;
 
         let src_premul = if !atlas_src.premultiplied && atlas_src.format.has_alpha() {
             1u32 << 24
@@ -1338,6 +1381,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         let mut prev_sh: u16 = 0;
         let mut prev_inv_sw: f32 = 0.0;
         let mut prev_inv_sh: f32 = 0.0;
+        let mut prev_ux: f32 = 0.0;
         let mut emitted: u16 = 0;
         let mut run_x0 = i32::MAX;
         let mut run_y0 = i32::MAX;
@@ -1355,7 +1399,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             let tx = g.dst_x + dx_off;
             let ty = g.dst_y + dy_off;
             let raw_y0 = floorf(ty) as i32;
-            let raw_y1 = ceilf(ty + (g.src_h as f32)) as i32;
+            let raw_y1 = ceilf(ty + (g.src_h as f32) * scale) as i32;
             let clip_y0 = raw_y0.max(eff_bounds.y);
             let clip_y1 = raw_y1.min(eff_bounds.bottom());
             if clip_y1 <= clip_y0 {
@@ -1363,7 +1407,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             }
 
             let raw_x0 = floorf(tx) as i32;
-            let raw_x1 = ceilf(tx + (g.src_w as f32)) as i32;
+            let raw_x1 = ceilf(tx + (g.src_w as f32) * scale) as i32;
             let clip_x0 = raw_x0.max(eff_bounds.x);
             let clip_x1 = raw_x1.min(eff_bounds.right());
             if clip_x1 <= clip_x0 {
@@ -1415,17 +1459,19 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
                 prev_sh = g.src_h;
                 prev_inv_sw = 1.0f32 / (g.src_w as f32);
                 prev_inv_sh = 1.0f32 / (g.src_h as f32);
-                self.push_states(state::IMG_DX_U, &[prev_inv_sw.to_bits(), zero_bits, zero_bits])?;
+                prev_ux = inv_scale * prev_inv_sw;
+                let vy = inv_scale * prev_inv_sh;
+                self.push_states(state::IMG_DX_U, &[prev_ux.to_bits(), zero_bits, zero_bits])?;
                 self.push_state(state::IMG_DELTA_EN, 1)?;
-                self.push_states(state::IMG_DY_U, &[zero_bits, prev_inv_sh.to_bits(), zero_bits])?;
+                self.push_states(state::IMG_DY_U, &[zero_bits, vy.to_bits(), zero_bits])?;
                 self.push_state(
                     state::SRC_SIZE,
                     ((g.src_h as u32) << 16) | (g.src_w as u32),
                 )?;
             }
 
-            let u0 = -tx * prev_inv_sw;
-            let v0 = -ty * prev_inv_sh;
+            let u0 = (bias - tx * inv_scale) * prev_inv_sw;
+            let v0 = (bias - ty * inv_scale) * prev_inv_sh;
             let u0_word = self.len + 1;
             self.push_states(state::IMG_BASE_U, &[u0.to_bits(), v0.to_bits(), one_bits])?;
             self.push_state(
@@ -1446,7 +1492,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
                     && nx0 >= eff_bounds.x
                     && nx1 <= eff_bounds.right()
                 {
-                    track.push_float_add(u0_word, -(dx as f32) * prev_inv_sw);
+                    track.push_float_add(u0_word, -(dx as f32) * prev_ux);
                     track.push_packed_x(rect_word, dx);
                 } else {
                     track.invalidate();

@@ -927,7 +927,21 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         luma: u8,
         alpha: u8,
     ) -> Result<u16, GpuError> {
-        if glyphs.is_empty() {
+        self.draw_a8_glyph_run_scaled(atlas_src, glyphs, 1.0, luma, alpha)
+    }
+
+    /// High-speed batched uniformly scaled `A8` TrueType glyph-run draw (`BiLinear` +
+    /// `ImageMode::Multiply` + `BlendMode::SrcOver`), sharing invariant GPU state across all
+    /// glyphs in the slice and preserving bit-exact `StereoTrack` Left->Right replay.
+    pub fn draw_a8_glyph_run_scaled(
+        &mut self,
+        atlas_src: &SourceDesc,
+        glyphs: &[A8GlyphQuad],
+        scale: f32,
+        luma: u8,
+        alpha: u8,
+    ) -> Result<u16, GpuError> {
+        if glyphs.is_empty() || !scale.is_finite() || scale <= 1e-4 {
             return Ok(0);
         }
         let color = Rgba8::from_gray_alpha(luma, alpha).to_abgr32();
@@ -936,12 +950,13 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         let dx_off = self.dx;
         let dy_off = self.dy;
         let stereo = Self::stereo_pair_for(&mut self.stereo, self.dx);
-        let emitted = self.cmd_buf.encode_a8_glyph_run_tracked(
+        let emitted = self.cmd_buf.encode_a8_glyph_run_scaled_tracked(
             &target,
             atlas_src,
             glyphs,
             dx_off,
             dy_off,
+            scale,
             color,
             BlendMode::SrcOver,
             clip,

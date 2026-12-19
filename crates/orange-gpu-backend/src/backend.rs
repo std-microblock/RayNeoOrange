@@ -4,7 +4,7 @@
 //! streaming TrueType `A8` atlases, and pre-baked `L8` radial dimming / edge fade overlays
 //! directly onto [`orange_gpu::Gpu25DRecorder`] with zero heap allocation.
 
-use orange_font::{FontData, GlyphAtlas, TtfFont, fallback_line_height, measure_line};
+use orange_font::{FontData, GlyphAtlas, TtfFont, char_advance, fallback_line_height, measure_line};
 use orange_gpu::fpu::{ceilf, fabsf, floorf, roundf};
 use orange_gpu::{
     A8GlyphQuad, BlendMode, FillRule, FilterMode, GPU_CMD_WORDS, GPU_GRAD_SLOTS, Gpu25DRecorder,
@@ -267,49 +267,61 @@ impl<
         self.rec.set_offset(self.base_dx + stereo_dx, self.base_dy);
     }
 
-    /// Compute the typographic baseline Y coordinate corresponding to vertical-center anchor `y`.
+    /// Compute the typographic baseline Y coordinate corresponding to vertical-center anchor `y`
+    /// for glyphs rasterized at `raster_px` and scaled by `blit_scale`.
     ///
     /// Across `orange-ui`, `orange-shell`, and `orange-app-hub`, `draw_text` anchors `y` at the
     /// optical vertical center of the line box (matching `textBaseline = "middle"`).
     #[inline]
-    fn baseline_y(&self, y: f32, size_px: u8) -> f32 {
-        let sz = size_px.max(1) as f32;
+    fn baseline_y_scaled(&self, y: f32, raster_px: u8, blit_scale: f32) -> f32 {
+        let sz = raster_px.max(1) as f32;
         if let Some(f) = self.font
             && self.font_data.is_some()
         {
-            let scale = f.scale_for_px(sz);
+            let scale = f.scale_for_px(sz * blit_scale);
             let ascent = (f.ascent as f32) * scale;
             let descent = (f.descent as f32) * scale;
             y + (ascent + descent) * 0.5
         } else {
-            y + fallback_line_height(size_px.max(1)) * 0.35
+            y + fallback_line_height(raster_px.max(1)) * 0.35 * blit_scale
         }
     }
 
-    /// Flush a stack-buffered batch of 1 px-padded `A8` glyphs in a single hardware run.
+    /// Flush a stack-buffered batch of 1 px-padded `A8` glyphs in a single hardware run,
+    /// taking the 1:1 `draw_a8_glyph_run` fast path when `blit_scale == 1.0` and the batched
+    /// uniformly scaled `draw_a8_glyph_run_scaled` path otherwise (12 words/glyph, zero
+    /// `Matrix3::invert()`, full `StereoTrack` Left->Right replay).
     #[inline]
-    fn flush_glyph_batch(
+    fn flush_glyph_batch_scaled(
         &mut self,
         atlas_src: &SourceDesc,
         batch: &[A8GlyphQuad],
+        blit_scale: f32,
         luma: u8,
         alpha: u8,
     ) {
         if batch.is_empty() {
             return;
         }
-        let res = self.rec.draw_a8_glyph_run(atlas_src, batch, luma, alpha).map(|_| ());
+        let res = if fabsf(blit_scale - 1.0) <= 1e-4 {
+            self.rec.draw_a8_glyph_run(atlas_src, batch, luma, alpha).map(|_| ())
+        } else {
+            self.rec
+                .draw_a8_glyph_run_scaled(atlas_src, batch, blit_scale, luma, alpha)
+                .map(|_| ())
+        };
         self.absorb(res);
     }
 
-    /// Blit a single 1 px-padded cached `A8` glyph constrained to stereo-co-moving target-space
-    /// horizontal strip `[sx0, sx1)`, intersected with the backend's screen-fixed clip rectangle.
+    /// Blit a single 1 px-padded cached `A8` glyph (optionally scaled by `blit_scale`) constrained
+    /// to stereo-co-moving target-space horizontal strip `[sx0, sx1)`, intersected with the
+    /// backend's screen-fixed clip rectangle.
     ///
     /// Never mutates `self.rec.clip`, guaranteeing zero scissor corruption and full `StereoTrack`
     /// Left->Right replay compatibility!
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn blit_glyph_strip(
+    fn blit_glyph_strip_scaled(
         &mut self,
         atlas_src: &SourceDesc,
         atlas_x: u16,
@@ -318,6 +330,7 @@ impl<
         h: u8,
         gx: f32,
         gy: f32,
+        blit_scale: f32,
         sx0: i32,
         sx1: i32,
         luma: u8,
@@ -332,7 +345,11 @@ impl<
             (w as i32) + 2,
             (h as i32) + 2,
         );
-        let mat = Matrix3::translate(gx - 1.0, gy - 1.0);
+        let mat = Matrix3::from_rows([
+            [blit_scale, 0.0, gx - blit_scale],
+            [0.0, blit_scale, gy - blit_scale],
+            [0.0, 0.0, 1.0],
+        ]);
         let res = self.rec.blit_25d_padded(
             atlas_src,
             src_rect,
@@ -636,21 +653,38 @@ impl<
         alpha: u8,
         align: TextAlign,
     ) {
-        if alpha == 0 || text.is_empty() || size_px == 0 {
+        self.draw_text_scaled(text, x, y, size_px, 1.0, luma, alpha, align);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_scaled(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        base_size_px: u8,
+        scale: f32,
+        luma: u8,
+        alpha: u8,
+        align: TextAlign,
+    ) {
+        if alpha == 0 || text.is_empty() || base_size_px == 0 || !scale.is_finite() || scale <= 0.0
+        {
             return;
         }
+        let (raster_px, blit_scale) = select_raster_bucket(base_size_px, scale);
         let start_x = match align {
             TextAlign::Left => x,
             TextAlign::Center => {
-                let (w, _) = self.measure_text(text, size_px);
-                x - w * 0.5
+                let (w, _) = self.measure_text(text, raster_px);
+                x - (w * blit_scale) * 0.5
             }
             TextAlign::Right => {
-                let (w, _) = self.measure_text(text, size_px);
-                x - w
+                let (w, _) = self.measure_text(text, raster_px);
+                x - (w * blit_scale)
             }
         };
-        let baseline_y = self.baseline_y(y, size_px);
+        let baseline_y = self.baseline_y_scaled(y, raster_px, blit_scale);
         let atlas_src = self.atlas_source_desc();
         let mut pen_x = start_x;
         let mut batch = [A8GlyphQuad {
@@ -667,30 +701,50 @@ impl<
             if ch == '\r' || ch == '\n' {
                 continue;
             }
-            let entry =
-                self.atlas
-                    .get_or_rasterize_font(self.font_id, self.font, self.font_data, ch, size_px);
+            if ch == ' ' || ch == '\u{00A0}' || ch == '\u{3000}' {
+                pen_x += char_advance(self.font, self.font_data, ch, raster_px) * blit_scale;
+                continue;
+            }
+            let entry = self.atlas.get_or_rasterize_font(
+                self.font_id,
+                self.font,
+                self.font_data,
+                ch,
+                raster_px,
+            );
             if entry.w > 0 && entry.h > 0 && entry.atlas_x > 0 && entry.atlas_y > 0 {
-                let gx = pen_x + (entry.bearing_x as f32);
-                let gy = baseline_y - (entry.bearing_y as f32);
+                let gx = pen_x + (entry.bearing_x as f32) * blit_scale;
+                let gy = baseline_y - (entry.bearing_y as f32) * blit_scale;
                 batch[batch_len] = A8GlyphQuad {
                     src_x: entry.atlas_x - 1,
                     src_y: entry.atlas_y - 1,
                     src_w: (entry.w as u16) + 2,
                     src_h: (entry.h as u16) + 2,
-                    dst_x: gx - 1.0,
-                    dst_y: gy - 1.0,
+                    dst_x: gx - blit_scale,
+                    dst_y: gy - blit_scale,
                 };
                 batch_len += 1;
                 if batch_len == batch.len() {
-                    self.flush_glyph_batch(&atlas_src, &batch[..batch_len], luma, alpha);
+                    self.flush_glyph_batch_scaled(
+                        &atlas_src,
+                        &batch[..batch_len],
+                        blit_scale,
+                        luma,
+                        alpha,
+                    );
                     batch_len = 0;
                 }
             }
-            pen_x += entry.advance_x;
+            pen_x += entry.advance_x * blit_scale;
         }
         if batch_len > 0 {
-            self.flush_glyph_batch(&atlas_src, &batch[..batch_len], luma, alpha);
+            self.flush_glyph_batch_scaled(
+                &atlas_src,
+                &batch[..batch_len],
+                blit_scale,
+                luma,
+                alpha,
+            );
         }
     }
 
@@ -708,20 +762,53 @@ impl<
         alpha: u8,
         align: TextAlign,
     ) {
-        if alpha == 0 || text.is_empty() || size_px == 0 {
+        self.draw_text_sweep_scaled(
+            text,
+            x,
+            y,
+            size_px,
+            1.0,
+            progress_01,
+            feather_px,
+            bright_luma,
+            dim_luma,
+            alpha,
+            align,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_sweep_scaled(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        base_size_px: u8,
+        scale: f32,
+        progress_01: f32,
+        feather_px: f32,
+        bright_luma: u8,
+        dim_luma: u8,
+        alpha: u8,
+        align: TextAlign,
+    ) {
+        if alpha == 0 || text.is_empty() || base_size_px == 0 || !scale.is_finite() || scale <= 0.0
+        {
             return;
         }
         let p = clamp01(progress_01);
         if bright_luma == dim_luma || p >= 1.0 {
-            self.draw_text(text, x, y, size_px, bright_luma, alpha, align);
+            self.draw_text_scaled(text, x, y, base_size_px, scale, bright_luma, alpha, align);
             return;
         }
         if p <= 0.0 {
-            self.draw_text(text, x, y, size_px, dim_luma, alpha, align);
+            self.draw_text_scaled(text, x, y, base_size_px, scale, dim_luma, alpha, align);
             return;
         }
 
-        let (line_w, _) = self.measure_text(text, size_px);
+        let (raster_px, blit_scale) = select_raster_bucket(base_size_px, scale);
+        let (raw_line_w, _) = self.measure_text(text, raster_px);
+        let line_w = raw_line_w * blit_scale;
         if line_w <= 0.0 {
             return;
         }
@@ -741,15 +828,33 @@ impl<
 
         // Fast whole-line paths when the sweep edge lies completely outside the text bounds.
         if sweep_x - half_f >= line_left + line_w {
-            self.draw_text(text, line_left, y, size_px, bright_luma, alpha, TextAlign::Left);
+            self.draw_text_scaled(
+                text,
+                line_left,
+                y,
+                base_size_px,
+                scale,
+                bright_luma,
+                alpha,
+                TextAlign::Left,
+            );
             return;
         }
         if sweep_x + half_f <= line_left {
-            self.draw_text(text, line_left, y, size_px, dim_luma, alpha, TextAlign::Left);
+            self.draw_text_scaled(
+                text,
+                line_left,
+                y,
+                base_size_px,
+                scale,
+                dim_luma,
+                alpha,
+                TextAlign::Left,
+            );
             return;
         }
 
-        let baseline_y = self.baseline_y(y, size_px);
+        let baseline_y = self.baseline_y_scaled(y, raster_px, blit_scale);
         let atlas_src = self.atlas_source_desc();
         let cur_dx = self.rec.offset().0;
         let feather_lo_target = sweep_x - half_f + cur_dx;
@@ -771,14 +876,23 @@ impl<
             if ch == '\r' || ch == '\n' {
                 continue;
             }
-            let entry =
-                self.atlas
-                    .get_or_rasterize_font(self.font_id, self.font, self.font_data, ch, size_px);
+            if ch == ' ' || ch == '\u{00A0}' || ch == '\u{3000}' {
+                pen_x += char_advance(self.font, self.font_data, ch, raster_px) * blit_scale;
+                continue;
+            }
+            let entry = self.atlas.get_or_rasterize_font(
+                self.font_id,
+                self.font,
+                self.font_data,
+                ch,
+                raster_px,
+            );
             if entry.w > 0 && entry.h > 0 && entry.atlas_x > 0 && entry.atlas_y > 0 {
-                let gx = pen_x + (entry.bearing_x as f32);
-                let gy = baseline_y - (entry.bearing_y as f32);
-                let gx0 = gx - 1.0;
-                let gx1 = gx + (entry.w as f32) + 1.0;
+                let gx = pen_x + (entry.bearing_x as f32) * blit_scale;
+                let gy = baseline_y - (entry.bearing_y as f32) * blit_scale;
+                let gx0 = gx - blit_scale;
+                let padded_w_scaled = ((entry.w as f32) + 2.0) * blit_scale;
+                let gx1 = gx0 + padded_w_scaled;
 
                 if gx1 <= sweep_x - half_f || gx0 >= sweep_x + half_f {
                     let glyph_luma = if gx1 <= sweep_x - half_f {
@@ -787,7 +901,13 @@ impl<
                         dim_luma
                     };
                     if run_len > 0 && (run_luma != glyph_luma || run_len == run_batch.len()) {
-                        self.flush_glyph_batch(&atlas_src, &run_batch[..run_len], run_luma, alpha);
+                        self.flush_glyph_batch_scaled(
+                            &atlas_src,
+                            &run_batch[..run_len],
+                            blit_scale,
+                            run_luma,
+                            alpha,
+                        );
                         run_len = 0;
                     }
                     run_luma = glyph_luma;
@@ -797,25 +917,32 @@ impl<
                         src_w: (entry.w as u16) + 2,
                         src_h: (entry.h as u16) + 2,
                         dst_x: gx0,
-                        dst_y: gy - 1.0,
+                        dst_y: gy - blit_scale,
                     };
                     run_len += 1;
                 } else {
                     if run_len > 0 {
-                        self.flush_glyph_batch(&atlas_src, &run_batch[..run_len], run_luma, alpha);
+                        self.flush_glyph_batch_scaled(
+                            &atlas_src,
+                            &run_batch[..run_len],
+                            blit_scale,
+                            run_luma,
+                            alpha,
+                        );
                         run_len = 0;
                     }
 
                     // Straddling glyph: partition its target-space horizontal span into exact
                     // contiguous disjoint integer strips `[ix_min, ix_max)` with zero 1px seam
                     // or double-drawn pixel, without mutating `self.rec.clip`!
-                    let ix_min = floorf(gx0 + cur_dx) as i32;
-                    let ix_max = ceilf(gx1 + cur_dx) as i32;
+                    let tx_padded = gx0 + cur_dx;
+                    let ix_min = floorf(tx_padded) as i32;
+                    let ix_max = ceilf(tx_padded + padded_w_scaled) as i32;
 
                     if feather <= 1.0 {
                         let split = (roundf(sweep_x + cur_dx) as i32).clamp(ix_min, ix_max);
                         if split > ix_min {
-                            self.blit_glyph_strip(
+                            self.blit_glyph_strip_scaled(
                                 &atlas_src,
                                 entry.atlas_x,
                                 entry.atlas_y,
@@ -823,6 +950,7 @@ impl<
                                 entry.h,
                                 gx,
                                 gy,
+                                blit_scale,
                                 ix_min,
                                 split,
                                 bright_luma,
@@ -830,7 +958,7 @@ impl<
                             );
                         }
                         if ix_max > split {
-                            self.blit_glyph_strip(
+                            self.blit_glyph_strip_scaled(
                                 &atlas_src,
                                 entry.atlas_x,
                                 entry.atlas_y,
@@ -838,6 +966,7 @@ impl<
                                 entry.h,
                                 gx,
                                 gy,
+                                blit_scale,
                                 split,
                                 ix_max,
                                 dim_luma,
@@ -850,7 +979,7 @@ impl<
 
                         // 1. Pure bright left portion `[ix_min, c_lo)`
                         if c_lo > ix_min {
-                            self.blit_glyph_strip(
+                            self.blit_glyph_strip_scaled(
                                 &atlas_src,
                                 entry.atlas_x,
                                 entry.atlas_y,
@@ -858,6 +987,7 @@ impl<
                                 entry.h,
                                 gx,
                                 gy,
+                                blit_scale,
                                 ix_min,
                                 c_lo,
                                 bright_luma,
@@ -880,7 +1010,7 @@ impl<
                                 let t = clamp01((mid_logical - (sweep_x - half_f)) * inv_feather);
                                 let smooth = t * t * (3.0 - 2.0 * t);
                                 let slice_luma = lerp_u8(bright_luma, dim_luma, smooth);
-                                self.blit_glyph_strip(
+                                self.blit_glyph_strip_scaled(
                                     &atlas_src,
                                     entry.atlas_x,
                                     entry.atlas_y,
@@ -888,6 +1018,7 @@ impl<
                                     entry.h,
                                     gx,
                                     gy,
+                                    blit_scale,
                                     sx0,
                                     sx1,
                                     slice_luma,
@@ -898,7 +1029,7 @@ impl<
 
                         // 3. Pure dim right portion `[c_hi, ix_max)`
                         if ix_max > c_hi {
-                            self.blit_glyph_strip(
+                            self.blit_glyph_strip_scaled(
                                 &atlas_src,
                                 entry.atlas_x,
                                 entry.atlas_y,
@@ -906,6 +1037,7 @@ impl<
                                 entry.h,
                                 gx,
                                 gy,
+                                blit_scale,
                                 c_hi,
                                 ix_max,
                                 dim_luma,
@@ -915,10 +1047,16 @@ impl<
                     }
                 }
             }
-            pen_x += entry.advance_x;
+            pen_x += entry.advance_x * blit_scale;
         }
         if run_len > 0 {
-            self.flush_glyph_batch(&atlas_src, &run_batch[..run_len], run_luma, alpha);
+            self.flush_glyph_batch_scaled(
+                &atlas_src,
+                &run_batch[..run_len],
+                blit_scale,
+                run_luma,
+                alpha,
+            );
         }
     }
 
@@ -1094,6 +1232,33 @@ impl<
         self.rec.set_clip(saved_clip);
         self.rec.set_offset(saved_dx, saved_dy);
     }
+}
+
+/// Canonical glyph rasterization buckets fitting cleanly inside `GlyphAtlas`'s
+/// `24×24` (`12, 16, 20`) and `48×48` (`28, 48`) cell tiers.
+const CANONICAL_RASTER_BUCKETS: [u8; 5] = [12, 16, 20, 28, 48];
+
+/// Select `(raster_px, blit_scale)` so smooth scale animations reuse cached glyphs without
+/// thrashing `GlyphAtlas`, while keeping resting `1.0×` text pixel-exact and preventing
+/// blurry `> 1.5×` upscaling on extreme zooms.
+#[inline]
+pub(crate) fn select_raster_bucket(base_size_px: u8, scale: f32) -> (u8, f32) {
+    let base = base_size_px.max(1);
+    if fabsf(scale - 1.0) <= 0.005 && base <= 48 {
+        return (base, 1.0);
+    }
+    if (0.55..=1.50).contains(&scale) && base <= 48 {
+        return (base, scale);
+    }
+    let eff_px = (base as f32) * scale;
+    let mut raster_px = CANONICAL_RASTER_BUCKETS[CANONICAL_RASTER_BUCKETS.len() - 1];
+    for &bucket in &CANONICAL_RASTER_BUCKETS {
+        if eff_px <= (bucket as f32) * 1.25 {
+            raster_px = bucket;
+            break;
+        }
+    }
+    (raster_px, eff_px / (raster_px as f32))
 }
 
 #[inline]

@@ -33,8 +33,10 @@ pub const GPU_L8_STRIDE: usize = 576;
 pub const GPU_L8_BYTES: usize = GPU_L8_STRIDE * GPU_VIEWPORT_H;
 /// Hardware tessellation scratch buffer size in bytes for `540 × 220` (`28,672 + 1,024 = 29,696` B).
 pub const GPU_TESS_BYTES: usize = 29_696;
-/// Primary GPU command buffer capacity in 32-bit words (`8192` words = 32 KiB = 4096 QWORDs).
-pub const GPU_CMD_WORDS: usize = 8192;
+/// Primary GPU command buffer capacity in 32-bit words (`12288` words = 48 KiB = 6144 QWORDs).
+/// Comfortably accommodates worst-case triple-overlay transitions (3D Nav + Quick Panel + Charge
+/// Ring + cross-fade) with >3,000 words of headroom.
+pub const GPU_CMD_WORDS: usize = 12288;
 /// Number of `256 × 1` `L8` linear gradient ramp slots available per command submission.
 pub const GPU_GRAD_SLOTS: usize = 8;
 
