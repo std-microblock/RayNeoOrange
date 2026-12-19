@@ -21,7 +21,8 @@ use orange_ui::{
 };
 
 use crate::format::{
-    format_dist_zh, format_eta_line, format_instruction, format_lite_line, maneuver_icon,
+    format_battery_pct, format_corner_clock, format_dist_zh, format_eta_line, format_instruction,
+    format_lite_line, glasses_battery_pct, maneuver_icon,
 };
 use crate::proj::{
     Camera3D, FOG_END_M, ProjectedBox, sort_boxes_back_to_front, transform_ego_xz,
@@ -36,14 +37,14 @@ const MAX_DECIMATED_ROUTE_VERTS: usize = 11;
 /// Maximum depth-sorted outer ribbon strips emitted (`far -> mid -> near`).
 const MAX_ROUTE_OUTER_STRIPS: usize = 3;
 
-/// Maximum depth-sorted core spine strips emitted (`far-mid -> near`).
+/// Maximum depth-sorted core spine strips emitted (`far -> near`).
 const MAX_ROUTE_CORE_STRIPS: usize = 2;
 
 /// Target maximum world span (meters) before adding an intermediate route depth breakpoint.
 const ROUTE_SUBDIV_SPAN_M: f32 = 15.0;
 
 /// Maximum extruded 3D buildings rendered per eye (nearest in frustum, painter-sorted back-to-front).
-const MAX_RENDERED_BUILDINGS: usize = 10;
+const MAX_RENDERED_BUILDINGS: usize = 12;
 
 /// Maximum non-overlapping POI callouts rendered simultaneously on the `540 × 220` waveguide.
 const MAX_RENDERED_POIS: usize = 3;
@@ -281,7 +282,12 @@ pub fn render_immersive_3d<B: RenderBackend>(
         );
     }
 
-    // 8. Top Focal Turn Guidance on `depth::ELEVATED` (glides subtly up during 3D -> Lite morph).
+    // 8. Quiet top-corner clock & battery whispers on `depth::CHROME` (drawn AFTER edge fade,
+    // fading out smoothly when morphing to Lite or if the centered turn header is wide).
+    let header_w = measure_top_focal_turn_header_width(painter, summary);
+    draw_corner_status_whispers(painter, sys, header_w, m);
+
+    // 9. Top Focal Turn Guidance on `depth::ELEVATED` (glides subtly up during 3D -> Lite morph).
     let header_dy = -14.0 * smoothstep(0.0, 0.75, m);
     let header_props = VisualProps::IDENTITY
         .with_depth(depth::ELEVATED)
@@ -291,7 +297,7 @@ pub fn render_immersive_3d<B: RenderBackend>(
         draw_top_focal_turn_header(p, summary);
     });
 
-    // 9. Bottom ETA line on `depth::SURFACE` (`"18:50 到达 · 1.4公里 · 3分钟"`).
+    // 10. Bottom ETA line on `depth::SURFACE` (`"18:50 到达 · 1.4公里 · 3分钟"`).
     let eta_props = VisualProps::IDENTITY
         .with_depth(depth::SURFACE)
         .with_opacity(imm_alpha);
@@ -437,22 +443,24 @@ fn draw_3d_buildings<B: RenderBackend>(
         let c = &pb.corners;
         let walls = classify_visible_walls(&pb.wall_visible);
         let edge_w_scale = clamp(32.0 / pb.center_z_cam.max(12.0), 0.72, 1.25);
+        let prox = clamp01(1.0 - (pb.center_z_cam - 22.0) / 52.0);
 
         painter.with_abs_depth(d_px, |p| {
-            // --- Tier 3: Distant atmospheric skyline (`z > 55m` or rank >= 6) ---
+            // --- Tier 2: Distant atmospheric skyline (`rank >= 6` or `z > 68m`) ---
             // Single 6-vertex extruded prism silhouette (60w, atmospheric perspective!).
-            if pb.center_z_cam > 55.0 || rank_from_front >= 6 {
-                let sil_alpha = luma::scale_alpha(92, fog);
+            if pb.center_z_cam > 68.0 || rank_from_front >= 6 {
+                let sil_alpha = luma::scale_alpha(122, fog);
+                let sil_luma = luma::lerp_luma(32, 44, prox);
                 match walls {
                     VisibleWalls::Two(a, b) => {
                         let d = (b + 1) & 3;
                         if pb.roof_visible {
                             let back = (d + 1) & 3;
                             let hull = [c[a], c[b], c[d], c[d + 4], c[back + 4], c[a + 4]];
-                            p.fill_poly(&hull, 40, sil_alpha);
+                            p.fill_poly(&hull, sil_luma, sil_alpha);
                         } else {
                             let body = [c[a], c[b], c[d], c[d + 4], c[b + 4], c[a + 4]];
-                            p.fill_poly(&body, 36, sil_alpha);
+                            p.fill_poly(&body, sil_luma.saturating_sub(4), sil_alpha);
                         }
                     }
                     VisibleWalls::One(a) => {
@@ -461,112 +469,151 @@ fn draw_3d_buildings<B: RenderBackend>(
                             let c2 = (b + 1) & 3;
                             let c3 = (c2 + 1) & 3;
                             let hull = [c[a], c[b], c[b + 4], c[c2 + 4], c[c3 + 4], c[a + 4]];
-                            p.fill_poly(&hull, 40, sil_alpha);
+                            p.fill_poly(&hull, sil_luma, sil_alpha);
                         } else {
                             let quad = [c[a], c[b], c[b + 4], c[a + 4]];
-                            p.fill_poly(&quad, 36, sil_alpha);
+                            p.fill_poly(&quad, sil_luma.saturating_sub(4), sil_alpha);
                         }
                     }
                     VisibleWalls::None => {
                         if pb.roof_visible {
                             let roof = [c[4], c[5], c[6], c[7]];
-                            p.fill_poly(&roof, 44, sil_alpha);
+                            p.fill_poly(&roof, 34, sil_alpha);
                         }
                     }
                 }
                 return;
             }
 
-            // --- Tier 0: Hero foreground pair (`rank < 2 && z <= 46m`) ---
-            // Individually shaded walls + luminous roof + crisp front roof rim + vertical front corner.
-            let is_hero = rank_from_front < 2 && pb.center_z_cam <= 46.0;
-            // --- Tier 1: Crisp mid street canyon pair (`rank < 4 && z <= 55m`) ---
-            // Unified extruded body + luminous roof + crisp front roof rim.
-            let has_roof_rim = is_hero || (rank_from_front < 4 && pb.center_z_cam <= 55.0);
+            // --- Tier 0 (`rank < 2`) & Tier 1 (`2 <= rank < 6`): Crisp 3D Architectural Volumes ---
+            // Near/mid canyon buildings (`rank < 4`) get individually shaded two-tone walls (side
+            // wall darker `32..=48`, front wall brighter `52..=76`); mid-far buildings (`rank 4..6`)
+            // use a lean depth-graded wall body, and ALL `rank < 6` get darker recessed roofs
+            // (`24..=38`) + crisp `luma::BRIGHT` front roof rims!
+            let is_hero = rank_from_front < 2 && pb.center_z_cam <= 50.0;
+            let split_walls = rank_from_front < 4 && pb.center_z_cam <= 58.0;
+            let wall_prox_gain = lerp(0.84, 1.0, prox);
 
-            if is_hero {
-                for i in 0..4 {
-                    if !pb.wall_visible[i] {
-                        continue;
+            if split_walls {
+                match walls {
+                    VisibleWalls::Two(a, b) => {
+                        let a_is_front = pb.wall_shade[a] >= pb.wall_shade[b];
+                        for (wall_idx, is_front) in [(a, a_is_front), (b, !a_is_front)] {
+                            let j = (wall_idx + 1) & 3;
+                            let quad = [c[wall_idx], c[j], c[j + 4], c[wall_idx + 4]];
+                            let shade = pb.wall_shade[wall_idx];
+                            let (fill_luma, base_alpha) = if is_front {
+                                (
+                                    luma::lerp_luma(52, 76, prox * 0.65 + shade * 0.35),
+                                    210u8,
+                                )
+                            } else {
+                                (
+                                    luma::lerp_luma(32, 48, prox * 0.55 + shade * 0.45),
+                                    192u8,
+                                )
+                            };
+                            let fill_alpha = luma::scale_alpha(base_alpha, fog * wall_prox_gain);
+                            p.fill_poly(&quad, fill_luma, fill_alpha);
+                        }
                     }
-                    let j = (i + 1) & 3;
-                    let quad = [c[i], c[j], c[j + 4], c[i + 4]];
-                    let shade = pb.wall_shade[i];
-                    let fill_luma = luma::lerp_luma(24, 50, shade);
-                    let fill_alpha = luma::scale_alpha(100, fog * lerp(0.75, 1.0, shade));
-                    p.fill_poly(&quad, fill_luma, fill_alpha);
+                    VisibleWalls::One(a) => {
+                        let b = (a + 1) & 3;
+                        let quad = [c[a], c[b], c[b + 4], c[a + 4]];
+                        let shade = pb.wall_shade[a];
+                        let (fill_luma, base_alpha) = if shade >= 0.50 {
+                            (
+                                luma::lerp_luma(52, 76, prox * 0.65 + shade * 0.35),
+                                206u8,
+                            )
+                        } else {
+                            (
+                                luma::lerp_luma(32, 48, prox * 0.55 + shade * 0.45),
+                                190u8,
+                            )
+                        };
+                        let fill_alpha = luma::scale_alpha(base_alpha, fog * wall_prox_gain);
+                        p.fill_poly(&quad, fill_luma, fill_alpha);
+                    }
+                    VisibleWalls::None => {}
                 }
             } else {
-                // Tier 1 & Tier 2: unified translucent wall prism body (1 fill_poly instead of 2).
+                // Mid-far (`rank 4..6`): unified depth-graded wall prism (`60w`, zero round caps).
                 match walls {
                     VisibleWalls::Two(a, b) => {
                         let d = (b + 1) & 3;
                         let body = [c[a], c[b], c[d], c[d + 4], c[b + 4], c[a + 4]];
                         let avg_shade = 0.5 * (pb.wall_shade[a] + pb.wall_shade[b]);
-                        let fill_luma = luma::lerp_luma(26, 44, avg_shade);
-                        let fill_alpha = luma::scale_alpha(94, fog);
+                        let fill_luma = luma::lerp_luma(38, 60, prox * 0.55 + avg_shade * 0.45);
+                        let fill_alpha = luma::scale_alpha(182, fog * wall_prox_gain);
                         p.fill_poly(&body, fill_luma, fill_alpha);
                     }
                     VisibleWalls::One(a) => {
                         let b = (a + 1) & 3;
                         let quad = [c[a], c[b], c[b + 4], c[a + 4]];
                         let shade = pb.wall_shade[a];
-                        let fill_luma = luma::lerp_luma(26, 46, shade);
-                        let fill_alpha = luma::scale_alpha(96, fog);
+                        let fill_luma = luma::lerp_luma(40, 62, prox * 0.55 + shade * 0.45);
+                        let fill_alpha = luma::scale_alpha(186, fog * wall_prox_gain);
                         p.fill_poly(&quad, fill_luma, fill_alpha);
                     }
                     VisibleWalls::None => {}
                 }
             }
 
-            // Luminous roof cap face
+            // Darker recessed roof cap (`24..=38`) so bright front roof rim & lighter front walls pop!
             if pb.roof_visible {
                 let roof = [c[4], c[5], c[6], c[7]];
-                let roof_luma = if is_hero { 58 } else { 54 };
-                let roof_alpha = luma::scale_alpha(116, fog);
+                let roof_luma = luma::lerp_luma(24, 38, prox);
+                let roof_alpha = luma::scale_alpha(188, fog * wall_prox_gain);
                 p.fill_poly(&roof, roof_luma, roof_alpha);
             }
 
-            // Crisp architectural front roof rim highlight (flat mitered strip, zero round caps!)
-            if has_roof_rim {
-                let rim_alpha = luma::scale_alpha(if is_hero { 236 } else { 222 }, fog);
-                let rim_half_w = 0.65 * edge_w_scale;
-                match walls {
-                    VisibleWalls::Two(a, b) => {
-                        let d = (b + 1) & 3;
-                        let rim_pts = [c[a + 4], c[b + 4], c[d + 4]];
-                        fill_mitered_strip_const_w(p, &rim_pts, rim_half_w, luma::TEXT, rim_alpha);
+            // Crisp architectural front-rim roof highlight (`luma::BRIGHT`, alpha scaled by proximity,
+            // flat mitered strip — zero `round_caps = true`!).
+            let rank_fade = 1.0 - (rank_from_front as f32) * 0.085;
+            let rim_base_alpha = clamp(
+                libm::roundf(lerp(138.0, 246.0, prox * 0.60 + rank_fade * 0.40)),
+                118.0,
+                248.0,
+            ) as u8;
+            let rim_alpha = luma::scale_alpha(rim_base_alpha, fog);
+            let rim_half_w = clamp(0.68 * edge_w_scale, 0.48, 0.88);
 
-                        // Hero foreground buildings get 1 crisp vertical front-corner highlight!
-                        if is_hero {
-                            let corner_alpha = luma::scale_alpha(202, fog);
-                            p.stroke_line(
-                                c[b].0,
-                                c[b].1,
-                                c[b + 4].0,
-                                c[b + 4].1,
-                                1.1 * edge_w_scale,
-                                false,
-                                luma::TEXT,
-                                corner_alpha,
-                            );
-                        }
-                    }
-                    VisibleWalls::One(a) => {
-                        let b = (a + 1) & 3;
+            match walls {
+                VisibleWalls::Two(a, b) => {
+                    let d = (b + 1) & 3;
+                    let rim_pts = [c[a + 4], c[b + 4], c[d + 4]];
+                    fill_mitered_strip_const_w(p, &rim_pts, rim_half_w, luma::BRIGHT, rim_alpha);
+
+                    // Hero foreground buildings get 1 crisp vertical front-corner crease (`round_caps=false`).
+                    if is_hero {
+                        let corner_alpha = luma::scale_alpha(196, fog);
                         p.stroke_line(
-                            c[a + 4].0,
-                            c[a + 4].1,
+                            c[b].0,
+                            c[b].1,
                             c[b + 4].0,
                             c[b + 4].1,
-                            1.25 * edge_w_scale,
+                            1.05 * edge_w_scale,
                             false,
                             luma::TEXT,
-                            rim_alpha,
+                            corner_alpha,
                         );
                     }
-                    VisibleWalls::None => {}
                 }
+                VisibleWalls::One(a) => {
+                    let b = (a + 1) & 3;
+                    p.stroke_line(
+                        c[a + 4].0,
+                        c[a + 4].1,
+                        c[b + 4].0,
+                        c[b + 4].1,
+                        1.25 * edge_w_scale,
+                        false,
+                        luma::BRIGHT,
+                        rim_alpha,
+                    );
+                }
+                VisibleWalls::None => {}
             }
         });
     }
@@ -797,9 +844,10 @@ fn draw_glowing_route<B: RenderBackend>(
             }
         };
 
-        let persp = clamp(30.0 / proj[i].z_cam.max(10.0), 0.36, 1.38);
-        let hw_outer = 6.2 * persp * m_scale;
-        let hw_core = 1.65 * persp * m_scale;
+        let persp = clamp(30.0 / proj[i].z_cam.max(10.0), 0.46, 1.38);
+        // Widened 1.35× soft ground aura underneath a bold luminous core AR highway ribbon.
+        let hw_outer = (6.2 * 1.35) * persp * m_scale;
+        let hw_core = 3.15 * persp * m_scale;
 
         let cx = proj[i].sx;
         let cy = proj[i].sy;
@@ -813,7 +861,7 @@ fn draw_glowing_route<B: RenderBackend>(
     let core_strips = segs.clamp(1, MAX_ROUTE_CORE_STRIPS);
     let mut strip_poly = [(0.0f32, 0.0f32); MAX_DECIMATED_ROUTE_VERTS * 2];
 
-    // 5. Pass 1: Outer soft translucent green road ribbon (far-to-near, alpha 85 -> 32 with depth).
+    // 5. Pass 1: Wide soft translucent outer ground aura (far-to-near, alpha 56 -> 18 with distance).
     for s in (0..outer_strips).rev() {
         let v0 = (s * segs) / outer_strips;
         let v1 = ((s + 1) * segs) / outer_strips;
@@ -826,8 +874,8 @@ fn draw_glowing_route<B: RenderBackend>(
         if fog <= 0.02 {
             continue;
         }
-        let dist_t = clamp01((z_mid - 22.0) / (FOG_END_M - 22.0));
-        let base_alpha = clamp(libm::roundf(lerp(85.0, 32.0, dist_t)), 24.0, 90.0) as u8;
+        let dist_t = clamp01((z_mid - 20.0) / (FOG_END_M - 20.0));
+        let base_alpha = clamp(libm::roundf(lerp(56.0, 18.0, dist_t)), 14.0, 60.0) as u8;
         let outer_alpha = luma::scale_alpha(base_alpha, fog);
         let d_px = if use_backend_depth {
             cam.stereo_depth_px(z_mid) * depth_scale
@@ -844,7 +892,7 @@ fn draw_glowing_route<B: RenderBackend>(
         });
     }
 
-    // 6. Pass 2: Crisp narrow glowing core spine (far-to-near, 2 seamless depth-graded strips).
+    // 6. Pass 2: Bright luminous core highway strip (far-to-near, alpha 235 -> 95 with distance).
     for s in (0..core_strips).rev() {
         let v0 = (s * segs) / core_strips;
         let v1 = ((s + 1) * segs) / core_strips;
@@ -857,7 +905,9 @@ fn draw_glowing_route<B: RenderBackend>(
         if fog <= 0.02 {
             continue;
         }
-        let core_alpha = luma::scale_alpha(244, fog);
+        let dist_t = clamp01((z_mid - 20.0) / (FOG_END_M - 20.0));
+        let base_alpha = clamp(libm::roundf(lerp(235.0, 95.0, dist_t)), 85.0, 240.0) as u8;
+        let core_alpha = luma::scale_alpha(base_alpha, fog);
         let d_px = if use_backend_depth {
             cam.stereo_depth_px(z_mid) * depth_scale
         } else {
@@ -922,7 +972,7 @@ fn draw_glowing_route<B: RenderBackend>(
                 continue;
             }
 
-            let sz = clamp(5.8 * (30.0 / z_cam.max(10.0)), 2.8, 7.2);
+            let sz = clamp(6.4 * (30.0 / z_cam.max(10.0)), 3.0, 7.8);
             let tip = (px + tx * sz * 1.05, py + ty * sz * 1.05);
             let wing_l = (
                 px - tx * sz * 0.60 - rx * sz * 0.85,
@@ -1279,26 +1329,129 @@ fn draw_ego_arrow<B: RenderBackend>(
         0.0
     };
 
-    // Soft expanded delta halo matching `Icon::EgoArrow` silhouette at 1.42× scale.
+    // Soft expanded delta base halo (1.52×) + crisp dark separation outline (1.16×) so the
+    // bright ego chevron pops cleanly over the luminous highway ribbon.
     let cos_r = libm::cosf(sway_rad);
     let sin_r = libm::sinf(sway_rad);
-    let halo_scale = (19.0 * 1.42) / 24.0;
-    let raw_halo = [(0.0f32, -8.8f32), (6.8, 7.6), (0.0, 3.8), (-6.8, 7.6)];
+    let ego_sz = 19.5f32;
+    let raw_delta = [(0.0f32, -8.8f32), (6.8, 7.6), (0.0, 3.8), (-6.8, 7.6)];
+
+    let halo_scale = (ego_sz * 1.52) / 24.0;
+    let cutout_scale = (ego_sz * 1.16) / 24.0;
     let mut halo_pts = [(0.0f32, 0.0f32); 4];
-    for (i, &(lx, ly)) in raw_halo.iter().enumerate() {
-        let sx = lx * halo_scale;
-        let sy = ly * halo_scale;
-        halo_pts[i] = (cx + sx * cos_r - sy * sin_r, cy + sx * sin_r + sy * cos_r);
+    let mut cutout_pts = [(0.0f32, 0.0f32); 4];
+    for (i, &(lx, ly)) in raw_delta.iter().enumerate() {
+        let hx = lx * halo_scale;
+        let hy = ly * halo_scale;
+        halo_pts[i] = (cx + hx * cos_r - hy * sin_r, cy + hx * sin_r + hy * cos_r);
+        let ox = lx * cutout_scale;
+        let oy = ly * cutout_scale;
+        cutout_pts[i] = (cx + ox * cos_r - oy * sin_r, cy + ox * sin_r + oy * cos_r);
     }
 
     painter.with_abs_depth(d_px, |p| {
-        p.fill_poly(&halo_pts, luma::SUBTLE, 96);
-        p.draw_icon(Icon::EgoArrow, cx, cy, 19.0, sway_rad, luma::BRIGHT, 255);
+        p.fill_poly(&halo_pts, luma::DIM, 68);
+        p.fill_poly(&cutout_pts, luma::BG, 220);
+        p.draw_icon(Icon::EgoArrow, cx, cy, ego_sz, sway_rad, luma::BRIGHT, 255);
+    });
+}
+
+/// Measure total horizontal width occupied by the centered top focal turn header so corner
+/// status whispers can maintain strict collision-free clearance.
+fn measure_top_focal_turn_header_width<B: RenderBackend>(
+    painter: &StereoPainter<'_, B>,
+    summary: &NavSummary,
+) -> f32 {
+    let dist_str = format_dist_zh(summary.dist_to_turn_m);
+    let instr_str = format_instruction(summary);
+    let icon_sz = 24.0f32;
+    let gap_icon = 10.0f32;
+    let gap_mid = 12.0f32;
+    let (dist_w, _) = painter.measure_text(dist_str.as_str(), 22);
+    let (instr_w, _) = painter.measure_text(instr_str.as_str(), 14);
+    (icon_sz + gap_icon + dist_w + gap_mid + instr_w).min(VIEWPORT_W - 44.0)
+}
+
+/// Draw quiet, restrained top-corner clock (`HH:MM 周X XX日`) and battery (`XX%` + `Icon::Battery`)
+/// whispers on `depth::CHROME` so the wearer never has to leave 3D Navigation to check time or
+/// power. Fades out smoothly during `3D -> Lite` transitions or whenever the centered turn header
+/// grows wide enough to approach either corner.
+fn draw_corner_status_whispers<B: RenderBackend>(
+    painter: &mut StereoPainter<'_, B>,
+    sys: &SystemSnapshot,
+    header_w: f32,
+    mode_morph: f32,
+) {
+    let morph_fade = 1.0 - smoothstep(0.0, 0.55, mode_morph);
+    if morph_fade <= 0.02 {
+        return;
+    }
+
+    let clock_str = format_corner_clock(sys);
+    let bat_pct = glasses_battery_pct(sys);
+    let bat_str = format_battery_pct(bat_pct);
+
+    const CORNER_Y: f32 = 14.0;
+    const CORNER_SIZE_PX: u8 = 11;
+    const CORNER_ALPHA: u8 = 185;
+    const LEFT_X: f32 = 14.0;
+    const RIGHT_EDGE_X: f32 = 526.0;
+    const BAT_ICON_SIZE: f32 = 13.0;
+    // `Icon::Battery` spans `[-9.6, +10.0]` on its 24-unit grid -> half-width ≈ 5.5 px at 13 px.
+    let bat_cx = RIGHT_EDGE_X - 5.5;
+    let bat_text_x = bat_cx - 5.5 - 4.0;
+
+    let (left_w, _) = painter.measure_text(clock_str.as_str(), CORNER_SIZE_PX);
+    let (right_w, _) = painter.measure_text(bat_str.as_str(), CORNER_SIZE_PX);
+    let left_end = LEFT_X + left_w;
+    let right_start = bat_text_x - right_w;
+
+    let header_left = VIEWPORT_CX - header_w * 0.5;
+    let header_right = VIEWPORT_CX + header_w * 0.5;
+    let min_gap = (header_left - left_end).min(right_start - header_right);
+    let clearance = smoothstep(6.0, 22.0, min_gap);
+
+    let corner_op = morph_fade * clearance;
+    if corner_op <= 0.02 {
+        return;
+    }
+
+    let props = VisualProps::IDENTITY
+        .with_depth(depth::CHROME)
+        .with_opacity(corner_op);
+    painter.with_layer(props, |p| {
+        p.draw_text(
+            clock_str.as_str(),
+            LEFT_X,
+            CORNER_Y,
+            CORNER_SIZE_PX,
+            luma::DIM,
+            CORNER_ALPHA,
+            TextAlign::Left,
+        );
+        p.draw_text(
+            bat_str.as_str(),
+            bat_text_x,
+            CORNER_Y,
+            CORNER_SIZE_PX,
+            luma::DIM,
+            CORNER_ALPHA,
+            TextAlign::Right,
+        );
+        p.draw_icon(
+            Icon::Battery,
+            bat_cx,
+            CORNER_Y,
+            BAT_ICON_SIZE,
+            0.0,
+            luma::DIM,
+            CORNER_ALPHA,
+        );
     });
 }
 
 /// Draw the sleek single-row top focal turn header:
-/// `[Turn Arrow Icon]  197米  右转进入 复兴中路` centered cleanly at `y = 24..34`
+/// `[Turn Arrow Icon]  200米  右转进入 复兴中路` centered cleanly at `y = 30..33`
 /// with distance (`22px` bright) and instruction (`14px`) aligned cleanly along the baseline.
 fn draw_top_focal_turn_header<B: RenderBackend>(
     painter: &mut StereoPainter<'_, B>,
@@ -1317,7 +1470,7 @@ fn draw_top_focal_turn_header<B: RenderBackend>(
     let start_x = VIEWPORT_CX - total_w * 0.5;
 
     let icon_cx = start_x + icon_sz * 0.5;
-    let icon_cy = 27.5;
+    let icon_cy = 30.0;
     let dist_x = start_x + icon_sz + gap_icon;
     let instr_x = dist_x + dist_w + gap_mid;
 
@@ -1325,7 +1478,7 @@ fn draw_top_focal_turn_header<B: RenderBackend>(
     painter.draw_text(
         dist_str.as_str(),
         dist_x,
-        27.5,
+        30.0,
         22,
         luma::BRIGHT,
         255,
@@ -1335,7 +1488,7 @@ fn draw_top_focal_turn_header<B: RenderBackend>(
     painter.draw_text(
         instr_str.as_str(),
         instr_x,
-        30.5,
+        33.0,
         14,
         luma::TEXT,
         240,

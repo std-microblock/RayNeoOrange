@@ -103,9 +103,9 @@ pub fn build_demo_vector_frame(elapsed_s: f32, seq: u16) -> NavVectorFrame {
         });
     }
 
-    // Outgoing cross-street leg heading right (+X) along 复兴中路 (4 points)
+    // Outgoing cross-street leg sweeping dramatically right (+X) along 复兴中路 (4 points)
     for i in 1..=4 {
-        let x_dm = corner_r_dm + (i as f32) * 58.0;
+        let x_dm = corner_r_dm + (i as f32) * 92.0;
         let _ = route.push(RoutePoint {
             x_dm: roundf(x_dm) as i16,
             z_dm: roundf(turn_z_dm) as i16,
@@ -116,25 +116,25 @@ pub fn build_demo_vector_frame(elapsed_s: f32, seq: u16) -> NavVectorFrame {
     let mut buildings = Vec::new();
     let scroll_dm = (traveled_m * 10.0) % BLOCK_SPACING_DM;
 
-    // Height & footprint profiles for architectural variety along the avenue
+    // Stepped urban height & footprint profiles (mix of sleek podiums and taller mid-ground towers)
     let left_profiles: [(i16, u16, u16, u16); 5] = [
-        (-122, 82, 66, 175),
-        (-128, 90, 74, 245),
-        (-120, 78, 64, 150),
-        (-132, 94, 72, 285),
-        (-124, 84, 68, 205),
+        (-116, 74, 60, 145),
+        (-122, 82, 68, 235),
+        (-114, 70, 58, 130),
+        (-128, 88, 70, 290),
+        (-120, 78, 64, 195),
     ];
     let right_profiles: [(i16, u16, u16, u16); 5] = [
-        (122, 80, 64, 190),
-        (126, 86, 70, 260),
-        (118, 76, 62, 165),
-        (130, 88, 72, 235),
-        (124, 82, 66, 180),
+        (116, 72, 58, 145),
+        (122, 80, 66, 190),
+        (114, 68, 58, 135),
+        (126, 84, 68, 225),
+        (120, 76, 62, 180),
     ];
 
     for i in 0..5 {
-        let base_z = 35.0 + (i as f32) * BLOCK_SPACING_DM - scroll_dm;
-        if (10.0..=760.0).contains(&base_z) {
+        let base_z = 38.0 + (i as f32) * BLOCK_SPACING_DM - scroll_dm;
+        if (12.0..=760.0).contains(&base_z) {
             let (cx, w, d, h) = left_profiles[i];
             let _ = buildings.push(BuildingFootprint {
                 cx_dm: cx,
@@ -147,9 +147,9 @@ pub fn build_demo_vector_frame(elapsed_s: f32, seq: u16) -> NavVectorFrame {
         }
 
         // Right-side buildings leave a clean opening around the right-turn intersection!
-        let rz = base_z + 28.0;
+        let rz = base_z + 24.0;
         let in_turn_gap = libm::fabsf(rz - turn_z_dm) < 92.0;
-        if !in_turn_gap && (15.0..=760.0).contains(&rz) {
+        if !in_turn_gap && (16.0..=760.0).contains(&rz) {
             let (cx, w, d, h) = right_profiles[i];
             let _ = buildings.push(BuildingFootprint {
                 cx_dm: cx,
@@ -163,14 +163,14 @@ pub fn build_demo_vector_frame(elapsed_s: f32, seq: u16) -> NavVectorFrame {
     }
 
     // Far skyline blocks across the intersection & framing the right-turn avenue
-    let far_z = turn_z_dm + 118.0;
+    let far_z = turn_z_dm + 114.0;
     let skyline: [(i16, i16, u16, u16, u16, i16); 5] = [
-        (-105, roundf(far_z + 18.0) as i16, 92, 70, 270, 0),
-        (12, roundf(far_z + 24.0) as i16, 98, 72, 310, 600),
-        (145, roundf(far_z + 16.0) as i16, 88, 68, 240, 0),
-        (258, roundf(far_z + 12.0) as i16, 86, 66, 210, 0),
+        (-102, roundf(far_z + 14.0) as i16, 86, 66, 275, 0),
+        (14, roundf(far_z + 22.0) as i16, 92, 68, 320, 500),
+        (142, roundf(far_z + 12.0) as i16, 84, 64, 245, 0),
+        (252, roundf(far_z + 10.0) as i16, 82, 64, 215, 0),
         // Corner landmark flanking the near-right side of the outgoing cross street
-        (215, roundf((turn_z_dm - 108.0).max(90.0)) as i16, 82, 64, 195, -400),
+        (214, roundf((turn_z_dm - 112.0).max(95.0)) as i16, 78, 62, 205, -350),
     ];
     for &(cx_dm, cz_dm, w_dm, d_dm, h_dm, yaw_cdeg) in &skyline {
         if (40..=860).contains(&cz_dm) {
@@ -185,30 +185,43 @@ pub fn build_demo_vector_frame(elapsed_s: f32, seq: u16) -> NavVectorFrame {
         }
     }
 
-    // Outer left mid-ground towers for richer wide-FOV parallax
+    // Outer left & right mid-ground towers for balanced wide-FOV urban canyon depth
     for i in 0..2 {
-        let z = 190.0 + (i as f32) * 240.0 - scroll_dm * 0.7;
+        let z = 165.0 + (i as f32) * 235.0 - scroll_dm * 0.7;
         let _ = buildings.push(BuildingFootprint {
-            cx_dm: -235,
+            cx_dm: -222,
             cz_dm: roundf(z) as i16,
-            w_dm: 84,
-            d_dm: 72,
-            h_dm: 260 + (i as u16) * 45,
+            w_dm: 80,
+            d_dm: 68,
+            h_dm: 255 + (i as u16) * 50,
             yaw_cdeg: 0,
+        });
+    }
+    let outer_right_z = 148.0 - scroll_dm * 0.65;
+    if outer_right_z >= 55.0 && libm::fabsf(outer_right_z - turn_z_dm) >= 98.0 {
+        let _ = buildings.push(BuildingFootprint {
+            cx_dm: 224,
+            cz_dm: roundf(outer_right_z) as i16,
+            w_dm: 78,
+            d_dm: 66,
+            h_dm: 185,
+            yaw_cdeg: 300,
         });
     }
 
     // --- 3. Floating Chinese POI markers (`全家便利店`, `星巴克`) ---
+    // Positioned cleanly in open street-canyon air below the outgoing right-turn horizon leg
+    // and clear of foreground building roof rims.
     let mut pois = Vec::new();
-    let poi_right_z = clamp(turn_z_dm - 62.0, 95.0, 290.0);
-    let poi_left_z = clamp(turn_z_dm + 14.0, 145.0, 380.0);
+    let poi_right_z = clamp(turn_z_dm - 270.0, 82.0, 175.0);
+    let poi_left_z = clamp(turn_z_dm - 215.0, 96.0, 220.0);
     let _ = pois.push(PoiLabel {
-        x_dm: 74,
+        x_dm: 62,
         z_dm: roundf(poi_right_z) as i16,
         name: make_str("全家便利店"),
     });
     let _ = pois.push(PoiLabel {
-        x_dm: -84,
+        x_dm: -64,
         z_dm: roundf(poi_left_z) as i16,
         name: make_str("星巴克"),
     });

@@ -212,6 +212,45 @@ pub fn format_lite_line(summary: &NavSummary, sys: &SystemSnapshot) -> String<96
     out
 }
 
+/// Compute the conservative worst-case glasses battery percentage (`0..=100`) from both temples.
+#[inline]
+pub fn glasses_battery_pct(sys: &SystemSnapshot) -> u8 {
+    let raw = match (sys.battery_left_pct, sys.battery_right_pct) {
+        (0, r) => r,
+        (l, 0) => l,
+        (l, r) => l.min(r),
+    };
+    raw.min(100)
+}
+
+/// Format the quiet top-left corner clock whisper (`"18:47 周日 20日"`).
+pub fn format_corner_clock(sys: &SystemSnapshot) -> String<24> {
+    let mut out = String::new();
+    let wd = sys.weekday_zh();
+    match (!wd.is_empty(), sys.day > 0) {
+        (true, true) => {
+            let _ = write!(out, "{:02}:{:02} {} {:02}日", sys.hour, sys.minute, wd, sys.day);
+        }
+        (false, true) => {
+            let _ = write!(out, "{:02}:{:02} {:02}日", sys.hour, sys.minute, sys.day);
+        }
+        (true, false) => {
+            let _ = write!(out, "{:02}:{:02} {}", sys.hour, sys.minute, wd);
+        }
+        (false, false) => {
+            let _ = write!(out, "{:02}:{:02}", sys.hour, sys.minute);
+        }
+    }
+    out
+}
+
+/// Format the quiet top-right corner battery percentage (`"80%"`).
+pub fn format_battery_pct(pct: u8) -> String<8> {
+    let mut out = String::new();
+    let _ = write!(out, "{}%", pct.min(100));
+    out
+}
+
 /// Format a compact background status hint for `ShellCmd::SetLiveNavHint` on Glance/Hub.
 pub fn format_live_nav_hint(summary: &NavSummary) -> String<64> {
     let mut out = String::new();

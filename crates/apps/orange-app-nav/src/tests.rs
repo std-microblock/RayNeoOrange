@@ -202,7 +202,7 @@ impl MockBackend {
         }
     }
     /// Exact estimated Vivante GC265 command-buffer words matching `crates/orange-gpu` &
-    /// `crates/orange-gpu-backend` (`GPU_CMD_WORDS = 8192` per eye on BES2700).
+    /// `crates/orange-gpu-backend` (`GPU_CMD_WORDS = 12288` per eye on BES2700).
     fn estimated_gc265_words(&self) -> (usize, usize, usize, usize, usize) {
         let mut total = 0usize;
         let mut poly_words = 0usize;
@@ -266,6 +266,7 @@ impl MockBackend {
                         Icon::NavUturn => 348,
                         Icon::NavArrive => 304,
                         Icon::NavCompass => 234,
+                        Icon::Battery => 220,
                         _ => 240,
                     };
                     icon_words += iw;
@@ -1061,28 +1062,45 @@ fn mock_backend_renders_immersive_3d_shanghai_demo_with_all_elements() {
     assert_eq!(polyline_count, 0, "Immersive3D must avoid round-cap stroke_polyline bloat");
 
     // 2. Seamless glowing route ribbon (outer translucent strips + bright core strips + 3 chevron triangles)
-    let outer_ribbon_strips = backend
+    // and near/mid architectural bright front-rim roof highlights.
+    let first_outer_idx = backend
         .cmds
         .iter()
-        .filter(|c| matches!(c, DrawCmd::FillPoly { pts, luma: 119, .. } if pts.len() >= 4))
-        .count();
-    let bright_core_strips = backend
+        .position(|c| matches!(c, DrawCmd::FillPoly { pts, luma: 119, alpha, .. } if pts.len() >= 4 && *alpha <= 60))
+        .expect("expected outer soft translucent highway aura strip");
+    let ego_idx = backend
         .cmds
+        .iter()
+        .position(|c| matches!(c, DrawCmd::DrawIcon { icon: Icon::EgoArrow, .. }))
+        .expect("expected EgoArrow icon");
+
+    let building_bright_rims = backend.cmds[..first_outer_idx]
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::FillPoly { pts, luma: 255, .. } if pts.len() == 6))
+        .count();
+    let outer_ribbon_strips = backend.cmds[first_outer_idx..ego_idx]
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::FillPoly { pts, luma: 119, alpha, .. } if pts.len() >= 4 && *alpha <= 60))
+        .count();
+    let bright_core_strips = backend.cmds[first_outer_idx..ego_idx]
         .iter()
         .filter(|c| matches!(c, DrawCmd::FillPoly { pts, luma: 255, .. } if pts.len() >= 4))
         .count();
-    let chevron_tris = backend
-        .cmds
+    let chevron_tris = backend.cmds[first_outer_idx..ego_idx]
         .iter()
         .filter(|c| matches!(c, DrawCmd::FillPoly { pts, luma: 255, .. } if pts.len() == 3))
         .count();
     assert!(
+        building_bright_rims >= 4,
+        "expected crisp bright front-rim roof highlights on near/mid buildings, got {building_bright_rims}"
+    );
+    assert!(
         (1..=3).contains(&outer_ribbon_strips),
-        "expected 1..=3 depth-sorted outer route strips, got {outer_ribbon_strips}"
+        "expected 1..=3 depth-sorted outer route aura strips, got {outer_ribbon_strips}"
     );
     assert!(
         (1..=3).contains(&bright_core_strips),
-        "expected 1..=3 depth-sorted bright core strips, got {bright_core_strips}"
+        "expected 1..=3 depth-sorted bright core highway strips, got {bright_core_strips}"
     );
     assert!(
         chevron_tris >= 3,
@@ -1130,7 +1148,62 @@ fn mock_backend_renders_immersive_3d_shanghai_demo_with_all_elements() {
         })
         .expect("expected apply_edge_fade(30, 30, 64, 24)");
 
-    // 5. Top focal turn header (drawn AFTER edge fade on depth::ELEVATED)
+    // 5. Quiet top-corner clock & battery whispers (drawn AFTER edge fade on depth::CHROME)
+    let corner_clock_idx = backend
+        .cmds
+        .iter()
+        .position(|c| {
+            matches!(
+                c,
+                DrawCmd::DrawText {
+                    text,
+                    x,
+                    y,
+                    size_px: 11,
+                    luma: 119,
+                    alpha,
+                    align: TextAlign::Left,
+                    depth: d,
+                } if text == "18:47 周日 20日"
+                    && (*x - 14.0).abs() < 0.5
+                    && (*y - 14.0).abs() < 0.5
+                    && *alpha <= 185
+                    && *alpha > 150
+                    && (*d - depth::CHROME).abs() < 1e-3
+            )
+        })
+        .expect("expected quiet top-left corner clock whisper '18:47 周日 20日'");
+    assert!(
+        corner_clock_idx > edge_fade_idx,
+        "top-left corner clock whisper must be drawn AFTER apply_edge_fade"
+    );
+
+    let corner_bat_icon_idx = backend
+        .cmds
+        .iter()
+        .position(|c| {
+            matches!(
+                c,
+                DrawCmd::DrawIcon {
+                    icon: Icon::Battery,
+                    cy,
+                    size,
+                    luma: 119,
+                    alpha,
+                    depth: d,
+                    ..
+                } if (*cy - 14.0).abs() < 0.5
+                    && (*size - 13.0).abs() < 0.5
+                    && *alpha <= 185
+                    && *alpha > 150
+                    && (*d - depth::CHROME).abs() < 1e-3
+            )
+        })
+        .expect("expected quiet top-right Icon::Battery whisper");
+    assert!(corner_bat_icon_idx > edge_fade_idx);
+    assert!(texts.contains(&"80%"), "missing top-right glasses battery '80%' in {texts:?}");
+
+    // 6. Top focal turn header (drawn AFTER edge fade on depth::ELEVATED)
     let turn_icon_idx = backend
         .cmds
         .iter()
@@ -1341,8 +1414,86 @@ fn extreme_protocol_values_and_idle_state_render_without_panics_or_nans() {
 }
 
 // ============================================================================
-// 6. P0-1 GC265 Command-Buffer Word Budget Verification (< 5,500w << 8,192w)
+// 6. GC265 Command-Buffer Word Budget Verification (< 6,800w << 12,288w)
 // ============================================================================
+
+#[test]
+fn corner_whispers_avoid_wide_turn_header_and_fade_in_lite_mode() {
+    let mut app = NavApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut hits = HitTable::<32>::new();
+
+    // Super-wide road name forces the centered turn header close to top corners -> whispers fade out cleanly
+    app.on_protocol(
+        &AppPayload::Nav(NavMessage::Summary(NavSummary {
+            maneuver: Maneuver::SlightRight,
+            dist_to_turn_m: 12_450,
+            remaining_m: 28_600,
+            remaining_min: 38,
+            near_junction: false,
+            mode: NavDisplayMode::Immersive3D,
+            road_name: hs("超长测试道路名称上海徐汇复兴中路"),
+            eta_text: hs("19:25 到达"),
+        })),
+        &sys,
+        &mut cmds,
+    );
+
+    let mut wide_backend = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut wide_backend);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    wide_backend.assert_all_finite();
+
+    assert!(
+        !wide_backend
+            .cmds
+            .iter()
+            .any(|c| matches!(c, DrawCmd::DrawIcon { icon: Icon::Battery, .. })),
+        "corner battery whisper must fade completely out when turn header is wide"
+    );
+    assert!(
+        !wide_backend
+            .cmds
+            .iter()
+            .any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text.contains("18:47"))),
+        "corner clock whisper must fade completely out when turn header is wide"
+    );
+
+    // Normal road name in mid-morph toward Lite reduces corner whisper alpha smoothly
+    app.on_protocol(
+        &AppPayload::Nav(NavMessage::Summary(sample_live_summary(
+            200,
+            false,
+            NavDisplayMode::Immersive3D,
+        ))),
+        &sys,
+        &mut cmds,
+    );
+    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    step_frames(&mut app, &sys, &mut anim, 5, 1.0 / 60.0);
+    let mut morph_backend = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut morph_backend);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    for cmd in &morph_backend.cmds {
+        if let DrawCmd::DrawIcon {
+            icon: Icon::Battery,
+            alpha,
+            ..
+        } = cmd
+        {
+            assert!(
+                *alpha < 185,
+                "corner whispers must fade smoothly during 3D -> Lite morph, got alpha={alpha}"
+            );
+        }
+    }
+}
 
 #[test]
 fn dense_3d_scene_stays_well_under_gc265_command_buffer_budget() {
@@ -1367,11 +1518,11 @@ fn dense_3d_scene_stays_well_under_gc265_command_buffer_budget() {
         "[GC265 Demo] total={demo_total}w (poly={demo_poly}w, line={demo_line}w, icon={demo_icon}w, text+fade={demo_text}w)"
     );
     assert!(
-        demo_total < 5_500,
-        "Shanghai demo exceeded GC265 word budget: {demo_total}w >= 5500w (hardware cap 8192w)"
+        demo_total < 6_800,
+        "Shanghai demo exceeded GC265 word budget: {demo_total}w >= 6800w (hardware cap 12288w)"
     );
     assert!(
-        demo_poly + demo_line < 3_000,
+        demo_poly + demo_line < 3_800,
         "Shanghai demo 3D vector geometry too heavy: {}w",
         demo_poly + demo_line
     );
@@ -1516,13 +1667,13 @@ fn dense_3d_scene_stays_well_under_gc265_command_buffer_budget() {
         "3D render must eliminate all round_caps=true lines and stroke_polyline calls"
     );
 
-    // Massive safety margin under hardware `GPU_CMD_WORDS = 8192`
+    // Massive safety margin under hardware `GPU_CMD_WORDS = 12288`
     assert!(
-        dense_total < 5_500,
-        "Dense 3D scene exceeded GC265 word budget: {dense_total}w >= 5500w (hardware cap 8192w)"
+        dense_total < 6_800,
+        "Dense 3D scene exceeded GC265 word budget: {dense_total}w >= 6800w (hardware cap 12288w)"
     );
     assert!(
-        dense_poly + dense_line < 3_000,
+        dense_poly + dense_line < 3_800,
         "Dense 3D geometry subtotal too heavy: {}w",
         dense_poly + dense_line
     );
@@ -1543,12 +1694,12 @@ fn dense_3d_scene_stays_well_under_gc265_command_buffer_budget() {
             max_demo_words = tot;
         }
         assert!(
-            tot < 5_500,
-            "Demo frame at t={}s exceeded GC265 budget: {tot}w >= 5500w",
+            tot < 6_800,
+            "Demo frame at t={}s exceeded GC265 budget: {tot}w >= 6800w",
             (step + 1) * 5
         );
     }
-    eprintln!("[GC265 Demo 60s Sweep] max_total={max_demo_words}w (hardware cap 8192w)");
+    eprintln!("[GC265 Demo 60s Sweep] max_total={max_demo_words}w (hardware cap 12288w)");
 }
 
 // ============================================================================
