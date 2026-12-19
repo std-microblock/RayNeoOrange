@@ -26,7 +26,7 @@ use orange_ui::{
 };
 
 /// Total number of system setting rows presented in [`SettingsApp`].
-pub const SETTINGS_COUNT: usize = 8;
+pub const SETTINGS_COUNT: usize = 9;
 
 /// Center-locked vertical anchor for the focused row (`VIEWPORT_CY + 6.0 = 116.0 px`).
 pub const CENTER_Y: f32 = VIEWPORT_CY + 6.0;
@@ -69,6 +69,14 @@ const SCROLL_HASH_QUANT: f32 = 0.005;
 /// Animation-bank mirror ID keeping `DirtyTracker` at 60 Hz until the scroll spring settles.
 const ANIM_SCROLL_SYNC: AnimId = anim_id!("settings_scroll_sync");
 
+/// Animation-bank ID driving the snappy tactile scale pulse (`1.0 -> ~1.16 -> 1.0`) when
+/// confirming/modifying a setting row.
+pub const ANIM_VALUE_PULSE: AnimId = anim_id!("settings_value_pulse");
+
+/// Velocity impulse applied to [`ANIM_VALUE_PULSE`] (`SpringPreset::Bouncy`, `k=240, c=16`)
+/// so toggling a setting pops crisply `1.0 -> ~1.16 -> 1.0` and settles smoothly to `1.0`.
+const VALUE_PULSE_IMPULSE: f32 = 5.45;
+
 /// Ordered catalog of every system setting row in [`SettingsApp`].
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -87,12 +95,17 @@ pub enum SettingRow {
     TapSensitivity = 5,
     /// Offline Chinese glyph atlas availability readout (status-only).
     OfflineFont = 6,
+    /// Live system telemetry & OS summary row (dual battery / BLE toggle + focused info line).
+    AboutSystem = 7,
     /// Safe double-confirmed rollback to Stock factory OS.
-    StockRollback = 7,
+    StockRollback = 8,
 }
 
+/// Alias for [`SettingRow`].
+pub type SettingKind = SettingRow;
+
 impl SettingRow {
-    /// Complete ordered list of all 8 settings rows.
+    /// Complete ordered list of all 9 settings rows.
     pub const ALL: [Self; SETTINGS_COUNT] = [
         Self::WakeMode,
         Self::DistancePreset,
@@ -101,6 +114,7 @@ impl SettingRow {
         Self::LightHome,
         Self::TapSensitivity,
         Self::OfflineFont,
+        Self::AboutSystem,
         Self::StockRollback,
     ];
 
@@ -115,7 +129,8 @@ impl SettingRow {
             4 => Some(Self::LightHome),
             5 => Some(Self::TapSensitivity),
             6 => Some(Self::OfflineFont),
-            7 => Some(Self::StockRollback),
+            7 => Some(Self::AboutSystem),
+            8 => Some(Self::StockRollback),
             _ => None,
         }
     }
@@ -137,6 +152,7 @@ impl SettingRow {
             Self::LightHome => "桌面轻打扰",
             Self::TapSensitivity => "轻敲灵敏度",
             Self::OfflineFont => "离线中文字库",
+            Self::AboutSystem => "关于系统",
             Self::StockRollback => "安全回退原厂 OS",
         }
     }
@@ -156,6 +172,7 @@ impl SettingRow {
             Self::TapSensitivity => Icon::Handoff,
             // `Icon::AppReader` is the open-book vector glyph in `orange-icons`.
             Self::OfflineFont => Icon::AppReader,
+            Self::AboutSystem => Icon::Glasses,
             Self::StockRollback => Icon::Rollback,
         }
     }
@@ -173,6 +190,9 @@ struct CachedDisplayedSettings {
     light_home: bool,
     tap_sensitivity: u8,
     font_ready: bool,
+    ble_connected: bool,
+    battery_left_pct: u8,
+    battery_right_pct: u8,
 }
 
 impl CachedDisplayedSettings {
@@ -184,6 +204,9 @@ impl CachedDisplayedSettings {
         light_home: false,
         tap_sensitivity: 1,
         font_ready: false,
+        ble_connected: false,
+        battery_left_pct: 82,
+        battery_right_pct: 80,
     };
 
     #[inline]
@@ -196,6 +219,9 @@ impl CachedDisplayedSettings {
             light_home: sys.light_home,
             tap_sensitivity: sys.tap_sensitivity,
             font_ready: sys.font_ready,
+            ble_connected: sys.ble_connected,
+            battery_left_pct: sys.battery_left_pct,
+            battery_right_pct: sys.battery_right_pct,
         }
     }
 }
@@ -261,6 +287,9 @@ pub struct SettingsApp {
     selected_idx: usize,
     scroll_spring: Spring1D,
     rollback_armed: bool,
+    about_show_ble: bool,
+    pulse_row: Option<usize>,
+    pulse_revision: u32,
     exiting: bool,
     pitch_cooldown_s: f32,
     imu_dt_accum: f32,
@@ -281,6 +310,9 @@ impl SettingsApp {
             selected_idx: 0,
             scroll_spring: Spring1D::new(0.0, SpringPreset::Snappy),
             rollback_armed: false,
+            about_show_ble: false,
+            pulse_row: None,
+            pulse_revision: 0,
             exiting: false,
             pitch_cooldown_s: 0.0,
             imu_dt_accum: 0.0,
@@ -319,6 +351,26 @@ impl SettingsApp {
     #[inline]
     pub const fn is_rollback_armed(&self) -> bool {
         self.rollback_armed
+    }
+
+    /// Returns `true` when [`SettingRow::AboutSystem`] is currently showing BLE status rather
+    /// than dual-battery percentages on its right-side badge.
+    #[inline]
+    pub const fn about_shows_ble(&self) -> bool {
+        self.about_show_ble
+    }
+
+    /// Format the focused single-line live system summary for [`SettingRow::AboutSystem`]
+    /// into a stack buffer with zero heap allocation (e.g. `"OS 0.5 · 中文字库 · BLE已连"`).
+    pub fn format_about_summary(sys: &SystemSnapshot, out: &mut String<48>) {
+        out.clear();
+        let font_label = if sys.font_ready { "中文字库" } else { "ASCII" };
+        let ble_label = if sys.ble_connected {
+            "BLE已连"
+        } else {
+            "BLE待机"
+        };
+        let _ = write!(out, "OS 0.5 · {font_label} · {ble_label}");
     }
 
     /// Convert raw `0..=255` waveguide brightness to rounded percentage (`0..=100`).
@@ -368,8 +420,23 @@ impl SettingsApp {
         let _ = anim.spring(ANIM_SCROLL_SYNC, next_idx as f32, SpringPreset::Snappy);
     }
 
+    /// Fire a crisp `1.0 -> ~1.16 -> 1.0` tactile pulse on the active setting row via `AnimBank`.
+    fn trigger_value_pulse(&mut self, anim: &mut DefaultAnimBank) {
+        self.pulse_row = Some(self.selected_idx);
+        self.pulse_revision = self.pulse_revision.wrapping_add(1);
+        anim.snap(ANIM_VALUE_PULSE, 1.0);
+        let _ = anim.spring(ANIM_VALUE_PULSE, 1.0, SpringPreset::Bouncy);
+        anim.impulse(ANIM_VALUE_PULSE, VALUE_PULSE_IMPULSE);
+    }
+
     /// Activate the currently focused setting row, emitting the corresponding `ShellCmd` if any.
-    fn activate_selected(&mut self, sys: &SystemSnapshot, cmds: &mut ShellCmdQueue) {
+    fn activate_selected(
+        &mut self,
+        sys: &SystemSnapshot,
+        anim: &mut DefaultAnimBank,
+        cmds: &mut ShellCmdQueue,
+    ) {
+        let mut pulsed = true;
         let delta = match self.selected_row() {
             SettingRow::WakeMode => Some(SettingDelta::CycleWakeMode),
             SettingRow::DistancePreset => Some(SettingDelta::CycleDistancePreset),
@@ -379,7 +446,14 @@ impl SettingsApp {
             SettingRow::Parallax => Some(SettingDelta::CycleParallax),
             SettingRow::LightHome => Some(SettingDelta::ToggleLightHome),
             SettingRow::TapSensitivity => Some(SettingDelta::CycleTapSensitivity),
-            SettingRow::OfflineFont => None,
+            SettingRow::OfflineFont => {
+                pulsed = false;
+                None
+            }
+            SettingRow::AboutSystem => {
+                self.about_show_ble = !self.about_show_ble;
+                None
+            }
             SettingRow::StockRollback => {
                 if self.rollback_armed {
                     self.rollback_armed = false;
@@ -390,6 +464,10 @@ impl SettingsApp {
                 }
             }
         };
+
+        if pulsed {
+            self.trigger_value_pulse(anim);
+        }
 
         if let Some(d) = delta {
             let _ = cmds.push(ShellCmd::UpdateSetting(d));
@@ -469,6 +547,19 @@ impl SettingsApp {
                     "内置回退"
                 });
             }
+            SettingRow::AboutSystem => {
+                if self.about_show_ble {
+                    let _ = out.push_str(if sys.ble_connected {
+                        "BLE已连"
+                    } else {
+                        "离线"
+                    });
+                } else {
+                    let l_pct = sys.battery_left_pct.min(100);
+                    let r_pct = sys.battery_right_pct.min(100);
+                    let _ = write!(out, "L{l_pct}% R{r_pct}%");
+                }
+            }
             SettingRow::StockRollback => {
                 let _ = out.push_str(if self.rollback_armed {
                     "再次点击确认回退"
@@ -486,9 +577,16 @@ impl SettingsApp {
         row: SettingRow,
         proj: RowProjection,
         sys: &SystemSnapshot,
+        value_pulse: f32,
     ) {
         let armed_rollback = row == SettingRow::StockRollback && self.rollback_armed;
+        let is_about = row == SettingRow::AboutSystem;
         let focus = proj.focus_01;
+        let row_pulse = if self.pulse_row == Some(row.index()) {
+            value_pulse
+        } else {
+            1.0
+        };
 
         let icon_luma = if armed_rollback {
             luma::BRIGHT
@@ -498,7 +596,9 @@ impl SettingsApp {
         let label_luma = luma::lerp_luma(luma::TEXT, luma::BRIGHT, focus);
         let value_luma = if armed_rollback {
             luma::BRIGHT
-        } else if row == SettingRow::OfflineFont && !sys.font_ready {
+        } else if (row == SettingRow::OfflineFont && !sys.font_ready)
+            || (is_about && self.about_show_ble && !sys.ble_connected)
+        {
             luma::lerp_luma(luma::SUBTLE, luma::TEXT, focus)
         } else {
             luma::lerp_luma(luma::DIM, luma::BRIGHT, focus)
@@ -531,12 +631,12 @@ impl SettingsApp {
         };
 
         painter.with_layer(layer, |p| {
-            // Left vector icon
+            // Left vector icon (pops subtly with `row_pulse` on confirmation)
             p.draw_icon(
                 row.icon(sys),
                 -ROW_HALF_W + 16.0,
                 0.0,
-                19.0,
+                19.0 * row_pulse,
                 0.0,
                 icon_luma,
                 255,
@@ -553,27 +653,64 @@ impl SettingsApp {
                 TextAlign::Left,
             );
 
-            // Right-aligned current value / confirmation prompt
-            p.draw_text(
-                val_buf.as_str(),
-                ROW_HALF_W - 10.0,
-                0.0,
-                15,
-                value_luma,
-                255,
-                TextAlign::Right,
-            );
+            // Right-aligned current value / confirmation prompt (scales around its right anchor on pulse)
+            let val_x = ROW_HALF_W - 10.0;
+            if libm::fabsf(row_pulse - 1.0) > 1e-4 {
+                let parent_scale = p.current().scale;
+                let pulse_layer = VisualProps::IDENTITY
+                    .with_scale(row_pulse)
+                    .with_offset(val_x * parent_scale * (1.0 - row_pulse), 0.0);
+                p.with_layer(pulse_layer, |vp| {
+                    vp.draw_text(
+                        val_buf.as_str(),
+                        val_x,
+                        0.0,
+                        15,
+                        value_luma,
+                        255,
+                        TextAlign::Right,
+                    );
+                });
+            } else {
+                p.draw_text(
+                    val_buf.as_str(),
+                    val_x,
+                    0.0,
+                    15,
+                    value_luma,
+                    255,
+                    TextAlign::Right,
+                );
+            }
+
+            // Crisp single-line live system summary under "关于系统" when focused (zero allocation)
+            if is_about && focus > 0.25 {
+                let summary_vis = smoothstep(0.25, 1.0, focus);
+                let mut summary_buf: String<48> = String::new();
+                Self::format_about_summary(sys, &mut summary_buf);
+                p.draw_text(
+                    summary_buf.as_str(),
+                    -ROW_HALF_W + 40.0,
+                    15.5,
+                    11,
+                    luma::DIM,
+                    luma::scale_alpha(230, summary_vis),
+                    TextAlign::Left,
+                );
+            }
 
             // De-cardified center-focus optical accent: minimal bottom hairline + subtle corner ticks
             if focus > 0.04 {
+                let extra_h = if is_about { lerp(0.0, 8.5, focus) } else { 0.0 };
+                let line_y = 15.0 + extra_h;
                 let line_hw = lerp(ROW_HALF_W * 0.22, ROW_HALF_W - 6.0, focus);
                 let line_w = if armed_rollback { 1.6 } else { 1.2 };
                 let line_alpha = luma::scale_alpha(if armed_rollback { 255 } else { 225 }, focus);
                 p.stroke_line(
                     -line_hw,
-                    15.0,
+                    line_y,
                     line_hw,
-                    15.0,
+                    line_y,
                     line_w,
                     true,
                     luma::BRIGHT,
@@ -589,9 +726,9 @@ impl SettingsApp {
                 draw_focus_brackets_at(
                     p,
                     0.0,
-                    0.0,
+                    extra_h * 0.5,
                     ROW_HALF_W * 2.0 + 8.0,
-                    31.0,
+                    31.0 + extra_h,
                     5.5,
                     1.1,
                     tick_luma,
@@ -691,6 +828,7 @@ impl OrangeApp for SettingsApp {
     fn on_enter(&mut self, sys: &SystemSnapshot) {
         self.sync_snapshot(sys);
         self.rollback_armed = false;
+        self.pulse_row = None;
         self.exiting = false;
         self.pitch_cooldown_s = 0.0;
         self.imu_dt_accum = 0.0;
@@ -699,6 +837,7 @@ impl OrangeApp for SettingsApp {
 
     fn on_exit(&mut self) {
         self.rollback_armed = false;
+        self.pulse_row = None;
         self.exiting = true;
         self.pitch_cooldown_s = 0.0;
         self.imu_dt_accum = 0.0;
@@ -718,7 +857,7 @@ impl OrangeApp for SettingsApp {
                 self.step_selection(i32::from(steps), anim);
             }
             AppInput::CrownPress | AppInput::TempleTap | AppInput::NodConfirm => {
-                self.activate_selected(sys, cmds);
+                self.activate_selected(sys, anim, cmds);
             }
             AppInput::ImuMotion {
                 pitch_deg, dt_s, ..
@@ -733,10 +872,14 @@ impl OrangeApp for SettingsApp {
         &mut self,
         dt_s: f32,
         sys: &SystemSnapshot,
-        _anim: &mut DefaultAnimBank,
+        anim: &mut DefaultAnimBank,
         _cmds: &mut ShellCmdQueue,
     ) {
         self.sync_snapshot(sys);
+
+        if self.pulse_row.is_some() && anim.get(ANIM_VALUE_PULSE).is_none() {
+            self.pulse_row = None;
+        }
 
         if !dt_s.is_finite() || dt_s <= 0.0 {
             return;
@@ -761,6 +904,8 @@ impl OrangeApp for SettingsApp {
         hasher.write_u8(self.selected_idx as u8);
         hasher.write_f32_quantized(self.scroll_spring.value(), SCROLL_HASH_QUANT);
         hasher.write_bool(self.rollback_armed);
+        hasher.write_bool(self.about_show_ble);
+        hasher.write_u32(self.pulse_revision);
         // Hash every displayed field from SystemSnapshot.
         hasher.write_u8(self.cached.wake_mode.to_u8());
         hasher.write_u8(self.cached.distance_preset);
@@ -769,6 +914,13 @@ impl OrangeApp for SettingsApp {
         hasher.write_bool(self.cached.light_home);
         hasher.write_u8(self.cached.tap_sensitivity);
         hasher.write_bool(self.cached.font_ready);
+        // Only hash live AboutSystem telemetry (battery / BLE) when AboutSystem is on-screen so
+        // off-screen telemetry ticks never wake the GPU needlessly.
+        if project_row(SettingRow::AboutSystem.index(), self.scroll_spring.value()).is_visible() {
+            hasher.write_bool(self.cached.ble_connected);
+            hasher.write_u8(self.cached.battery_left_pct);
+            hasher.write_u8(self.cached.battery_right_pct);
+        }
     }
 
     fn render<B: RenderBackend>(
@@ -792,6 +944,25 @@ impl OrangeApp for SettingsApp {
             }
         }
 
+        // Sample optional tactile value-change pulse (`1.0 -> ~1.16 -> 1.0`) without spawning
+        // slots while idle or during outgoing `CloseToHub` transitions.
+        let value_pulse = if !self.exiting && self.pulse_row.is_some() {
+            if anim.get(ANIM_VALUE_PULSE).is_some() {
+                let s = anim.spring(ANIM_VALUE_PULSE, 1.0, SpringPreset::Bouncy);
+                if !anim.has_active() && libm::fabsf(s - 1.0) <= Spring1D::DEFAULT_EPS {
+                    self.pulse_row = None;
+                    1.0
+                } else {
+                    clamp(s, 0.88, 1.25)
+                }
+            } else {
+                self.pulse_row = None;
+                1.0
+            }
+        } else {
+            1.0
+        };
+
         let scroll_pos = self.scroll_spring.value();
 
         // Precompute projections and draw back-to-front (off-center rows first, focused row last)
@@ -811,7 +982,7 @@ impl OrangeApp for SettingsApp {
             projections[i] = project_row(i, scroll_pos);
         }
 
-        // Insertion sort by descending distance from `scroll_pos` (8 elements, zero allocation).
+        // Insertion sort by descending distance from `scroll_pos` (9 elements, zero allocation).
         for i in 1..SETTINGS_COUNT {
             let key = order[i];
             let key_dist = libm::fabsf((key as f32) - scroll_pos);
@@ -829,7 +1000,7 @@ impl OrangeApp for SettingsApp {
                 continue;
             }
             if let Some(row) = SettingRow::from_index(idx) {
-                self.render_row(painter, row, proj, sys);
+                self.render_row(painter, row, proj, sys, value_pulse);
             }
         }
 
@@ -1134,7 +1305,7 @@ mod tests {
         settle_app(&mut app, &sys, &mut anim);
         assert!((app.scroll_position() - 3.0).abs() < 1e-6);
 
-        // Clamp at upper bound (7)
+        // Clamp at upper bound (8)
         app.on_input(AppInput::CrownRotate(100), &sys, &mut anim, &mut cmds);
         assert_eq!(app.selected_index(), SETTINGS_COUNT - 1);
         app.on_input(AppInput::CrownRotate(i16::MAX), &sys, &mut anim, &mut cmds);
@@ -1318,10 +1489,24 @@ mod tests {
         app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
         assert!(cmds.is_empty());
 
-        // Row 7: StockRollback -> requires two confirmations
+        // Row 7: AboutSystem -> toggles battery vs BLE right-side badge (emits no ShellCmd)
+        cmds.clear();
+        app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+        assert_eq!(app.selected_row(), SettingRow::AboutSystem);
+        assert_eq!(app.selected_index(), 7);
+        assert!(!app.about_shows_ble());
+        app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
+        assert!(cmds.is_empty());
+        assert!(app.about_shows_ble());
+        app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+        assert!(cmds.is_empty());
+        assert!(!app.about_shows_ble());
+
+        // Row 8: StockRollback -> requires two confirmations
         cmds.clear();
         app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
         assert_eq!(app.selected_row(), SettingRow::StockRollback);
+        assert_eq!(app.selected_index(), 8);
         app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
         assert!(cmds.is_empty());
         assert!(app.is_rollback_armed());
@@ -1341,7 +1526,7 @@ mod tests {
         let mut cmds = ShellCmdQueue::new();
 
         app.on_enter(&sys);
-        app.on_input(AppInput::CrownRotate(7), &sys, &mut anim, &mut cmds);
+        app.on_input(AppInput::CrownRotate(8), &sys, &mut anim, &mut cmds);
         assert_eq!(app.selected_row(), SettingRow::StockRollback);
 
         // First press arms without emitting rollback.
@@ -1605,9 +1790,10 @@ mod tests {
             } if (*depth - depth::ELEVATED).abs() < 1e-4
         )));
 
-        // Scroll to bottom row (StockRollback) & arm confirmation -> renders "再次点击确认回退" + Rollback icon.
-        app.on_input(AppInput::CrownRotate(6), &sys, &mut anim, &mut cmds);
+        // Scroll to bottom row (StockRollback, index 8) & arm confirmation -> renders "再次点击确认回退" + Rollback icon.
+        app.on_input(AppInput::CrownRotate(7), &sys, &mut anim, &mut cmds);
         settle_app(&mut app, &sys, &mut anim);
+        assert_eq!(app.selected_row(), SettingRow::StockRollback);
         app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
         assert!(app.is_rollback_armed());
 
@@ -1627,7 +1813,11 @@ mod tests {
             c,
             MockCmd::DrawText { text, luma, .. } if text == "再次点击确认回退" && *luma == luma::BRIGHT
         )));
-        // Neighbor row 6 (离线中文字库) renders with book icon (`Icon::AppReader`) & fallback status.
+        // Neighbor row 7 (关于系统) renders above StockRollback, and row 6 (离线中文字库) remains visible.
+        assert!(backend.cmds.iter().any(|c| matches!(
+            c,
+            MockCmd::DrawText { text, .. } if text == "关于系统"
+        )));
         assert!(backend.cmds.iter().any(|c| matches!(
             c,
             MockCmd::DrawIcon {
@@ -1642,7 +1832,7 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_rows_render_expected_icons_labels_values_and_projection_curve() {
+    fn all_nine_rows_render_expected_icons_labels_values_and_projection_curve() {
         // Verify curved projection optical invariants across distances.
         let p0 = project_row(3, 3.0);
         let p1 = project_row(4, 3.0);
@@ -1665,7 +1855,14 @@ mod tests {
         assert_eq!(SettingsApp::brightness_to_pct(210), 82);
         assert_eq!(SettingsApp::brightness_to_pct(255), 100);
 
-        // Verify every single one of the 8 rows renders its icon, Chinese label, and value.
+        // Verify exact row indices: 0..=6 unchanged, AboutSystem = 7, StockRollback = 8.
+        assert_eq!(SETTINGS_COUNT, 9);
+        assert_eq!(SettingRow::Brightness.index(), 2);
+        assert_eq!(SettingRow::OfflineFont.index(), 6);
+        assert_eq!(SettingKind::AboutSystem.index(), 7);
+        assert_eq!(SettingKind::StockRollback.index(), 8);
+
+        // Verify every single one of the 9 rows renders its icon, Chinese label, and value.
         let mut app = SettingsApp::new();
         let sys = SystemSnapshot {
             wake_mode: WakeMode::HeadUp,
@@ -1675,6 +1872,9 @@ mod tests {
             light_home: true,   // 已开启
             tap_sensitivity: 2, // 高（灵敏）
             font_ready: true,   // 已就绪
+            ble_connected: true,
+            battery_left_pct: 82,
+            battery_right_pct: 82,
             ..Default::default()
         };
 
@@ -1686,6 +1886,7 @@ mod tests {
             (Icon::DoNotDisturb, "桌面轻打扰", "已开启"),
             (Icon::Handoff, "轻敲灵敏度", "高（灵敏）"),
             (Icon::AppReader, "离线中文字库", "已就绪"),
+            (Icon::Glasses, "关于系统", "L82% R82%"),
             (Icon::Rollback, "安全回退原厂 OS", "点击回退"),
         ];
 
@@ -1730,6 +1931,226 @@ mod tests {
                 "row {i} missing centered value {exp_val}"
             );
         }
+    }
+
+    #[test]
+    fn about_system_row_formats_live_font_ble_and_battery_and_alternates_badge() {
+        let mut app = SettingsApp::new();
+        let mut sys = SystemSnapshot {
+            font_ready: true,
+            ble_connected: true,
+            battery_left_pct: 84,
+            battery_right_pct: 79,
+            ..Default::default()
+        };
+        let mut anim = DefaultAnimBank::new();
+        let mut cmds = ShellCmdQueue::new();
+        let mut hits = HitTable::new();
+
+        // Check all 4 zero-allocation summary combinations.
+        let mut buf: String<48> = String::new();
+        SettingsApp::format_about_summary(&sys, &mut buf);
+        assert_eq!(buf.as_str(), "OS 0.5 · 中文字库 · BLE已连");
+
+        sys.ble_connected = false;
+        SettingsApp::format_about_summary(&sys, &mut buf);
+        assert_eq!(buf.as_str(), "OS 0.5 · 中文字库 · BLE待机");
+
+        sys.font_ready = false;
+        SettingsApp::format_about_summary(&sys, &mut buf);
+        assert_eq!(buf.as_str(), "OS 0.5 · ASCII · BLE待机");
+
+        sys.ble_connected = true;
+        SettingsApp::format_about_summary(&sys, &mut buf);
+        assert_eq!(buf.as_str(), "OS 0.5 · ASCII · BLE已连");
+
+        // Navigate to AboutSystem (index 7) and verify rendered battery badge + focused summary.
+        sys.font_ready = true;
+        sys.ble_connected = true;
+        app.on_enter(&sys);
+        app.on_input(AppInput::CrownRotate(7), &sys, &mut anim, &mut cmds);
+        settle_app(&mut app, &sys, &mut anim);
+        assert_eq!(app.selected_row(), SettingRow::AboutSystem);
+
+        let mut backend = MockBackend::default();
+        {
+            let mut painter = StereoPainter::new(&mut backend);
+            app.render(&mut painter, &sys, &mut anim, &mut hits);
+        }
+        assert!(backend.cmds.iter().any(|c| matches!(
+            c,
+            MockCmd::DrawText { text, .. } if text == "L84% R79%"
+        )));
+        assert!(backend.cmds.iter().any(|c| matches!(
+            c,
+            MockCmd::DrawText { text, size_px, .. }
+                if text == "OS 0.5 · 中文字库 · BLE已连" && *size_px <= 12
+        )));
+        // Strict de-cardified rule still holds on AboutSystem!
+        assert!(
+            !backend
+                .cmds
+                .iter()
+                .any(|c| matches!(c, MockCmd::StrokeRect | MockCmd::FillRect))
+        );
+
+        // Clicking AboutSystem toggles right badge to live BLE status ("BLE已连" / "离线").
+        app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
+        assert!(cmds.is_empty());
+        assert!(app.about_shows_ble());
+        settle_app(&mut app, &sys, &mut anim);
+
+        backend.cmds.clear();
+        {
+            let mut painter = StereoPainter::new(&mut backend);
+            app.render(&mut painter, &sys, &mut anim, &mut hits);
+        }
+        assert!(backend.cmds.iter().any(|c| matches!(
+            c,
+            MockCmd::DrawText { text, .. } if text == "BLE已连"
+        )));
+
+        // Disconnecting BLE & falling back to ASCII updates both badge ("离线"), summary, and state_hash!
+        let h_before = compute_hash(&app);
+        sys.ble_connected = false;
+        sys.font_ready = false;
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        assert_ne!(compute_hash(&app), h_before);
+
+        backend.cmds.clear();
+        {
+            let mut painter = StereoPainter::new(&mut backend);
+            app.render(&mut painter, &sys, &mut anim, &mut hits);
+        }
+        assert!(backend.cmds.iter().any(|c| matches!(
+            c,
+            MockCmd::DrawText { text, .. } if text == "离线"
+        )));
+        assert!(backend.cmds.iter().any(|c| matches!(
+            c,
+            MockCmd::DrawText { text, .. } if text == "OS 0.5 · ASCII · BLE待机"
+        )));
+    }
+
+    #[test]
+    fn value_change_tactile_pulse_pops_and_settles_to_zero_redraw() {
+        let mut app = SettingsApp::new();
+        let mut sys = SystemSnapshot::default();
+        let mut anim = DefaultAnimBank::new();
+        let mut cmds = ShellCmdQueue::new();
+        let mut hits = HitTable::new();
+        let mut tracker = DirtyTracker::new();
+
+        // Scroll to Brightness (index 2) and settle completely first.
+        app.on_enter(&sys);
+        app.on_input(AppInput::CrownRotate(2), &sys, &mut anim, &mut cmds);
+        settle_app(&mut app, &sys, &mut anim);
+        assert_eq!(app.selected_row(), SettingRow::Brightness);
+        assert!(!anim.has_active());
+
+        // Capture settled baseline icon size on Brightness row.
+        let mut baseline_backend = MockBackend::default();
+        {
+            let mut painter = StereoPainter::new(&mut baseline_backend);
+            app.render(&mut painter, &sys, &mut anim, &mut hits);
+        }
+        let base_icon_size = baseline_backend
+            .cmds
+            .iter()
+            .find_map(|c| match c {
+                MockCmd::DrawIcon {
+                    icon: Icon::Brightness,
+                    size,
+                    ..
+                } => Some(*size),
+                _ => None,
+            })
+            .expect("baseline Brightness icon missing");
+
+        // Confirm Brightness -> emits StepBrightness AND launches ANIM_VALUE_PULSE Bouncy impulse!
+        cmds.clear();
+        app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
+        assert_eq!(cmds.len(), 1);
+        assert!(anim.has_active(), "confirming setting must wake ANIM_VALUE_PULSE");
+        sys.brightness = (sys.brightness as i16 + BRIGHTNESS_STEP).min(255) as u8;
+
+        // Sample first 0.35s (21 frames at 60 Hz): verify ~1.16x peak and visual settle near 1.0x.
+        let mut max_pulse = 1.0f32;
+        let mut max_icon_size = base_icon_size;
+        for _ in 0..21 {
+            anim.begin_frame(1.0 / 60.0);
+            app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+            let mut backend = MockBackend::default();
+            {
+                let mut painter = StereoPainter::new(&mut backend);
+                app.render(&mut painter, &sys, &mut anim, &mut hits);
+            }
+            anim.end_frame();
+
+            if let Some(p) = anim.get(ANIM_VALUE_PULSE)
+                && p > max_pulse
+            {
+                max_pulse = p;
+            }
+            if let Some(sz) = backend.cmds.iter().find_map(|c| match c {
+                MockCmd::DrawIcon {
+                    icon: Icon::Brightness,
+                    size,
+                    ..
+                } => Some(*size),
+                _ => None,
+            }) && sz > max_icon_size
+            {
+                max_icon_size = sz;
+            }
+        }
+        assert!(
+            (1.13..=1.20).contains(&max_pulse),
+            "expected Bouncy pulse peak around ~1.16x, got {max_pulse}"
+        );
+        assert!(
+            max_icon_size > base_icon_size * 1.12,
+            "expected pulsed Brightness icon to scale visibly (base={base_icon_size}, peak={max_icon_size})"
+        );
+        let at_350ms = anim.get(ANIM_VALUE_PULSE).unwrap_or(1.0);
+        assert!(
+            (at_350ms - 1.0).abs() < 0.03,
+            "expected value pulse to visually settle near 1.0 within 0.35s, got {at_350ms}"
+        );
+
+        // Advance until full spring settlement -> AnimBank has zero active slots & DirtyTracker gates GPU!
+        for _ in 0..60 {
+            anim.begin_frame(1.0 / 60.0);
+            app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+            let mut backend = MockBackend::default();
+            {
+                let mut painter = StereoPainter::new(&mut backend);
+                app.render(&mut painter, &sys, &mut anim, &mut hits);
+            }
+            anim.end_frame();
+        }
+        assert!(
+            !anim.has_active(),
+            "ANIM_VALUE_PULSE must converge cleanly to has_active() == false"
+        );
+
+        let settled_h = compute_hash(&app);
+        tracker.update(
+            settled_h,
+            anim.has_active(),
+            app.capabilities().continuous_render,
+        );
+        tracker.mark_rendered();
+
+        anim.begin_frame(1.0 / 60.0);
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        anim.end_frame();
+        tracker.update(
+            compute_hash(&app),
+            anim.has_active(),
+            app.capabilities().continuous_render,
+        );
+        assert!(!tracker.needs_render(), "settled pulse must yield zero idle redraws");
     }
 
     #[test]
