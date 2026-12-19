@@ -29,7 +29,7 @@ pub use fallback::{FONT_6X10, FONT_8X16, fallback_advance_x, fallback_line_heigh
 pub use layout::{char_advance, is_cjk_breakable, line_height, measure_line, wrap_text};
 pub use raster::{MAX_EDGES, MAX_GLYPH_DIM, RasterMetrics, RasterScratch, Rasterizer, rasterize_glyph};
 pub use source::{CachedReader, FontData};
-pub use ttf::{GlyphBBox, MAX_COMPOSITE_DEPTH, OutlineSink, TtfError, TtfFont};
+pub use ttf::{GlyphBBox, GlyphHeader, MAX_COMPOSITE_DEPTH, OutlineSink, TtfError, TtfFont};
 
 #[cfg(test)]
 mod tests;

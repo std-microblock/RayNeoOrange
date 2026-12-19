@@ -8,7 +8,7 @@
 use crate::source::{CachedReader, FontData};
 
 /// Maximum recursion depth when decoding nested TrueType composite glyphs.
-pub const MAX_COMPOSITE_DEPTH: u8 = 4;
+pub const MAX_COMPOSITE_DEPTH: u8 = 8;
 
 // Simple glyph point flag bits.
 const FLAG_ON_CURVE: u8 = 0x01;
@@ -64,6 +64,21 @@ pub struct GlyphBBox {
     pub y_min: i16,
     pub x_max: i16,
     pub y_max: i16,
+}
+
+/// Decoded `glyf` table record header for a single glyph ID.
+///
+/// Allows callers (such as [`crate::GlyphAtlas`] and [`crate::rasterize_glyph`]) to resolve
+/// `loca` and the 10-byte `glyf` header once and pass it straight into outline decoding,
+/// avoiding redundant `loca`/`glyf` flash reads on streaming SPI NAND sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlyphHeader {
+    /// Contour count (`> 0` simple glyph, `< 0` composite glyph, `0` empty).
+    pub num_contours: i16,
+    /// Font-unit bounding box (`Y`-up).
+    pub bbox: GlyphBBox,
+    abs_start: usize,
+    abs_end: usize,
 }
 
 /// Streaming outline receiver invoked by [`TtfFont::glyph_outline`].
@@ -317,8 +332,13 @@ impl TtfFont {
                 if rank > cmap4_rank && sub_abs + 14 <= cmap_end {
                     let seg_count_x2 = r.be_u16_at(sub_abs + 6).unwrap_or(0);
                     let seg_count = seg_count_x2 / 2;
-                    let arrays_end = sub_abs + 16 + (seg_count as usize) * 8;
-                    if seg_count > 0 && arrays_end <= cmap_end {
+                    let arrays_end = sub_abs
+                        .checked_add(16)
+                        .and_then(|v| v.checked_add((seg_count as usize) * 8));
+                    if (seg_count_x2 & 1) == 0
+                        && seg_count > 0
+                        && arrays_end.is_some_and(|e| e <= cmap_end)
+                    {
                         cmap4_offset = sub_abs as u32;
                         cmap4_seg_count = seg_count;
                         cmap4_rank = rank;
@@ -334,8 +354,11 @@ impl TtfFont {
                 };
                 if rank > cmap12_rank && sub_abs + 16 <= cmap_end {
                     let num_groups = r.be_u32_at(sub_abs + 12).unwrap_or(0);
-                    let groups_bytes = (num_groups as usize).saturating_mul(12);
-                    if num_groups > 0 && sub_abs.saturating_add(16 + groups_bytes) <= cmap_end {
+                    let groups_end = (num_groups as usize)
+                        .checked_mul(12)
+                        .and_then(|gb| gb.checked_add(16))
+                        .and_then(|total| sub_abs.checked_add(total));
+                    if num_groups > 0 && groups_end.is_some_and(|e| e <= cmap_end) {
                         cmap12_offset = sub_abs as u32;
                         cmap12_num_groups = num_groups;
                         cmap12_rank = rank;
@@ -567,26 +590,40 @@ impl TtfFont {
         Some((start, end))
     }
 
+    /// Resolve `loca` and read the 10-byte `glyf` header (`num_contours` + `bbox`) in one pass.
+    ///
+    /// Returns `None` for empty glyphs (e.g. space, `\u{3000}`) or out-of-range glyph IDs.
+    pub fn glyph_header<D: FontData + ?Sized>(&self, data: &D, gid: u16) -> Option<GlyphHeader> {
+        let (rel_start, rel_end) = self.glyph_range(data, gid)?;
+        if rel_end - rel_start < 10 {
+            return None;
+        }
+        let abs_start = self.glyf.offset as usize + rel_start;
+        let abs_end = self.glyf.offset as usize + rel_end;
+        let mut r = CachedReader::<D, 32>::new(data);
+        let num_contours = r.be_i16_at(abs_start)?;
+        let x_min = r.be_i16_at(abs_start + 2)?;
+        let y_min = r.be_i16_at(abs_start + 4)?;
+        let x_max = r.be_i16_at(abs_start + 6)?;
+        let y_max = r.be_i16_at(abs_start + 8)?;
+        Some(GlyphHeader {
+            num_contours,
+            bbox: GlyphBBox {
+                x_min,
+                y_min,
+                x_max,
+                y_max,
+            },
+            abs_start,
+            abs_end,
+        })
+    }
+
     /// Read the font-unit bounding box of glyph `gid` from its `glyf` header.
     ///
     /// Returns `None` if the glyph has no outline (e.g. whitespace).
     pub fn glyph_bbox<D: FontData + ?Sized>(&self, data: &D, gid: u16) -> Option<GlyphBBox> {
-        let (start, end) = self.glyph_range(data, gid)?;
-        if end - start < 10 {
-            return None;
-        }
-        let mut r = CachedReader::<D, 32>::new(data);
-        let off = self.glyf.offset as usize + start;
-        let x_min = r.be_i16_at(off + 2)?;
-        let y_min = r.be_i16_at(off + 4)?;
-        let x_max = r.be_i16_at(off + 6)?;
-        let y_max = r.be_i16_at(off + 8)?;
-        Some(GlyphBBox {
-            x_min,
-            y_min,
-            x_max,
-            y_max,
-        })
+        self.glyph_header(data, gid).map(|h| h.bbox)
     }
 
     /// Stream the quadratic Bézier contours of glyph `gid` into `sink`.
@@ -606,6 +643,17 @@ impl TtfFont {
         self.decode_glyph(data, gid, Affine::IDENTITY, 0, sink)
     }
 
+    /// Stream the quadratic Bézier contours of a pre-resolved [`GlyphHeader`] into `sink`,
+    /// skipping redundant `loca` and `glyf`-header lookups.
+    pub fn glyph_outline_from_header<D: FontData + ?Sized>(
+        &self,
+        data: &D,
+        header: GlyphHeader,
+        sink: &mut impl OutlineSink,
+    ) -> bool {
+        self.decode_glyph_header(data, header, Affine::IDENTITY, 0, sink)
+    }
+
     fn decode_glyph<D: FontData + ?Sized>(
         &self,
         data: &D,
@@ -614,27 +662,34 @@ impl TtfFont {
         depth: u8,
         sink: &mut impl OutlineSink,
     ) -> bool {
-        let Some((rel_start, rel_end)) = self.glyph_range(data, gid) else {
+        let Some(header) = self.glyph_header(data, gid) else {
             return false;
         };
-        if rel_end - rel_start < 10 {
-            return false;
-        }
+        self.decode_glyph_header(data, header, xf, depth, sink)
+    }
 
-        let abs_start = self.glyf.offset as usize + rel_start;
-        let abs_end = self.glyf.offset as usize + rel_end;
-        let mut hdr = CachedReader::<D, 32>::new(data);
-        let Some(num_contours) = hdr.be_i16_at(abs_start) else {
-            return false;
-        };
-
-        if num_contours > 0 {
-            self.decode_simple_glyph(data, abs_start, abs_end, num_contours as usize, xf, sink)
-        } else if num_contours < 0 {
+    fn decode_glyph_header<D: FontData + ?Sized>(
+        &self,
+        data: &D,
+        header: GlyphHeader,
+        xf: Affine,
+        depth: u8,
+        sink: &mut impl OutlineSink,
+    ) -> bool {
+        if header.num_contours > 0 {
+            self.decode_simple_glyph(
+                data,
+                header.abs_start,
+                header.abs_end,
+                header.num_contours as usize,
+                xf,
+                sink,
+            )
+        } else if header.num_contours < 0 {
             if depth >= MAX_COMPOSITE_DEPTH {
                 return false;
             }
-            self.decode_composite_glyph(data, abs_start, abs_end, xf, depth, sink)
+            self.decode_composite_glyph(data, header.abs_start, header.abs_end, xf, depth, sink)
         } else {
             false
         }
@@ -650,7 +705,12 @@ impl TtfFont {
         sink: &mut impl OutlineSink,
     ) -> bool {
         let end_pts_off = abs_start + 10;
-        let inst_len_off = end_pts_off + num_contours * 2;
+        let Some(inst_len_off) = num_contours
+            .checked_mul(2)
+            .and_then(|n| end_pts_off.checked_add(n))
+        else {
+            return false;
+        };
         if inst_len_off + 2 > abs_end {
             return false;
         }
@@ -663,15 +723,18 @@ impl TtfFont {
         let Some(inst_len) = scan.be_u16_at(inst_len_off) else {
             return false;
         };
-        let flags_off = inst_len_off + 2 + inst_len as usize;
+        let Some(flags_off) = (inst_len_off + 2).checked_add(inst_len as usize) else {
+            return false;
+        };
         if flags_off > abs_end {
             return false;
         }
 
-        // Pass 1: scan RLE flags stream to locate xCoordinates and yCoordinates offsets.
+        // Pass 1: scan RLE flags stream to locate and bounds-check xCoordinates and yCoordinates.
         scan.seek(flags_off);
         let mut pts_seen = 0usize;
         let mut x_bytes = 0usize;
+        let mut y_bytes = 0usize;
         while pts_seen < num_points {
             if scan.pos() >= abs_end {
                 return false;
@@ -697,13 +760,26 @@ impl TtfFont {
             } else {
                 2usize
             };
-            x_bytes += x_w * count;
+            let y_w = if (flag & FLAG_Y_SHORT) != 0 {
+                1usize
+            } else if (flag & FLAG_Y_SAME_OR_POS) != 0 {
+                0usize
+            } else {
+                2usize
+            };
+            x_bytes = x_bytes.saturating_add(x_w * count);
+            y_bytes = y_bytes.saturating_add(y_w * count);
             pts_seen += count;
         }
 
         let x_off = scan.pos();
-        let y_off = x_off.saturating_add(x_bytes);
-        if y_off > abs_end {
+        let Some(y_off) = x_off.checked_add(x_bytes) else {
+            return false;
+        };
+        let Some(coords_end) = y_off.checked_add(y_bytes) else {
+            return false;
+        };
+        if coords_end > abs_end {
             return false;
         }
 

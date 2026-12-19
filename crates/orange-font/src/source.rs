@@ -136,15 +136,38 @@ impl<'a, D: FontData + ?Sized, const BUF: usize> CachedReader<'a, D, BUF> {
         }
         // Align window start down to a power-of-two chunk boundary if `offset..end`
         // still fits within that aligned window; otherwise start directly at `offset`.
-        let aligned = if BUF.is_power_of_two() {
+        let mut start = if BUF.is_power_of_two() {
             let base = offset & !(BUF - 1);
             if end <= base + BUF { base } else { offset }
         } else {
             offset
         };
-        let n = self.data.read_at(aligned, &mut self.buf);
-        self.buf_start = aligned;
-        self.buf_len = n;
+        let want = (self.total_len - start).min(BUF);
+        let mut total = self.data.read_at(start, &mut self.buf[..want]);
+        if start + total < end {
+            // If a short-read paged backend stopped before reaching `offset`,
+            // re-anchor directly at `offset` instead of discarding intermediate pages.
+            if start < offset && start + total <= offset {
+                start = offset;
+                let want2 = (self.total_len - start).min(BUF);
+                total = self.data.read_at(start, &mut self.buf[..want2]);
+            }
+            while start + total < end && total < BUF {
+                let want_rem = (self.total_len - (start + total)).min(BUF - total);
+                if want_rem == 0 {
+                    break;
+                }
+                let n = self
+                    .data
+                    .read_at(start + total, &mut self.buf[total..total + want_rem]);
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+        }
+        self.buf_start = start;
+        self.buf_len = total;
         offset >= self.buf_start && end <= self.buf_start + self.buf_len
     }
 

@@ -18,9 +18,9 @@
 use libm::{ceilf, floorf};
 
 use crate::fallback::{fallback_advance_x, rasterize_fallback};
-use crate::raster::{RasterScratch, rasterize_glyph};
+use crate::raster::{RasterScratch, rasterize_glyph_with_header};
 use crate::source::FontData;
-use crate::ttf::TtfFont;
+use crate::ttf::{GlyphHeader, TtfFont};
 
 /// Cell pitch in pixels for the small glyph bucket (`23×23` usable + 1 px guard band).
 pub const SMALL_CELL_SIZE: usize = 24;
@@ -331,24 +331,31 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
 
         self.misses = self.misses.wrapping_add(1);
 
-        // Check if this glyph is empty (whitespace / zero-area) before consuming a cell.
+        // Check if this glyph is empty (whitespace / zero-area) before consuming a cell,
+        // resolving `hmtx`, `loca`, and the 10-byte `glyf` header only once per cache miss.
         let ttf_gid = match (font, data) {
             (Some(f), Some(d)) => f.glyph_id(d, ch),
             _ => None,
         };
 
+        let mut resolved_ttf: Option<(GlyphHeader, f32, f32)> = None;
         let (use_large, empty_advance) = if let (Some(f), Some(d), Some(gid)) = (font, data, ttf_gid)
         {
             let scale = f.scale_for_px(size_px as f32);
             let (adv_units, _) = f.hmetrics(d, gid);
             let advance_x = adv_units as f32 * scale;
 
-            match f.glyph_bbox(d, gid) {
+            match f.glyph_header(d, gid) {
                 None => (false, Some(advance_x)),
-                Some(bbox) if bbox.x_min >= bbox.x_max || bbox.y_min >= bbox.y_max => {
+                Some(hdr)
+                    if hdr.num_contours == 0
+                        || hdr.bbox.x_min >= hdr.bbox.x_max
+                        || hdr.bbox.y_min >= hdr.bbox.y_max =>
+                {
                     (false, Some(advance_x))
                 }
-                Some(bbox) => {
+                Some(hdr) => {
+                    let bbox = hdr.bbox;
                     let est_w = (ceilf(bbox.x_max as f32 * scale)
                         - floorf(bbox.x_min as f32 * scale))
                     .max(0.0) as usize;
@@ -358,6 +365,7 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
                     if est_w == 0 || est_h == 0 {
                         (false, Some(advance_x))
                     } else {
+                        resolved_ttf = Some((hdr, advance_x, scale));
                         let large = size_px > SMALL_MAX_SIZE_PX
                             || est_w > SMALL_USABLE
                             || est_h > SMALL_USABLE;
@@ -365,7 +373,7 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
                     }
                 }
             }
-        } else if ch == ' ' || (ch as u32) < 0x20 {
+        } else if ch == ' ' || ch == '\u{00A0}' || ch == '\u{3000}' || (ch as u32) < 0x20 {
             (false, Some(fallback_advance_x(ch, size_px)))
         } else {
             (size_px > SMALL_MAX_SIZE_PX, None)
@@ -385,12 +393,9 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
 
         let Some((slot_idx, cell_x, cell_y, usable)) = self.allocate_cell(use_large) else {
             // Degenerate atlas with 0 capacity.
-            let advance_x = match (font, data, ttf_gid) {
-                (Some(f), Some(d), Some(gid)) => {
-                    let (aw, _) = f.hmetrics(d, gid);
-                    aw as f32 * f.scale_for_px(size_px as f32)
-                }
-                _ => fallback_advance_x(ch, size_px),
+            let advance_x = match resolved_ttf {
+                Some((_, adv, _)) => adv,
+                None => fallback_advance_x(ch, size_px),
             };
             return GlyphEntry {
                 advance_x,
@@ -403,12 +408,15 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
 
         let origin_off = cell_y * W + cell_x;
         let flat = self.pixels.as_flattened_mut();
-        let metrics = if let (Some(f), Some(d), Some(gid)) = (font, data, ttf_gid) {
-            rasterize_glyph(
+        let metrics = if let (Some(f), Some(d), Some((hdr, advance_x, scale))) =
+            (font, data, resolved_ttf)
+        {
+            rasterize_glyph_with_header(
                 f,
                 d,
-                gid,
-                size_px as f32,
+                hdr,
+                advance_x,
+                scale,
                 usable,
                 usable,
                 &mut self.scratch,

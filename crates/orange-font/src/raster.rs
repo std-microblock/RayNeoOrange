@@ -11,7 +11,7 @@
 use libm::{ceilf, fabsf, floorf, sqrtf};
 
 use crate::source::FontData;
-use crate::ttf::{OutlineSink, TtfFont};
+use crate::ttf::{GlyphHeader, OutlineSink, TtfFont};
 
 /// Nominal edge budget reference for scanline rasterization profiling.
 pub const MAX_EDGES: usize = 768;
@@ -176,6 +176,9 @@ impl<'a> Rasterizer<'a> {
         let dx = p1x - p0x;
         let dy = p1y - p0y;
         let dxdy = dx / dy;
+        if !dxdy.is_finite() {
+            return;
+        }
 
         if p0y < 0.0 {
             p0x += -p0y * dxdy;
@@ -186,6 +189,9 @@ impl<'a> Rasterizer<'a> {
             p1y = h_f;
         }
         let _ = p1x;
+        if p0y >= p1y {
+            return;
+        }
 
         let y_start = (floorf(p0y) as i32).max(0);
         let y_end = (ceilf(p1y) as i32).min(self.height as i32);
@@ -210,36 +216,42 @@ impl<'a> Rasterizer<'a> {
             let col_a = floorf(xa) as i32;
             let col_b = floorf(xb) as i32;
 
+            if col_a >= w_i32 {
+                continue;
+            }
+            if col_b < 0 {
+                self.scratch.acc[row_off] += dir * seg_dy;
+                continue;
+            }
+
             if col_a == col_b {
                 let sdy = dir * seg_dy;
-                if col_a < 0 {
-                    self.scratch.acc[row_off] += sdy;
-                } else if col_a < w_i32 {
-                    let xm = 0.5 * (xa + xb) - col_a as f32;
-                    let area = sdy * (1.0 - xm);
-                    let c = col_a as usize;
-                    self.scratch.acc[row_off + c] += area;
-                    self.scratch.acc[row_off + c + 1] += sdy - area;
-                }
+                let xm = 0.5 * (xa + xb) - col_a as f32;
+                let area = sdy * (1.0 - xm);
+                let c = col_a as usize;
+                self.scratch.acc[row_off + c] += area;
+                self.scratch.acc[row_off + c + 1] += sdy - area;
             } else {
                 let inv_span_x = 1.0 / (xb - xa);
                 let mut cur_x = xa;
                 let mut c = col_a;
-                while c <= col_b {
+                // Collapse all negative columns (< 0) into a single O(1) prefix-sum contribution.
+                if c < 0 {
+                    let frac0 = -cur_x * inv_span_x;
+                    self.scratch.acc[row_off] += dir * seg_dy * frac0;
+                    cur_x = 0.0;
+                    c = 0;
+                }
+                let c_end = col_b.min(w_i32 - 1);
+                while c <= c_end {
                     let next_x = if c == col_b { xb } else { (c + 1) as f32 };
                     let frac = (next_x - cur_x) * inv_span_x;
                     let sdy = dir * seg_dy * frac;
-                    if c < 0 {
-                        self.scratch.acc[row_off] += sdy;
-                    } else if c < w_i32 {
-                        let xm = 0.5 * (cur_x + next_x) - c as f32;
-                        let area = sdy * (1.0 - xm);
-                        let cu = c as usize;
-                        self.scratch.acc[row_off + cu] += area;
-                        self.scratch.acc[row_off + cu + 1] += sdy - area;
-                    } else {
-                        break;
-                    }
+                    let xm = 0.5 * (cur_x + next_x) - c as f32;
+                    let area = sdy * (1.0 - xm);
+                    let cu = c as usize;
+                    self.scratch.acc[row_off + cu] += area;
+                    self.scratch.acc[row_off + cu + 1] += sdy - area;
                     cur_x = next_x;
                     c += 1;
                 }
@@ -367,7 +379,7 @@ pub fn rasterize_glyph<D: FontData + ?Sized>(
     let (adv_units, _lsb) = font.hmetrics(data, gid);
     let advance_x = adv_units as f32 * scale;
 
-    let Some(bbox) = font.glyph_bbox(data, gid) else {
+    let Some(header) = font.glyph_header(data, gid) else {
         return RasterMetrics {
             width: 0,
             height: 0,
@@ -377,7 +389,36 @@ pub fn rasterize_glyph<D: FontData + ?Sized>(
         };
     };
 
-    if bbox.x_min >= bbox.x_max || bbox.y_min >= bbox.y_max {
+    rasterize_glyph_with_header(
+        font,
+        data,
+        header,
+        advance_x,
+        scale,
+        max_w,
+        max_h,
+        scratch,
+        out,
+        out_stride,
+    )
+}
+
+/// Rasterize a pre-resolved [`GlyphHeader`] without re-reading `hmtx`, `loca`, or the `glyf` header.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rasterize_glyph_with_header<D: FontData + ?Sized>(
+    font: &TtfFont,
+    data: &D,
+    header: GlyphHeader,
+    advance_x: f32,
+    scale: f32,
+    max_w: usize,
+    max_h: usize,
+    scratch: &mut RasterScratch,
+    out: &mut [u8],
+    out_stride: usize,
+) -> RasterMetrics {
+    let bbox = header.bbox;
+    if header.num_contours == 0 || bbox.x_min >= bbox.x_max || bbox.y_min >= bbox.y_max {
         return RasterMetrics {
             width: 0,
             height: 0,
@@ -408,7 +449,7 @@ pub fn rasterize_glyph<D: FontData + ?Sized>(
     }
 
     let mut rast = Rasterizer::new(scratch, w, h, scale, -(x0 as f32), y_top as f32);
-    let has_outline = font.glyph_outline(data, gid, &mut rast);
+    let has_outline = font.glyph_outline_from_header(data, header, &mut rast);
     if !has_outline {
         return RasterMetrics {
             width: 0,

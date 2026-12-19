@@ -231,7 +231,7 @@ const fn fallback_mode(size_px: u8) -> (usize, bool) {
 #[inline]
 pub fn fallback_advance_x(ch: char, size_px: u8) -> f32 {
     let code = ch as u32;
-    if code >= ASCII_FIRST as u32 && code <= ASCII_LAST as u32 {
+    if (code >= ASCII_FIRST as u32 && code <= ASCII_LAST as u32) || ch == '\u{00A0}' {
         let (scale, big) = fallback_mode(size_px);
         let base = if big { 8 } else { 6 };
         (base * scale) as f32
@@ -262,7 +262,7 @@ pub fn rasterize_fallback(
 ) -> RasterMetrics {
     let code = ch as u32;
     let advance_x = fallback_advance_x(ch, size_px);
-    if ch == ' ' || code < ASCII_FIRST as u32 {
+    if ch == ' ' || ch == '\u{00A0}' || ch == '\u{3000}' || code < ASCII_FIRST as u32 {
         return RasterMetrics {
             width: 0,
             height: 0,

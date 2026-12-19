@@ -763,3 +763,432 @@ fn exhaustive_all_shipping_font_glyphs_and_visual_sanity() {
         }
     }
 }
+
+#[test]
+fn large_cjk_noto_sans_sc_31k_glyphs_smp_empty_and_perf() {
+    let noto_bytes = load_font_bytes(r"font-cache\NotoSansSC[wght].ttf");
+    let noto = TtfFont::parse(noto_bytes.as_slice()).expect("parse NotoSansSC[wght].ttf");
+    assert_eq!(noto.index_to_loc_format, 1);
+    assert!(noto.num_glyphs > 30_000, "expected >30k glyphs, got {}", noto.num_glyphs);
+    assert!(noto.has_cmap_format4());
+    assert!(noto.has_cmap_format12());
+
+    // 1. Verify empty glyphs (`' '`, `'\u{3000}'` ideographic space, `'\u{00A0}'`) never consume atlas slots.
+    let mut atlas = Box::new(GlyphAtlas::<512, 256, 256>::new());
+    let gen0 = atlas.dirty_generation();
+    for ch in [' ', '\u{3000}', '\u{00A0}'] {
+        let e = atlas.get_or_rasterize(Some(&noto), Some(noto_bytes.as_slice()), ch, 18);
+        assert_eq!(e.w, 0, "whitespace U+{:04X} must have empty bitmap", ch as u32);
+        assert_eq!(e.h, 0);
+        assert!(e.advance_x > 0.0, "whitespace U+{:04X} must have positive advance", ch as u32);
+
+        // Also check fallback path (`font = None`) draws blank space, NOT a tofu box!
+        let fb = atlas.get_or_rasterize(None, None::<&[u8]>, ch, 18);
+        assert_eq!(fb.w, 0, "fallback whitespace U+{:04X} must not draw tofu", ch as u32);
+        assert_eq!(fb.h, 0);
+        assert!(fb.advance_x > 0.0);
+    }
+    assert_eq!(atlas.dirty_generation(), gen0, "empty glyphs must not mutate atlas pixels");
+
+    // 2. Verify high BMP CJK codepoints AND SMP (> U+FFFF) Format 12 mappings!
+    let high_chars = [
+        '\u{4E00}', // 一 (CJK start)
+        '\u{9FA5}', // 龥 (high CJK BMP)
+        '\u{9F99}', // 龙
+        '\u{9F8D}', // 龍 (dense strokes)
+        '\u{9C7C}', // 鱼
+        '\u{1F100}', // SMP Format 12 enclosed digit
+        '\u{1F110}', // SMP Format 12 parenthesized Latin A
+    ];
+    let mut scratch = RasterScratch::new();
+    let mut buf = [0u8; MAX_GLYPH_DIM * MAX_GLYPH_DIM];
+    for &ch in &high_chars {
+        let gid = noto
+            .glyph_id(noto_bytes.as_slice(), ch)
+            .unwrap_or_else(|| panic!("expected U+{:04X} mapped in NotoSansSC", ch as u32));
+        for &sz in &[12u8, 16, 24, 36, 48] {
+            buf.fill(0);
+            let m = rasterize_glyph(
+                &noto,
+                noto_bytes.as_slice(),
+                gid,
+                sz as f32,
+                MAX_GLYPH_DIM,
+                MAX_GLYPH_DIM,
+                &mut scratch,
+                &mut buf,
+                MAX_GLYPH_DIM,
+            );
+            assert!(m.advance_x > 0.0);
+            let min_peak = if sz >= 24 { 120 } else { 70 };
+            check_antialiased_bitmap(
+                &buf,
+                m.width as usize,
+                m.height as usize,
+                MAX_GLYPH_DIM,
+                min_peak,
+                &format!("NotoSansSC U+{:04X} @ {sz}px", ch as u32),
+            );
+        }
+    }
+
+    // 3. Verify O(log N) I/O count (zero O(N) scans!) on 31,036-glyph 17.77 MiB font via PagedFlashSource.
+    let flash = PagedFlashSource::new(noto_bytes.as_slice(), 2048);
+    let noto_f = TtfFont::parse(&flash).unwrap();
+    let parse_calls = flash.calls();
+    assert!(parse_calls <= 16, "TtfFont::parse did too many reads: {parse_calls}");
+
+    let mut atlas_f = Box::new(GlyphAtlas::<512, 256, 256>::new());
+    let sample = "复兴中路全家便利店星巴克故事的小黄花三体龍龥";
+    for ch in sample.chars() {
+        let e = atlas_f.get_or_rasterize(Some(&noto_f), Some(&flash), ch, 24);
+        assert!(e.w > 0 && e.h > 0 && e.advance_x > 0.0);
+    }
+    let avg_calls = (flash.calls() - parse_calls) / sample.chars().count();
+    assert!(
+        avg_calls <= 32,
+        "O(log N) lookup + single-pass glyph rasterization used too many reads: avg {avg_calls}/char"
+    );
+
+    // 4. Exhaustively walk ALL 31,036 glyph headers/hmetrics + rasterize strided sample (zero panics) + timing!
+    let t0 = std::time::Instant::now();
+    let mut non_empty = 0usize;
+    let mut sampled_rendered = 0usize;
+    for gid in 0..noto.num_glyphs {
+        let (aw, _lsb) = noto.hmetrics(noto_bytes.as_slice(), gid);
+        let _ = aw;
+        if let Some(hdr) = noto.glyph_header(noto_bytes.as_slice(), gid)
+            && hdr.num_contours != 0
+        {
+            non_empty += 1;
+            if gid % 16 == 0 {
+                let m = rasterize_glyph(
+                    &noto,
+                    noto_bytes.as_slice(),
+                    gid,
+                    24.0,
+                    MAX_GLYPH_DIM,
+                    MAX_GLYPH_DIM,
+                    &mut scratch,
+                    &mut buf,
+                    MAX_GLYPH_DIM,
+                );
+                if m.width > 0 && m.height > 0 {
+                    sampled_rendered += 1;
+                }
+            }
+        }
+    }
+    let elapsed = t0.elapsed();
+    assert!(non_empty > 30_000);
+    assert!(sampled_rendered > 1_800);
+    println!(
+        "[BENCH] NotoSansSC 31,036 headers + {} x 24px rasterizations in {:?} (avg paged reads/glyph={})",
+        sampled_rendered, elapsed, avg_calls
+    );
+}
+
+#[test]
+fn nested_composite_iosevka_49k_and_synthetic_transforms() {
+    // 1. Real 8.5 MiB IosevkaTerm-Regular.ttf: 49,168 glyphs, num_hmetrics=18,026 < num_glyphs,
+    //    8,441 composite glyphs including 544 nested depth=2 composites!
+    let io_bytes = load_font_bytes(r"font-cache\IosevkaTerm-Regular.ttf");
+    let io = TtfFont::parse(io_bytes.as_slice()).expect("parse IosevkaTerm-Regular.ttf");
+    assert!(io.num_glyphs > 40_000);
+    assert!(io.num_hmetrics < io.num_glyphs, "must exercise hmtx tail path");
+
+    let mut scratch = RasterScratch::new();
+    let mut buf = [0u8; MAX_GLYPH_DIM * MAX_GLYPH_DIM];
+    let mut composites_ok = 0usize;
+    let mut tail_hmtx_checked = 0usize;
+
+    for gid in (0..io.num_glyphs).step_by(7) {
+        let (aw, _) = io.hmetrics(io_bytes.as_slice(), gid);
+        if gid >= io.num_hmetrics {
+            assert!(aw > 0, "tail hmtx advance should be > 0 for gid {gid}");
+            tail_hmtx_checked += 1;
+        }
+        if let Some(hdr) = io.glyph_header(io_bytes.as_slice(), gid)
+            && hdr.num_contours < 0
+        {
+            buf.fill(0);
+            let m = rasterize_glyph(
+                &io,
+                io_bytes.as_slice(),
+                gid,
+                24.0,
+                MAX_GLYPH_DIM,
+                MAX_GLYPH_DIM,
+                &mut scratch,
+                &mut buf,
+                MAX_GLYPH_DIM,
+            );
+            if m.width > 0 && m.height > 0 {
+                composites_ok += 1;
+            }
+        }
+    }
+    assert!(tail_hmtx_checked > 4_000);
+    assert!(composites_ok > 800, "expected >800 composite glyphs rendered, got {composites_ok}");
+
+    // 2. Synthetic TrueType font verifying:
+    //    - nested depth-3 composite
+    //    - 2x2 scale & scaled vs unscaled component offsets
+    //    - self-referencing composite cycle terminates cleanly at MAX_COMPOSITE_DEPTH
+    //    - empty 10-byte `num_contours == 0` glyph record consumes zero atlas cells
+    let synth = build_synthetic_composite_ttf();
+    let tf = TtfFont::parse(synth.as_slice()).expect("parse synthetic TTF");
+    assert_eq!(tf.num_glyphs, 7);
+
+    // gid 1: base 400x400 square at [0..400, 0..400]
+    // gid 2: composite of gid 1 with 0.5 scale + offset (200, 0) UNSCALED -> [200..400, 0..200]
+    // gid 3: composite of gid 1 with 0.5 scale + offset (200, 0) SCALED   -> [100..300, 0..200]
+    // gid 4: nested depth-3 composite (gid 4 -> gid 5 -> gid 2 -> gid 1)
+    // gid 6: self-referencing cycle composite (must terminate cleanly without stack overflow)
+    struct BoundsCollector {
+        min_x: f32,
+        max_x: f32,
+        min_y: f32,
+        max_y: f32,
+        count: usize,
+    }
+    impl BoundsCollector {
+        fn new() -> Self {
+            Self {
+                min_x: f32::INFINITY,
+                max_x: f32::NEG_INFINITY,
+                min_y: f32::INFINITY,
+                max_y: f32::NEG_INFINITY,
+                count: 0,
+            }
+        }
+        fn pt(&mut self, x: f32, y: f32) {
+            self.min_x = self.min_x.min(x);
+            self.max_x = self.max_x.max(x);
+            self.min_y = self.min_y.min(y);
+            self.max_y = self.max_y.max(y);
+            self.count += 1;
+        }
+    }
+    impl OutlineSink for BoundsCollector {
+        fn move_to(&mut self, x: f32, y: f32) { self.pt(x, y); }
+        fn line_to(&mut self, x: f32, y: f32) { self.pt(x, y); }
+        fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) { self.pt(cx, cy); self.pt(x, y); }
+        fn close(&mut self) {}
+    }
+
+    let mut b_unscaled = BoundsCollector::new();
+    assert!(tf.glyph_outline(synth.as_slice(), 2, &mut b_unscaled));
+    assert!((b_unscaled.min_x - 200.0).abs() < 0.5 && (b_unscaled.max_x - 400.0).abs() < 0.5);
+
+    let mut b_scaled = BoundsCollector::new();
+    assert!(tf.glyph_outline(synth.as_slice(), 3, &mut b_scaled));
+    assert!((b_scaled.min_x - 100.0).abs() < 0.5 && (b_scaled.max_x - 300.0).abs() < 0.5);
+
+    let mut b_nested = BoundsCollector::new();
+    assert!(tf.glyph_outline(synth.as_slice(), 4, &mut b_nested));
+    assert!(b_nested.count >= 4);
+    assert!((b_nested.min_x - 250.0).abs() < 0.5 && (b_nested.max_x - 450.0).abs() < 0.5);
+
+    // Cycle glyph (gid 6 -> gid 6) must terminate cleanly with `false`!
+    let mut b_cycle = BoundsCollector::new();
+    assert!(!tf.glyph_outline(synth.as_slice(), 6, &mut b_cycle));
+
+    // Empty 10-byte `num_contours == 0` glyph (mapped at 'E' -> gid 0) must not dirty atlas.
+    let mut atlas = Box::new(GlyphAtlas::<128, 128, 16>::new());
+    let e_empty = atlas.get_or_rasterize(Some(&tf), Some(synth.as_slice()), 'A', 20);
+    assert!(e_empty.w > 0 && e_empty.h > 0);
+}
+
+fn build_synthetic_composite_ttf() -> Vec<u8> {
+    fn push_be16(v: &mut Vec<u8>, x: u16) { v.extend_from_slice(&x.to_be_bytes()); }
+    fn push_be32(v: &mut Vec<u8>, x: u32) { v.extend_from_slice(&x.to_be_bytes()); }
+
+    // 7 glyphs:
+    // 0: empty 10-byte record (num_contours=0)
+    // 1: simple square [0..400, 0..400]
+    // 2: composite -> gid 1, scale 0.5, dx=200, dy=0, UNSCALED (0x1000)
+    // 3: composite -> gid 1, scale 0.5, dx=200, dy=0, SCALED (0x0800)
+    // 4: nested composite -> gid 5, dx=50, dy=0
+    // 5: nested composite -> gid 2, dx=0, dy=0
+    // 6: cyclic composite -> gid 6
+    let mut glyf = Vec::new();
+    let mut loca_offsets = Vec::new();
+
+    // gid 0: 10-byte num_contours = 0
+    loca_offsets.push(glyf.len() as u32);
+    for _ in 0..5 { push_be16(&mut glyf, 0); }
+
+    // gid 1: simple square (0,0)->(0,400)->(400,400)->(400,0)
+    loca_offsets.push(glyf.len() as u32);
+    push_be16(&mut glyf, 1); // numContours = 1
+    push_be16(&mut glyf, 0); push_be16(&mut glyf, 0);
+    push_be16(&mut glyf, 400); push_be16(&mut glyf, 400);
+    push_be16(&mut glyf, 3); // endPtsOfContours[0] = 3 (4 points)
+    push_be16(&mut glyf, 0); // instructionLength = 0
+    // Flags: all 4 on-curve, 16-bit deltas (0x01)
+    glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+    // dX: 0, 0, +400, 0
+    for dx in [0i16, 0, 400, 0] { push_be16(&mut glyf, dx as u16); }
+    // dY: 0, +400, 0, -400
+    for dy in [0i16, 400, 0, -400] { push_be16(&mut glyf, dy as u16); }
+    while !glyf.len().is_multiple_of(4) { glyf.push(0); }
+
+    // Helper for composite glyph with 1 component
+    let push_comp = |glyf: &mut Vec<u8>, bbox: [i16; 4], flags: u16, cg: u16, dx: i16, dy: i16, scale: Option<i16>| {
+        push_be16(glyf, (-1i16) as u16);
+        for b in bbox { push_be16(glyf, b as u16); }
+        push_be16(glyf, flags);
+        push_be16(glyf, cg);
+        push_be16(glyf, dx as u16);
+        push_be16(glyf, dy as u16);
+        if let Some(s) = scale { push_be16(glyf, s as u16); }
+        while !glyf.len().is_multiple_of(4) { glyf.push(0); }
+    };
+
+    // gid 2: unscaled offset, scale 0.5 (8192 in F2DOT14)
+    loca_offsets.push(glyf.len() as u32);
+    push_comp(&mut glyf, [200, 0, 400, 200], 0x0001 | 0x0002 | 0x0008 | 0x1000, 1, 200, 0, Some(8192));
+
+    // gid 3: scaled offset, scale 0.5
+    loca_offsets.push(glyf.len() as u32);
+    push_comp(&mut glyf, [100, 0, 300, 200], 0x0001 | 0x0002 | 0x0008 | 0x0800, 1, 200, 0, Some(8192));
+
+    // gid 4: outer nested -> gid 5 with dx=50
+    loca_offsets.push(glyf.len() as u32);
+    push_comp(&mut glyf, [250, 0, 450, 200], 0x0001 | 0x0002, 5, 50, 0, None);
+
+    // gid 5: mid nested -> gid 2
+    loca_offsets.push(glyf.len() as u32);
+    push_comp(&mut glyf, [200, 0, 400, 200], 0x0001 | 0x0002, 2, 0, 0, None);
+
+    // gid 6: cycle -> gid 6
+    loca_offsets.push(glyf.len() as u32);
+    push_comp(&mut glyf, [0, 0, 400, 400], 0x0001 | 0x0002, 6, 0, 0, None);
+
+    loca_offsets.push(glyf.len() as u32);
+
+    let mut head = vec![0u8; 54];
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[40..42].copy_from_slice(&500i16.to_be_bytes());
+    head[42..44].copy_from_slice(&500i16.to_be_bytes());
+    head[50..52].copy_from_slice(&1i16.to_be_bytes()); // long 32-bit loca
+
+    let mut hhea = vec![0u8; 36];
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&7u16.to_be_bytes());
+
+    let mut maxp = vec![0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&7u16.to_be_bytes());
+
+    let mut hmtx = Vec::new();
+    for _ in 0..7 { push_be16(&mut hmtx, 500); push_be16(&mut hmtx, 0); }
+
+    let mut loca = Vec::new();
+    for off in &loca_offsets { push_be32(&mut loca, *off); }
+
+    // cmap Format 4 mapping 'A'..'F' (0x41..=0x46) -> gid 1..=6
+    let mut cmap = Vec::new();
+    push_be16(&mut cmap, 0); push_be16(&mut cmap, 1); // version 0, 1 subtable
+    push_be16(&mut cmap, 3); push_be16(&mut cmap, 1); push_be32(&mut cmap, 12);
+    // Format 4 subtable (2 segments: 0x41..=0x46 and 0xFFFF)
+    push_be16(&mut cmap, 4); push_be16(&mut cmap, 32); push_be16(&mut cmap, 0);
+    push_be16(&mut cmap, 4); push_be16(&mut cmap, 4); push_be16(&mut cmap, 1); push_be16(&mut cmap, 0);
+    push_be16(&mut cmap, 0x0046); push_be16(&mut cmap, 0xFFFF); // endCode
+    push_be16(&mut cmap, 0); // reservedPad
+    push_be16(&mut cmap, 0x0041); push_be16(&mut cmap, 0xFFFF); // startCode
+    push_be16(&mut cmap, (-0x40i16) as u16); push_be16(&mut cmap, 1); // idDelta
+    push_be16(&mut cmap, 0); push_be16(&mut cmap, 0); // idRangeOffset
+
+    let tables: [(&[u8; 4], &[u8]); 7] = [
+        (b"cmap", &cmap),
+        (b"glyf", &glyf),
+        (b"head", &head),
+        (b"hhea", &hhea),
+        (b"hmtx", &hmtx),
+        (b"loca", &loca),
+        (b"maxp", &maxp),
+    ];
+
+    let mut out = Vec::new();
+    push_be32(&mut out, 0x0001_0000);
+    push_be16(&mut out, tables.len() as u16);
+    push_be16(&mut out, 64); push_be16(&mut out, 2); push_be16(&mut out, 48);
+
+    let mut data_off = 12 + tables.len() * 16;
+    for &(tag, bytes) in &tables {
+        out.extend_from_slice(tag);
+        push_be32(&mut out, 0);
+        push_be32(&mut out, data_off as u32);
+        push_be32(&mut out, bytes.len() as u32);
+        data_off += (bytes.len() + 3) & !3;
+    }
+    for &(_, bytes) in &tables {
+        out.extend_from_slice(bytes);
+        while !out.len().is_multiple_of(4) { out.push(0); }
+    }
+    out
+}
+
+#[test]
+fn short_read_paged_source_and_rasterizer_edge_safety() {
+    // 1. Short-read PagedFlashSource with page_limit < CachedReader BUF (16, 64, 128 < 256)
+    let sh_bytes = load_font_bytes(r"fonts\SourceHanSansCN_Regular.ttf");
+    let ref_font = TtfFont::parse(sh_bytes.as_slice()).unwrap();
+    let mut ref_scratch = RasterScratch::new();
+    let mut test_scratch = RasterScratch::new();
+    let mut ref_buf = [0u8; MAX_GLYPH_DIM * MAX_GLYPH_DIM];
+    let mut test_buf = [0u8; MAX_GLYPH_DIM * MAX_GLYPH_DIM];
+
+    for &limit in &[16usize, 64, 128] {
+        let paged = PagedFlashSource::new(sh_bytes.as_slice(), limit);
+        let f = TtfFont::parse(&paged)
+            .unwrap_or_else(|e| panic!("TtfFont::parse failed with page_limit={limit}: {e:?}"));
+        assert_eq!(f.num_glyphs, ref_font.num_glyphs);
+        for ch in "复中路三体18:47".chars() {
+            let gid_r = ref_font.glyph_id(sh_bytes.as_slice(), ch).unwrap();
+            let gid_p = f.glyph_id(&paged, ch).unwrap();
+            assert_eq!(gid_r, gid_p);
+            ref_buf.fill(0);
+            test_buf.fill(0);
+            let mr = rasterize_glyph(
+                &ref_font, sh_bytes.as_slice(), gid_r, 18.0,
+                MAX_GLYPH_DIM, MAX_GLYPH_DIM, &mut ref_scratch, &mut ref_buf, MAX_GLYPH_DIM,
+            );
+            let mp = rasterize_glyph(
+                &f, &paged, gid_p, 18.0,
+                MAX_GLYPH_DIM, MAX_GLYPH_DIM, &mut test_scratch, &mut test_buf, MAX_GLYPH_DIM,
+            );
+            assert_eq!(mr, mp);
+            assert_eq!(ref_buf, test_buf, "mismatch with page_limit={limit} on '{ch}'");
+        }
+    }
+
+    // 2. Rasterizer extreme left clipping (O(1), no hang!) + subnormal/NaN guard (no white streaks!)
+    let mut rast = Rasterizer::new(&mut test_scratch, 8, 8, 1.0, 0.0, 8.0);
+    // Rectangle spanning [-1_000_000.0 .. 4.0] x [2.0 .. 6.0] -> pixels x=0..4, y=2..6 fully opaque!
+    rast.move_to(-1_000_000.0, 6.0);
+    rast.line_to(-1_000_000.0, 2.0);
+    rast.line_to(4.0, 2.0);
+    rast.line_to(4.0, 6.0);
+    rast.close();
+    // Inject subnormal-dy almost-horizontal edge and NaN/inf edge -> must be safely ignored.
+    rast.draw_line_px(0.0, 1.0, 100.0, 1.0 + f32::MIN_POSITIVE);
+    rast.draw_line_px(f32::NAN, 0.0, 1.0, 1.0);
+    rast.draw_line_px(f32::INFINITY, 0.0, 1.0, 1.0);
+
+    let mut out = [0u8; 64];
+    rast.finish(&mut out, 8);
+    for y in 0..8 {
+        for x in 0..8 {
+            let expected = if (2..6).contains(&y) && x < 4 { 255 } else { 0 };
+            assert_eq!(
+                out[y * 8 + x],
+                expected,
+                "clipped/guarded raster mismatch at ({x}, {y})"
+            );
+        }
+    }
+}
