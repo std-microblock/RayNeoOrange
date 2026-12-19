@@ -1,0 +1,13 @@
+[package]
+name = "orange-app-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified OrangeApp trait, system snapshot, input events, and shell command contract for RayNeoOrange OS apps"
+
+[dependencies]
+orange-anim = { workspace = true }
+orange-icons = { workspace = true }
+orange-protocol = { workspace = true }
+orange-ui = { path = "../orange-ui", default-features = false }
+heapless = { workspace = true }

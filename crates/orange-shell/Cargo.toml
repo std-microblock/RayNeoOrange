@@ -1,0 +1,14 @@
+[package]
+name = "orange-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orange-anim = { workspace = true }
+orange-icons = { workspace = true }
+orange-protocol = { workspace = true }
+orange-ui = { path = "../orange-ui", default-features = false }
+orange-app-sdk = { workspace = true }
+heapless = { workspace = true }
+libm = { workspace = true }

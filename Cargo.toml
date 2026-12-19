@@ -10,6 +10,13 @@ members = [
     "crates/orange-icons",
     "crates/orange-protocol",
     "crates/orange-ui",
+    "crates/orange-app-sdk",
+    "crates/orange-shell",
+    "crates/apps/orange-app-hub",
+    "crates/apps/orange-app-nav",
+    "crates/apps/orange-app-reader",
+    "crates/apps/orange-app-music",
+    "crates/apps/orange-app-settings",
     "crates/orange-bt",
     "crates/orange-imu",
     "crates/orange-sensors",
@@ -47,6 +54,13 @@ orange-anim = { path = "crates/orange-anim" }
 orange-icons = { path = "crates/orange-icons" }
 orange-protocol = { path = "crates/orange-protocol" }
 orange-ui = { path = "crates/orange-ui" }
+orange-app-sdk = { path = "crates/orange-app-sdk" }
+orange-shell = { path = "crates/orange-shell" }
+orange-app-hub = { path = "crates/apps/orange-app-hub" }
+orange-app-nav = { path = "crates/apps/orange-app-nav" }
+orange-app-reader = { path = "crates/apps/orange-app-reader" }
+orange-app-music = { path = "crates/apps/orange-app-music" }
+orange-app-settings = { path = "crates/apps/orange-app-settings" }
 orange-bt = { path = "crates/orange-bt" }
 orange-imu = { path = "crates/orange-imu" }
 orange-sensors = { path = "crates/orange-sensors" }
