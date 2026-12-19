@@ -1267,6 +1267,9 @@ async fn render_and_present_stereo_frame(
 ) -> Result<(GpuFrameStats, u32, bool), GpuError> {
     // 1. Record & execute Left eye (+1.0) into fb_left.
     let overflow_l = record_eye_commands(gpu, gfx, font_ref, font_data, shell, apps, 1.0);
+    // Cooperative yield between CPU command recording and DMA/pack so 10 ms button debounce
+    // and 200 Hz IMU tasks never wait a full frame even during dense 3D/overlay builds.
+    embassy_futures::yield_now().await;
     let left_stats = gpu
         .finish_eye_into_gray4_async(
             0,

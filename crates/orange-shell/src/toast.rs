@@ -1,7 +1,7 @@
 //! Top-layer Notification Toast Overlay (`0x15` channel).
 //!
 //! RayNeoOrange OS intentionally has **no Notification Center**: incoming notifications
-//! glide cleanly down from the top optical edge (`y: -58.0 -> 8.0`) with
+//! glide cleanly down from the top optical edge (`y: -58.0 -> 6.0`) with
 //! [`SpringPreset::Snappy`] on [`depth::ELEVATED`], show a de-cardified minimal bar with
 //! vector app icon, sender, and 1-line preview, and automatically slide back out after
 //! `ttl_ms` (default `4.5 s`).
@@ -19,8 +19,8 @@ use crate::power::notify_kind_icon;
 /// Resting off-screen top Y coordinate (`-58.0 px`).
 pub const TOAST_HIDDEN_Y: f32 = -58.0;
 
-/// Visible settled top Y coordinate (`8.0 px`).
-pub const TOAST_VISIBLE_Y: f32 = 8.0;
+/// Visible settled top Y coordinate (`6.0 px`).
+pub const TOAST_VISIBLE_Y: f32 = 6.0;
 
 /// Default toast display lifetime when `ttl_ms == 0` (`4.5 s`).
 pub const DEFAULT_TOAST_TTL_S: f32 = 4.5;
@@ -35,7 +35,7 @@ pub struct ToastOverlay {
     active: Option<NotificationToast>,
     /// True while the toast is being presented (false once sliding out or empty).
     presenting: bool,
-    /// Vertical spring driving `TOAST_HIDDEN_Y (-58.0) <-> TOAST_VISIBLE_Y (8.0)`.
+    /// Vertical spring driving `TOAST_HIDDEN_Y (-58.0) <-> TOAST_VISIBLE_Y (6.0)`.
     y_spring: Spring1D,
     /// Remaining display time in seconds while `presenting == true`.
     remaining_s: f32,
@@ -64,7 +64,7 @@ impl ToastOverlay {
         }
     }
 
-    /// Pop down a new [`NotificationToast`] from the top edge (`-58 px -> 8 px`).
+    /// Pop down a new [`NotificationToast`] from the top edge (`-58 px -> 6 px`).
     pub fn show(&mut self, toast: NotificationToast) {
         let ttl_s = if toast.ttl_ms == 0 {
             DEFAULT_TOAST_TTL_S
@@ -106,7 +106,7 @@ impl ToastOverlay {
         id
     }
 
-    /// Begin smoothly sliding the active toast out (`8.0 -> -58.0`).
+    /// Begin smoothly sliding the active toast out (`6.0 -> -58.0`).
     pub fn start_hide(&mut self) {
         self.presenting = false;
         self.remaining_s = 0.0;
@@ -170,13 +170,13 @@ impl ToastOverlay {
         !self.y_spring.is_settled(Spring1D::DEFAULT_EPS)
     }
 
-    /// Current vertical top coordinate `y` (`-58.0..=8.0`).
+    /// Current vertical top coordinate `y` (`-58.0..=6.0`).
     #[inline]
     pub const fn current_y(&self) -> f32 {
         self.y_spring.value()
     }
 
-    /// Normalized visibility in `[0.0, 1.0]` (`0.0` at `-58 px`, `1.0` at `8 px`).
+    /// Normalized visibility in `[0.0, 1.0]` (`0.0` at `-58 px`, `1.0` at `6 px`).
     #[inline]
     pub fn visibility_01(&self) -> f32 {
         clamp01((self.y_spring.value() - TOAST_HIDDEN_Y) / (TOAST_VISIBLE_Y - TOAST_HIDDEN_Y))
@@ -232,10 +232,11 @@ impl ToastOverlay {
             .with_opacity(vis);
 
         painter.with_layer(layer, |p| {
-            // Crisp dark matte backdrop padded by 4 px around the toast bounds so underlying
+            // Crisp dark matte backdrop padded around the toast bounds so underlying
             // Quick Panel headers ("快捷控制") or dense Reader text never bleed through, while
-            // keeping the borderless, non-cardified aesthetic (layer opacity scales alpha by `vis`).
-            let matte_rect = RectF::new(rect.x - 4.0, rect.y - 4.0, rect.w + 8.0, rect.h + 8.0);
+            // biased slightly upward (`y - 5.0`, bottom `y + h + 3.0`) to leave crisp breathing
+            // room above Quick Panel's top icon row (layer opacity scales alpha by `vis`).
+            let matte_rect = RectF::new(rect.x - 4.0, rect.y - 5.0, rect.w + 8.0, rect.h + 8.0);
             p.fill_rect(matte_rect, 15.0, luma::BG, 232);
 
             // Soft dark-to-whisper waveguide scrim pill (no heavy thick border box!)
@@ -251,7 +252,7 @@ impl ToastOverlay {
                 16,
             );
 
-            // Subtle upper & lower optical hairlines
+            // Subtle upper optical hairline
             p.stroke_line(
                 rect.x + 16.0,
                 rect.y + 0.5,
@@ -260,7 +261,7 @@ impl ToastOverlay {
                 1.0,
                 true,
                 luma::SUBTLE,
-                170,
+                145,
             );
 
             // Source app vector icon on left
@@ -295,23 +296,24 @@ impl ToastOverlay {
                 TextAlign::Left,
             );
 
-            // Minimal remaining-TTL progress hairline along bottom edge
+            // Minimal remaining-TTL progress hairline along bottom edge (whisper-soft alpha so it
+            // stays gracefully separated from Quick Panel's top icon row).
             if self.presenting && self.total_ttl_s > 0.0 {
                 let frac = clamp01(self.remaining_s / self.total_ttl_s);
                 let line_max_w = rect.w - 32.0;
                 let cur_w = lerp(0.0, line_max_w, frac);
                 if cur_w > 1.0 {
                     let cx = rect.x + rect.w * 0.5;
-                    let ly = rect.bottom() - 1.0;
+                    let ly = rect.bottom() - 1.5;
                     p.stroke_line(
                         cx - cur_w * 0.5,
                         ly,
                         cx + cur_w * 0.5,
                         ly,
-                        1.2,
+                        1.0,
                         true,
                         luma::DIM,
-                        210,
+                        115,
                     );
                 }
             }
