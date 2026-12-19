@@ -4,11 +4,11 @@
 //! streaming TrueType `A8` atlases, and pre-baked `L8` radial dimming / edge fade overlays
 //! directly onto [`orange_gpu::Gpu25DRecorder`] with zero heap allocation.
 
-use libm::{ceilf, fabsf, floorf, roundf};
 use orange_font::{FontData, GlyphAtlas, TtfFont, fallback_line_height, measure_line};
+use orange_gpu::fpu::{ceilf, fabsf, floorf, roundf};
 use orange_gpu::{
-    BlendMode, FillRule, FilterMode, GPU_CMD_WORDS, GPU_GRAD_SLOTS, Gpu25DRecorder, GpuError,
-    ImageMode, Matrix3, PathBuf, Quality, Rect, SourceDesc, SourceFormat,
+    A8GlyphQuad, BlendMode, FillRule, FilterMode, GPU_CMD_WORDS, GPU_GRAD_SLOTS, Gpu25DRecorder,
+    GpuError, ImageMode, Matrix3, PathBuf, PatternPad, Quality, Rect, SourceDesc, SourceFormat,
 };
 use orange_icons::{Icon, TransformSink};
 use orange_ui::{RectF, RenderBackend, TextAlign, Tilt25D, VIEWPORT_H, VIEWPORT_W};
@@ -253,18 +253,18 @@ impl<
 
     /// Recompute and push the active stereo horizontal translation onto `self.rec`.
     ///
-    /// **StereoTrack optimization**: when `self.tilt.is_zero()`, snaps the effective `dx` to
-    /// `0.5 px` increments (`roundf(dx * 2.0) * 0.5`) so `-2.0 * dx` is an exact integer,
-    /// keeping `orange-gpu`'s zero-CPU Left->Right command buffer replay valid!
+    /// **StereoTrack optimization**: snaps the binocular disparity component
+    /// `eye_sign * depth_px * parallax_scale` to `0.5 px` increments (`1.0 px` total binocular
+    /// disparity precision) so `-2.0 * stereo_dx` is always an exact integer, keeping
+    /// `orange-gpu`'s zero-CPU Left->Right command buffer replay valid across all apps
+    /// (including curved-horizon Hub and Settings layers) without ever dropping parallax!
     #[inline]
     fn sync_offset(&mut self) {
-        let raw_dx = self.base_dx + self.eye_sign * self.depth_px * self.parallax_scale;
-        let eff_dx = if self.tilt.is_zero() {
-            roundf(raw_dx * 2.0) * 0.5
-        } else {
-            raw_dx
-        };
-        self.rec.set_offset(eff_dx, self.base_dy);
+        let stereo_dx = roundf(self.eye_sign * self.depth_px * self.parallax_scale * 2.0) * 0.5;
+        if fabsf(self.base_dx) > 1e-3 {
+            self.rec.invalidate_stereo();
+        }
+        self.rec.set_offset(self.base_dx + stereo_dx, self.base_dy);
     }
 
     /// Compute the typographic baseline Y coordinate corresponding to vertical-center anchor `y`.
@@ -286,46 +286,27 @@ impl<
         }
     }
 
-    /// Blit a single 1 px-padded cached `A8` glyph from `self.atlas` at tight top-left `(gx, gy)`.
+    /// Flush a stack-buffered batch of 1 px-padded `A8` glyphs in a single hardware run.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn blit_glyph_padded(
+    fn flush_glyph_batch(
         &mut self,
         atlas_src: &SourceDesc,
-        atlas_x: u16,
-        atlas_y: u16,
-        w: u8,
-        h: u8,
-        gx: f32,
-        gy: f32,
+        batch: &[A8GlyphQuad],
         luma: u8,
         alpha: u8,
     ) {
-        if w == 0 || h == 0 || atlas_x == 0 || atlas_y == 0 {
+        if batch.is_empty() {
             return;
         }
-        let src_rect = Rect::new(
-            (atlas_x as i32) - 1,
-            (atlas_y as i32) - 1,
-            (w as i32) + 2,
-            (h as i32) + 2,
-        );
-        let mat = Matrix3::translate(gx - 1.0, gy - 1.0);
-        let res = self.rec.blit_25d(
-            atlas_src,
-            src_rect,
-            &mat,
-            luma,
-            alpha,
-            ImageMode::Multiply,
-            FilterMode::BiLinear,
-            BlendMode::SrcOver,
-        );
+        let res = self.rec.draw_a8_glyph_run(atlas_src, batch, luma, alpha).map(|_| ());
         self.absorb(res);
     }
 
-    /// Blit a single glyph constrained to horizontal target-space strip `[sx0, sx1)`,
-    /// intersected with the backend's active clip rectangle.
+    /// Blit a single 1 px-padded cached `A8` glyph constrained to stereo-co-moving target-space
+    /// horizontal strip `[sx0, sx1)`, intersected with the backend's screen-fixed clip rectangle.
+    ///
+    /// Never mutates `self.rec.clip`, guaranteeing zero scissor corruption and full `StereoTrack`
+    /// Left->Right replay compatibility!
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn blit_glyph_strip(
@@ -342,19 +323,29 @@ impl<
         luma: u8,
         alpha: u8,
     ) {
-        if sx1 <= sx0 {
+        if sx1 <= sx0 || w == 0 || h == 0 || atlas_x == 0 || atlas_y == 0 {
             return;
         }
-        let strip = Rect::new(sx0, 0, sx1 - sx0, ceilf(self.viewport_h) as i32);
-        let eff_clip = match self.clip {
-            Some(user_clip) => match user_clip.intersect(strip) {
-                Some(inter) => inter,
-                None => return,
-            },
-            None => strip,
-        };
-        self.rec.set_clip(Some(eff_clip));
-        self.blit_glyph_padded(atlas_src, atlas_x, atlas_y, w, h, gx, gy, luma, alpha);
+        let src_rect = Rect::new(
+            (atlas_x as i32) - 1,
+            (atlas_y as i32) - 1,
+            (w as i32) + 2,
+            (h as i32) + 2,
+        );
+        let mat = Matrix3::translate(gx - 1.0, gy - 1.0);
+        let res = self.rec.blit_25d_padded(
+            atlas_src,
+            src_rect,
+            &mat,
+            luma,
+            alpha,
+            ImageMode::Multiply,
+            FilterMode::BiLinear,
+            PatternPad::Color,
+            BlendMode::SrcOver,
+            Some((sx0, sx1)),
+        );
+        self.absorb(res);
     }
 }
 
@@ -542,9 +533,9 @@ impl<
         {
             return;
         }
-        let res = self
-            .rec
-            .stroke_arc(cx, cy, r, start_rad, sweep_rad, stroke_w, luma, alpha);
+        let res = self.rec.stroke_arc_capped(
+            cx, cy, r, start_rad, sweep_rad, stroke_w, true, luma, alpha,
+        );
         self.absorb(res);
     }
 
@@ -662,6 +653,15 @@ impl<
         let baseline_y = self.baseline_y(y, size_px);
         let atlas_src = self.atlas_source_desc();
         let mut pen_x = start_x;
+        let mut batch = [A8GlyphQuad {
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            dst_x: 0.0,
+            dst_y: 0.0,
+        }; 32];
+        let mut batch_len = 0usize;
 
         for ch in text.chars() {
             if ch == '\r' || ch == '\n' {
@@ -670,22 +670,27 @@ impl<
             let entry =
                 self.atlas
                     .get_or_rasterize_font(self.font_id, self.font, self.font_data, ch, size_px);
-            if entry.w > 0 && entry.h > 0 {
+            if entry.w > 0 && entry.h > 0 && entry.atlas_x > 0 && entry.atlas_y > 0 {
                 let gx = pen_x + (entry.bearing_x as f32);
                 let gy = baseline_y - (entry.bearing_y as f32);
-                self.blit_glyph_padded(
-                    &atlas_src,
-                    entry.atlas_x,
-                    entry.atlas_y,
-                    entry.w,
-                    entry.h,
-                    gx,
-                    gy,
-                    luma,
-                    alpha,
-                );
+                batch[batch_len] = A8GlyphQuad {
+                    src_x: entry.atlas_x - 1,
+                    src_y: entry.atlas_y - 1,
+                    src_w: (entry.w as u16) + 2,
+                    src_h: (entry.h as u16) + 2,
+                    dst_x: gx - 1.0,
+                    dst_y: gy - 1.0,
+                };
+                batch_len += 1;
+                if batch_len == batch.len() {
+                    self.flush_glyph_batch(&atlas_src, &batch[..batch_len], luma, alpha);
+                    batch_len = 0;
+                }
             }
             pen_x += entry.advance_x;
+        }
+        if batch_len > 0 {
+            self.flush_glyph_batch(&atlas_src, &batch[..batch_len], luma, alpha);
         }
     }
 
@@ -706,8 +711,13 @@ impl<
         if alpha == 0 || text.is_empty() || size_px == 0 {
             return;
         }
-        if bright_luma == dim_luma {
+        let p = clamp01(progress_01);
+        if bright_luma == dim_luma || p >= 1.0 {
             self.draw_text(text, x, y, size_px, bright_luma, alpha, align);
+            return;
+        }
+        if p <= 0.0 {
+            self.draw_text(text, x, y, size_px, dim_luma, alpha, align);
             return;
         }
 
@@ -721,7 +731,6 @@ impl<
             TextAlign::Center => x - line_w * 0.5,
             TextAlign::Right => x - line_w,
         };
-        let p = clamp01(progress_01);
         let feather = if feather_px.is_finite() && feather_px > 0.0 {
             feather_px
         } else {
@@ -747,6 +756,17 @@ impl<
         let feather_hi_target = sweep_x + half_f + cur_dx;
         let mut pen_x = line_left;
 
+        let mut run_batch = [A8GlyphQuad {
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            dst_x: 0.0,
+            dst_y: 0.0,
+        }; 32];
+        let mut run_len = 0usize;
+        let mut run_luma = bright_luma;
+
         for ch in text.chars() {
             if ch == '\r' || ch == '\n' {
                 continue;
@@ -757,102 +777,98 @@ impl<
             if entry.w > 0 && entry.h > 0 && entry.atlas_x > 0 && entry.atlas_y > 0 {
                 let gx = pen_x + (entry.bearing_x as f32);
                 let gy = baseline_y - (entry.bearing_y as f32);
-                let gx0 = gx;
-                let gx1 = gx + (entry.w as f32);
+                let gx0 = gx - 1.0;
+                let gx1 = gx + (entry.w as f32) + 1.0;
 
-                if gx1 <= sweep_x - half_f {
-                    self.blit_glyph_padded(
-                        &atlas_src,
-                        entry.atlas_x,
-                        entry.atlas_y,
-                        entry.w,
-                        entry.h,
-                        gx,
-                        gy,
-                        bright_luma,
-                        alpha,
-                    );
-                } else if gx0 >= sweep_x + half_f {
-                    self.blit_glyph_padded(
-                        &atlas_src,
-                        entry.atlas_x,
-                        entry.atlas_y,
-                        entry.w,
-                        entry.h,
-                        gx,
-                        gy,
-                        dim_luma,
-                        alpha,
-                    );
+                if gx1 <= sweep_x - half_f || gx0 >= sweep_x + half_f {
+                    let glyph_luma = if gx1 <= sweep_x - half_f {
+                        bright_luma
+                    } else {
+                        dim_luma
+                    };
+                    if run_len > 0 && (run_luma != glyph_luma || run_len == run_batch.len()) {
+                        self.flush_glyph_batch(&atlas_src, &run_batch[..run_len], run_luma, alpha);
+                        run_len = 0;
+                    }
+                    run_luma = glyph_luma;
+                    run_batch[run_len] = A8GlyphQuad {
+                        src_x: entry.atlas_x - 1,
+                        src_y: entry.atlas_y - 1,
+                        src_w: (entry.w as u16) + 2,
+                        src_h: (entry.h as u16) + 2,
+                        dst_x: gx0,
+                        dst_y: gy - 1.0,
+                    };
+                    run_len += 1;
                 } else {
-                    // Straddling glyph: partition its target-space horizontal span into exact
-                    // disjoint integer scissor strips so interior character strokes transition
-                    // smoothly from `bright_luma` to `dim_luma` with zero overlap or gap!
-                    let ix_min = floorf(gx - 1.0 + cur_dx) as i32;
-                    let ix_max = ceilf(gx + (entry.w as f32) + 1.0 + cur_dx) as i32;
-                    let c_lo = (floorf(feather_lo_target) as i32).clamp(ix_min, ix_max);
-                    let c_hi = (ceilf(feather_hi_target) as i32).clamp(c_lo, ix_max);
-
-                    // 1. Pure bright left portion `[ix_min, c_lo)`
-                    if c_lo > ix_min {
-                        self.blit_glyph_strip(
-                            &atlas_src,
-                            entry.atlas_x,
-                            entry.atlas_y,
-                            entry.w,
-                            entry.h,
-                            gx,
-                            gy,
-                            ix_min,
-                            c_lo,
-                            bright_luma,
-                            alpha,
-                        );
+                    if run_len > 0 {
+                        self.flush_glyph_batch(&atlas_src, &run_batch[..run_len], run_luma, alpha);
+                        run_len = 0;
                     }
 
-                    // 2. Smoothly feathered interior slices `[c_lo, c_hi)`
-                    let trans_w = c_hi - c_lo;
-                    if trans_w > 0 {
-                        if feather <= 1.0 {
-                            let split = (roundf(sweep_x + cur_dx) as i32).clamp(c_lo, c_hi);
-                            if split > c_lo {
-                                self.blit_glyph_strip(
-                                    &atlas_src,
-                                    entry.atlas_x,
-                                    entry.atlas_y,
-                                    entry.w,
-                                    entry.h,
-                                    gx,
-                                    gy,
-                                    c_lo,
-                                    split,
-                                    bright_luma,
-                                    alpha,
-                                );
-                            }
-                            if c_hi > split {
-                                self.blit_glyph_strip(
-                                    &atlas_src,
-                                    entry.atlas_x,
-                                    entry.atlas_y,
-                                    entry.w,
-                                    entry.h,
-                                    gx,
-                                    gy,
-                                    split,
-                                    c_hi,
-                                    dim_luma,
-                                    alpha,
-                                );
-                            }
-                        } else {
-                            let slices = if trans_w <= 2 {
-                                trans_w
-                            } else if trans_w <= 6 {
-                                3
-                            } else {
-                                4
-                            };
+                    // Straddling glyph: partition its target-space horizontal span into exact
+                    // contiguous disjoint integer strips `[ix_min, ix_max)` with zero 1px seam
+                    // or double-drawn pixel, without mutating `self.rec.clip`!
+                    let ix_min = floorf(gx0 + cur_dx) as i32;
+                    let ix_max = ceilf(gx1 + cur_dx) as i32;
+
+                    if feather <= 1.0 {
+                        let split = (roundf(sweep_x + cur_dx) as i32).clamp(ix_min, ix_max);
+                        if split > ix_min {
+                            self.blit_glyph_strip(
+                                &atlas_src,
+                                entry.atlas_x,
+                                entry.atlas_y,
+                                entry.w,
+                                entry.h,
+                                gx,
+                                gy,
+                                ix_min,
+                                split,
+                                bright_luma,
+                                alpha,
+                            );
+                        }
+                        if ix_max > split {
+                            self.blit_glyph_strip(
+                                &atlas_src,
+                                entry.atlas_x,
+                                entry.atlas_y,
+                                entry.w,
+                                entry.h,
+                                gx,
+                                gy,
+                                split,
+                                ix_max,
+                                dim_luma,
+                                alpha,
+                            );
+                        }
+                    } else {
+                        let c_lo = (floorf(feather_lo_target) as i32).clamp(ix_min, ix_max);
+                        let c_hi = (ceilf(feather_hi_target) as i32).clamp(c_lo, ix_max);
+
+                        // 1. Pure bright left portion `[ix_min, c_lo)`
+                        if c_lo > ix_min {
+                            self.blit_glyph_strip(
+                                &atlas_src,
+                                entry.atlas_x,
+                                entry.atlas_y,
+                                entry.w,
+                                entry.h,
+                                gx,
+                                gy,
+                                ix_min,
+                                c_lo,
+                                bright_luma,
+                                alpha,
+                            );
+                        }
+
+                        // 2. Smoothly feathered interior slices `[c_lo, c_hi)` (up to 6 disjoint strips)
+                        let trans_w = c_hi - c_lo;
+                        if trans_w > 0 {
+                            let slices = trans_w.min(6);
                             let inv_feather = 1.0 / feather;
                             for k in 0..slices {
                                 let sx0 = c_lo + (trans_w * k) / slices;
@@ -879,30 +895,30 @@ impl<
                                 );
                             }
                         }
-                    }
 
-                    // 3. Pure dim right portion `[c_hi, ix_max)`
-                    if ix_max > c_hi {
-                        self.blit_glyph_strip(
-                            &atlas_src,
-                            entry.atlas_x,
-                            entry.atlas_y,
-                            entry.w,
-                            entry.h,
-                            gx,
-                            gy,
-                            c_hi,
-                            ix_max,
-                            dim_luma,
-                            alpha,
-                        );
+                        // 3. Pure dim right portion `[c_hi, ix_max)`
+                        if ix_max > c_hi {
+                            self.blit_glyph_strip(
+                                &atlas_src,
+                                entry.atlas_x,
+                                entry.atlas_y,
+                                entry.w,
+                                entry.h,
+                                gx,
+                                gy,
+                                c_hi,
+                                ix_max,
+                                dim_luma,
+                                alpha,
+                            );
+                        }
                     }
-
-                    // Restore active scissor clip immediately after the straddling glyph.
-                    self.rec.set_clip(self.clip);
                 }
             }
             pen_x += entry.advance_x;
+        }
+        if run_len > 0 {
+            self.flush_glyph_batch(&atlas_src, &run_batch[..run_len], run_luma, alpha);
         }
     }
 
@@ -957,7 +973,7 @@ impl<
         } else {
             ImageMode::Multiply
         };
-        let res = self.rec.blit_25d(
+        let res = self.rec.blit_25d_padded(
             &self.radial_mask_src,
             src_rect,
             &mat,
@@ -965,7 +981,9 @@ impl<
             eff_alpha_u8,
             img_mode,
             FilterMode::BiLinear,
+            PatternPad::Clamp,
             BlendMode::Multiply,
+            None,
         );
         self.absorb(res);
     }
@@ -986,19 +1004,25 @@ impl<
             return;
         }
 
-        // Lock waveguide edge fades to the physical viewport perimeter `(0..W, 0..H)` with
-        // zero stereo offset so both eyes fade identically into the bezel and `StereoTrack`
-        // stays valid (`delta_x = 0`) with zero `GPU_GRAD_SLOTS` consumed!
+        // Lock waveguide edge fades to the full physical viewport perimeter `(0..W, 0..H)` with
+        // zero stereo offset and unconstrained clip so both eyes fade identically into the bezel
+        // and `StereoTrack` stays valid (`delta_x = 0`) with zero `GPU_GRAD_SLOTS` consumed!
         let (saved_dx, saved_dy) = self.rec.offset();
+        let saved_clip = self.rec.clip();
         self.rec.set_offset(0.0, 0.0);
+        self.rec.set_clip(None);
 
         let src_rect = Rect::new(0, 0, sw, sh);
         let span = (sw - 3) as f32;
 
+        // Place texel 1's center (`u = 1.5`, value `0`) at the outer viewport edge and texel 62's
+        // center (`u = 62.5`, value `255`) at `edge_px` inward so `FilterMode::Linear` +
+        // `PatternPad::Clamp` evaluates the exact smoothstep(d / edge_px) ramp with zero 0.5-texel
+        // phase shift and zero outer alpha leakage.
         if left > 0.0 {
             let sx = left / span;
-            let mat = Matrix3::from_rows([[sx, 0.0, -sx], [0.0, h, 0.0], [0.0, 0.0, 1.0]]);
-            let res = self.rec.blit_25d(
+            let mat = Matrix3::from_rows([[sx, 0.0, -1.5 * sx], [0.0, h, 0.0], [0.0, 0.0, 1.0]]);
+            let res = self.rec.blit_25d_padded(
                 &self.edge_fade_src,
                 src_rect,
                 &mat,
@@ -1006,15 +1030,17 @@ impl<
                 255,
                 ImageMode::Normal,
                 FilterMode::Linear,
+                PatternPad::Clamp,
                 BlendMode::Multiply,
+                None,
             );
             self.absorb(res);
         }
 
         if right > 0.0 {
             let sx = -right / span;
-            let mat = Matrix3::from_rows([[sx, 0.0, w - sx], [0.0, h, 0.0], [0.0, 0.0, 1.0]]);
-            let res = self.rec.blit_25d(
+            let mat = Matrix3::from_rows([[sx, 0.0, w - 1.5 * sx], [0.0, h, 0.0], [0.0, 0.0, 1.0]]);
+            let res = self.rec.blit_25d_padded(
                 &self.edge_fade_src,
                 src_rect,
                 &mat,
@@ -1022,15 +1048,17 @@ impl<
                 255,
                 ImageMode::Normal,
                 FilterMode::Linear,
+                PatternPad::Clamp,
                 BlendMode::Multiply,
+                None,
             );
             self.absorb(res);
         }
 
         if top > 0.0 {
             let sy = top / span;
-            let mat = Matrix3::from_rows([[0.0, w, 0.0], [sy, 0.0, -sy], [0.0, 0.0, 1.0]]);
-            let res = self.rec.blit_25d(
+            let mat = Matrix3::from_rows([[0.0, w, 0.0], [sy, 0.0, -1.5 * sy], [0.0, 0.0, 1.0]]);
+            let res = self.rec.blit_25d_padded(
                 &self.edge_fade_src,
                 src_rect,
                 &mat,
@@ -1038,15 +1066,17 @@ impl<
                 255,
                 ImageMode::Normal,
                 FilterMode::Linear,
+                PatternPad::Clamp,
                 BlendMode::Multiply,
+                None,
             );
             self.absorb(res);
         }
 
         if bottom > 0.0 {
             let sy = -bottom / span;
-            let mat = Matrix3::from_rows([[0.0, w, 0.0], [sy, 0.0, h - sy], [0.0, 0.0, 1.0]]);
-            let res = self.rec.blit_25d(
+            let mat = Matrix3::from_rows([[0.0, w, 0.0], [sy, 0.0, h - 1.5 * sy], [0.0, 0.0, 1.0]]);
+            let res = self.rec.blit_25d_padded(
                 &self.edge_fade_src,
                 src_rect,
                 &mat,
@@ -1054,11 +1084,14 @@ impl<
                 255,
                 ImageMode::Normal,
                 FilterMode::Linear,
+                PatternPad::Clamp,
                 BlendMode::Multiply,
+                None,
             );
             self.absorb(res);
         }
 
+        self.rec.set_clip(saved_clip);
         self.rec.set_offset(saved_dx, saved_dy);
     }
 }

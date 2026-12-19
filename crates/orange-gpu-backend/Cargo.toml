@@ -9,5 +9,5 @@ description = "Vivante GC265 hardware RenderBackend adapter bridging orange-ui, 
 orange-gpu = { workspace = true, default-features = false }
 orange-font = { workspace = true }
 orange-icons = { workspace = true }
-orange-ui = { path = "../orange-ui", default-features = false }
+orange-ui = { workspace = true }
 libm = { workspace = true }

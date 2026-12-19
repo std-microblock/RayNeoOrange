@@ -458,6 +458,89 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "orange-anim"
+version = "0.1.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "orange-app-hub"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "libm",
+ "orange-anim",
+ "orange-app-sdk",
+ "orange-icons",
+ "orange-protocol",
+ "orange-ui",
+]
+
+[[package]]
+name = "orange-app-music"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "libm",
+ "orange-anim",
+ "orange-app-sdk",
+ "orange-icons",
+ "orange-protocol",
+ "orange-ui",
+]
+
+[[package]]
+name = "orange-app-nav"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "libm",
+ "orange-anim",
+ "orange-app-sdk",
+ "orange-icons",
+ "orange-protocol",
+ "orange-ui",
+]
+
+[[package]]
+name = "orange-app-reader"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "libm",
+ "orange-anim",
+ "orange-app-sdk",
+ "orange-icons",
+ "orange-protocol",
+ "orange-ui",
+]
+
+[[package]]
+name = "orange-app-sdk"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "orange-anim",
+ "orange-icons",
+ "orange-protocol",
+ "orange-ui",
+]
+
+[[package]]
+name = "orange-app-settings"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "libm",
+ "orange-anim",
+ "orange-app-sdk",
+ "orange-icons",
+ "orange-protocol",
+ "orange-ui",
+]
+
+[[package]]
 name = "orange-boot"
 version = "0.1.0"
 dependencies = [
@@ -478,6 +561,26 @@ dependencies = [
  "heapless",
  "orange-hal",
  "orange-pac",
+]
+
+[[package]]
+name = "orange-desktop-sim"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "libm",
+ "orange-anim",
+ "orange-app-hub",
+ "orange-app-music",
+ "orange-app-nav",
+ "orange-app-reader",
+ "orange-app-sdk",
+ "orange-app-settings",
+ "orange-font",
+ "orange-icons",
+ "orange-protocol",
+ "orange-shell",
+ "orange-ui",
 ]
 
 [[package]]
@@ -504,16 +607,37 @@ dependencies = [
  "embassy-sync",
  "embassy-time",
  "heapless",
+ "libm",
+ "orange-anim",
+ "orange-app-hub",
+ "orange-app-music",
+ "orange-app-nav",
+ "orange-app-reader",
+ "orange-app-sdk",
+ "orange-app-settings",
  "orange-boot",
  "orange-bt",
  "orange-display",
+ "orange-font",
  "orange-gpu",
+ "orange-gpu-backend",
  "orange-hal",
+ "orange-icons",
  "orange-imu",
  "orange-pac",
+ "orange-protocol",
  "orange-sensors",
+ "orange-shell",
  "orange-storage",
  "orange-ui",
+]
+
+[[package]]
+name = "orange-font"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "libm",
 ]
 
 [[package]]
@@ -531,6 +655,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "orange-gpu-backend"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "orange-font",
+ "orange-gpu",
+ "orange-icons",
+ "orange-ui",
+]
+
+[[package]]
 name = "orange-hal"
 version = "0.1.0"
 dependencies = [
@@ -542,6 +677,13 @@ dependencies = [
  "embassy-time-queue-utils",
  "embedded-hal 1.0.0",
  "orange-pac",
+]
+
+[[package]]
+name = "orange-icons"
+version = "0.1.0"
+dependencies = [
+ "libm",
 ]
 
 [[package]]
@@ -565,6 +707,13 @@ name = "orange-pac"
 version = "0.1.0"
 
 [[package]]
+name = "orange-protocol"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+]
+
+[[package]]
 name = "orange-sensors"
 version = "0.1.0"
 dependencies = [
@@ -575,6 +724,19 @@ dependencies = [
  "heapless",
  "orange-hal",
  "orange-pac",
+]
+
+[[package]]
+name = "orange-shell"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "libm",
+ "orange-anim",
+ "orange-app-sdk",
+ "orange-icons",
+ "orange-protocol",
+ "orange-ui",
 ]
 
 [[package]]
@@ -596,8 +758,10 @@ dependencies = [
  "embedded-graphics-core",
  "heapless",
  "libm",
+ "orange-anim",
  "orange-display",
  "orange-gpu",
+ "orange-icons",
 ]
 
 [[package]]

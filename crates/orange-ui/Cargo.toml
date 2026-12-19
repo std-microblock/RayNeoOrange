@@ -5,10 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["legacy-hud"]
+default = []
 legacy-hud = [
     "dep:orange-display",
     "dep:orange-gpu",
+    "orange-gpu/legacy-bitmap-font",
     "dep:embedded-graphics",
     "dep:embedded-graphics-core",
     "dep:heapless",

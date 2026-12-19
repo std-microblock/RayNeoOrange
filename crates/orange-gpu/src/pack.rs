@@ -86,8 +86,9 @@ const fn round_l8_to_gray4(v: u8) -> u8 {
 /// Zero-spill ARM Thumb-2 burst zero-skipper for 16-pixel (`16 B L8 -> 8 B Gray4`) spans.
 ///
 /// Requires 4-byte aligned `sp` and `dp`, and `chunks > 0`. Advances across consecutive all-zero
-/// 16-pixel chunks at 7 instructions/chunk using `ldmia` + 64-bit `strd`, stopping at the first
-/// non-zero 16-pixel chunk (with `sp` rewound to its start) or when `chunks == 0`.
+/// 16-pixel chunks using 64-bit `ldrd` + `strd` bursts (arbitrary register order, zero assembler
+/// ordering warnings), stopping at the first non-zero 16-pixel chunk (with `sp` rewound to its
+/// start) or when `chunks == 0`.
 #[cfg(target_arch = "arm")]
 #[inline(always)]
 unsafe fn skip_zero_chunks_16_arm(
@@ -99,7 +100,8 @@ unsafe fn skip_zero_chunks_16_arm(
     unsafe {
         core::arch::asm!(
             "2:",
-            "ldmia {sp}!, {{{w0}, {w1}, {w2}, {w3}}}",
+            "ldrd {w0}, {w1}, [{sp}], #8",
+            "ldrd {w2}, {w3}, [{sp}], #8",
             "orr {w0}, {w0}, {w1}",
             "orr {w2}, {w2}, {w3}",
             "orrs {w0}, {w0}, {w2}",

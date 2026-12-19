@@ -10,7 +10,7 @@ orange-anim = { workspace = true }
 orange-icons = { workspace = true }
 orange-font = { workspace = true }
 orange-protocol = { workspace = true }
-orange-ui = { path = "../orange-ui", default-features = false }
+orange-ui = { workspace = true }
 orange-app-sdk = { workspace = true }
 orange-shell = { workspace = true }
 orange-app-hub = { workspace = true }

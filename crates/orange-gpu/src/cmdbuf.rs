@@ -3,11 +3,14 @@
 //! All register sequences, tessellation buffer calculations, and command opcodes are
 //! verified against Stock `1.0.8.13` `vg_lite` on BEST1700 silicon.
 
-use crate::fpu::{ceilf, fabsf, floorf, roundf};
+use crate::fpu::{ceilf, floorf};
+#[cfg(feature = "legacy-bitmap-font")]
+use crate::fpu::{fabsf, roundf};
 
+#[cfg(feature = "legacy-bitmap-font")]
 use crate::font::GpuFont;
 use crate::matrix::{ImageDeltas, Matrix3, compute_image_deltas};
-use crate::path::{PathBuf, VLC_OP_END};
+use crate::path::{PathBounds, PathBuf, VLC_OP_END};
 use crate::regs::{
     BlendMode, FillRule, FilterMode, GpuError, ImageMode, PathFormat, PatternPad, Quality, Rect,
     Rgba8, SourceDesc, SourceFormat, SurfaceDesc, TargetFormat, state,
@@ -37,6 +40,18 @@ pub struct TileOp {
     pub x0: u16,
     pub x1: u16,
     pub delta_x: i16,
+}
+
+/// Single cached `A8` glyph placement for batched hardware TrueType text rendering via
+/// [`CommandBuffer::encode_a8_glyph_run_tracked`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct A8GlyphQuad {
+    pub src_x: u16,
+    pub src_y: u16,
+    pub src_w: u16,
+    pub src_h: u16,
+    pub dst_x: f32,
+    pub dst_y: f32,
 }
 
 /// Bitmask of all `34` horizontal 16-pixel tiles covering `0..540` pixels (`(1 << 34) - 1`).
@@ -550,7 +565,20 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         let clear_rect = match rect {
             Some(r) => match full.intersect(r) {
                 Some(inter) => inter,
-                None => return Ok(()),
+                None => {
+                    if let Some((track, dx)) = stereo
+                        && dx != 0
+                        && r.y < full.bottom()
+                        && r.bottom() > full.y
+                    {
+                        let nx0 = r.x + dx as i32;
+                        let nx1 = r.right() + dx as i32;
+                        if nx0 < full.right() && nx1 > full.x {
+                            track.invalidate();
+                        }
+                    }
+                    return Ok(());
+                }
             },
             None => full,
         };
@@ -573,10 +601,19 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         if clear_rect == full {
             self.push_state(state::CTRL, 4)?;
             self.push_fast_clear_data(target.stride.saturating_mul(target.height as u32))?;
-            if let Some((track, _)) = stereo
-                && color.r != 0
-            {
-                track.record_tile_rect(full, 0);
+            if let Some((track, dx)) = stereo {
+                if dx != 0 {
+                    // If caller requested a translated full-screen rect that was clipped to `full`,
+                    // fast linear clear does not shift in stereo.
+                    if let Some(r) = rect
+                        && r != full
+                    {
+                        track.invalidate();
+                    }
+                }
+                if color.r != 0 {
+                    track.record_tile_rect(full, 0);
+                }
             }
         } else {
             self.push_state(state::CTRL, 1)?;
@@ -584,9 +621,13 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             self.push_rect_data(clear_rect.x, clear_rect.y, clear_rect.w, clear_rect.h)?;
             if let Some((track, dx)) = stereo {
                 if dx != 0 {
+                    let unclipped = match rect {
+                        Some(r) => r.x == clear_rect.x && r.right() == clear_rect.right(),
+                        None => true,
+                    };
                     let nx0 = clear_rect.x + dx as i32;
                     let nx1 = clear_rect.right() + dx as i32;
-                    if nx0 >= 0 && nx1 <= target.width as i32 {
+                    if unclipped && nx0 >= 0 && nx1 <= target.width as i32 {
                         track.push_packed_x(rect_word, dx);
                     } else {
                         track.invalidate();
@@ -693,8 +734,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
     }
 
     /// Encode a vector path fill with optional stereo-shift patch and dirty-tile tracking.
-    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
-    #[inline(never)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn encode_draw_path_tracked<const N: usize>(
         &mut self,
@@ -716,20 +756,71 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         let Some(bounds) = path.bounds() else {
             return Ok(false);
         };
-        let Some(bbox) = transform_and_clip_bbox(
+        self.encode_draw_path_words_tracked(
+            target,
+            tess_cfg,
+            path.as_words(),
+            path.is_finished(),
+            bounds,
+            matrix,
+            color_abgr,
+            fill_rule,
+            quality,
+            blend,
+            clip,
+            stereo,
+            record_bbox_tiles,
+        )
+    }
+
+    /// Non-generic ITCM implementation of [`Self::encode_draw_path_tracked`], avoiding
+    /// per-`PathBuf<N>` code duplication across ITCM and Flash.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_draw_path_words_tracked(
+        &mut self,
+        target: &SurfaceDesc,
+        tess_cfg: &TessConfig,
+        path_words: &[u32],
+        has_end: bool,
+        bounds: PathBounds,
+        matrix: &Matrix3,
+        color_abgr: u32,
+        fill_rule: FillRule,
+        quality: Quality,
+        blend: BlendMode,
+        clip: Option<Rect>,
+        stereo: Option<(&mut StereoTrack, i16)>,
+        record_bbox_tiles: bool,
+    ) -> Result<bool, GpuError> {
+        let Some(eff_bounds) = effective_clip_bounds(target.bounds(), clip) else {
+            return Ok(false);
+        };
+        let Some(raw) = transform_bbox_raw(
             bounds.min_x,
             bounds.min_y,
             bounds.max_x,
             bounds.max_y,
             matrix,
-            target.bounds(),
-            clip,
         ) else {
             return Ok(false);
         };
+        let Some(bbox) = eff_bounds.intersect(raw) else {
+            if let Some((track, dx)) = stereo
+                && dx != 0
+                && raw.y < eff_bounds.bottom()
+                && raw.bottom() > eff_bounds.y
+            {
+                let nx0 = raw.x + dx as i32;
+                let nx1 = raw.right() + dx as i32;
+                if nx0 < eff_bounds.right() && nx1 > eff_bounds.x {
+                    track.invalidate();
+                }
+            }
+            return Ok(false);
+        };
 
-        let path_words = path.as_words();
-        let has_end = path.is_finished();
         let padded_path = (path_words.len() + if has_end { 0 } else { 1 } + 1) & !1;
         // Exact words: set_target(6) + CTRL(2) + COLOR(2) + PATH_CFG(2) + SCALE(2) + BIAS(2)
         // + PATH_MAT0..5(8) + TESS_TX..TY(4) + FLUSH(2) + TESS_BLOCKS(2) + TESS_ORIGIN(2)
@@ -747,7 +838,6 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             | (if tess_cfg.tess_w_h == 2 { 1u32 << 25 } else { 0 });
 
         let m = &matrix.m;
-        let dst_size_word = self.len + 4;
         self.encode_set_target(target, clip)?;
         self.push_state(state::CTRL, ctrl)?;
         self.push_state(state::COLOR, color_abgr)?;
@@ -784,16 +874,15 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
 
         if let Some((track, dx)) = stereo {
             if dx != 0 {
-                let nx0 = bbox.x + dx as i32;
-                let nx1 = bbox.right() + dx as i32;
-                let clip_ok = match clip {
-                    Some(c) => (c.right() + dx as i32) > 0 && (c.right() + dx as i32) <= target.width as i32,
-                    None => true,
-                };
-                if nx0 >= 0 && nx1 <= target.width as i32 && clip_ok {
-                    if clip.is_some() {
-                        track.push_packed_x(dst_size_word, dx);
-                    }
+                let nx0 = raw.x + dx as i32;
+                let nx1 = raw.right() + dx as i32;
+                // Stereo replay is bit-exact iff the path's unclipped horizontal span stays
+                // strictly inside the screen-fixed `eff_bounds` in BOTH eyes (never shifting `DST_SIZE`).
+                if raw.x >= eff_bounds.x
+                    && raw.right() <= eff_bounds.right()
+                    && nx0 >= eff_bounds.x
+                    && nx1 <= eff_bounds.right()
+                {
                     track.push_float_add(path_mat2_word, dx as f32);
                     track.push_float_add(tess_tx_word, dx as f32);
                     track.push_packed_x(tess_origin_word, dx);
@@ -843,8 +932,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
     }
 
     /// Encode a linear-gradient vector path fill with optional stereo-shift and tile tracking.
-    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
-    #[inline(never)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn encode_draw_linear_gradient_tracked<const N: usize>(
         &mut self,
@@ -866,15 +954,67 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         let Some(bounds) = path.bounds() else {
             return Ok(false);
         };
-        let Some(bbox) = transform_and_clip_bbox(
+        self.encode_draw_linear_gradient_words_tracked(
+            target,
+            tess_cfg,
+            path.as_words(),
+            path.is_finished(),
+            bounds,
+            path_matrix,
+            ramp_src,
+            grad_matrix,
+            fill_rule,
+            quality,
+            blend,
+            clip,
+            stereo,
+        )
+    }
+
+    /// Non-generic ITCM implementation of [`Self::encode_draw_linear_gradient_tracked`].
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_draw_linear_gradient_words_tracked(
+        &mut self,
+        target: &SurfaceDesc,
+        tess_cfg: &TessConfig,
+        path_words: &[u32],
+        has_end: bool,
+        bounds: PathBounds,
+        path_matrix: &Matrix3,
+        ramp_src: &SourceDesc,
+        grad_matrix: &Matrix3,
+        fill_rule: FillRule,
+        quality: Quality,
+        blend: BlendMode,
+        clip: Option<Rect>,
+        stereo: Option<(&mut StereoTrack, i16)>,
+    ) -> Result<bool, GpuError> {
+        let Some(eff_bounds) = effective_clip_bounds(target.bounds(), clip) else {
+            return Ok(false);
+        };
+        let Some(raw) = transform_bbox_raw(
             bounds.min_x,
             bounds.min_y,
             bounds.max_x,
             bounds.max_y,
             path_matrix,
-            target.bounds(),
-            clip,
         ) else {
+            return Ok(false);
+        };
+        let Some(bbox) = eff_bounds.intersect(raw) else {
+            if let Some((track, dx)) = stereo
+                && dx != 0
+                && raw.y < eff_bounds.bottom()
+                && raw.bottom() > eff_bounds.y
+            {
+                let nx0 = raw.x + dx as i32;
+                let nx1 = raw.right() + dx as i32;
+                if nx0 < eff_bounds.right() && nx1 > eff_bounds.x {
+                    track.invalidate();
+                }
+            }
             return Ok(false);
         };
         let Some(deltas) = compute_image_deltas(
@@ -886,8 +1026,6 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             return Ok(false);
         };
 
-        let path_words = path.as_words();
-        let has_end = path.is_finished();
         let padded_path = (path_words.len() + if has_end { 0 } else { 1 } + 1) & !1;
         // Exact words: base draw(40) + GLOBAL_ALPHA(2) + image_source(4+4+2+4 + 12 = 26) = 68 + padded_path
         let needed = 68 + padded_path;
@@ -908,7 +1046,6 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         let ramp_rect = Rect::new(0, 0, ramp_src.width as i32, ramp_src.height as i32);
         let m = &path_matrix.m;
 
-        let dst_size_word = self.len + 4;
         self.encode_set_target(target, clip)?;
         self.push_state(state::GLOBAL_ALPHA, 0)?;
         self.push_state(state::CTRL, ctrl)?;
@@ -956,17 +1093,14 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
 
         if let Some((track, dx)) = stereo {
             if dx != 0 {
-                let nx0 = bbox.x + dx as i32;
-                let nx1 = bbox.right() + dx as i32;
-                let clip_ok = match clip {
-                    Some(c) => (c.right() + dx as i32) > 0 && (c.right() + dx as i32) <= target.width as i32,
-                    None => true,
-                };
-                if nx0 >= 0 && nx1 <= target.width as i32 && clip_ok {
+                let nx0 = raw.x + dx as i32;
+                let nx1 = raw.right() + dx as i32;
+                if raw.x >= eff_bounds.x
+                    && raw.right() <= eff_bounds.right()
+                    && nx0 >= eff_bounds.x
+                    && nx1 <= eff_bounds.right()
+                {
                     let df = dx as f32;
-                    if clip.is_some() {
-                        track.push_packed_x(dst_size_word, dx);
-                    }
                     track.push_float_add(img_base_u_word, -df * deltas.ux);
                     if deltas.vx != 0.0 {
                         track.push_float_add(img_base_v_word, -df * deltas.vx);
@@ -1008,8 +1142,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
     }
 
     /// Encode a 2D / 2.5D blit with optional stereo-shift patch and dirty-tile tracking.
-    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
-    #[inline(never)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn encode_blit_tracked(
         &mut self,
@@ -1025,6 +1158,33 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         clip: Option<Rect>,
         stereo: Option<(&mut StereoTrack, i16)>,
     ) -> Result<bool, GpuError> {
+        self.encode_blit_strip_tracked(
+            target, src, src_rect, matrix, color_abgr, image_mode, filter, pad, blend, clip, None,
+            stereo,
+        )
+    }
+
+    /// Encode a 2D / 2.5D blit optionally constrained to a stereo-co-moving horizontal strip
+    /// `local_x_clip = Some((sx0, sx1))` in Left-eye target space (e.g. for sub-character
+    /// horizontal brightness sweeps), intersected with the screen-fixed `clip` rectangle.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_blit_strip_tracked(
+        &mut self,
+        target: &SurfaceDesc,
+        src: &SourceDesc,
+        src_rect: Rect,
+        matrix: &Matrix3,
+        color_abgr: u32,
+        image_mode: ImageMode,
+        filter: FilterMode,
+        pad: PatternPad,
+        blend: BlendMode,
+        clip: Option<Rect>,
+        local_x_clip: Option<(i32, i32)>,
+        stereo: Option<(&mut StereoTrack, i16)>,
+    ) -> Result<bool, GpuError> {
         if src_rect.is_empty()
             || src_rect.x < 0
             || src_rect.y < 0
@@ -1034,13 +1194,47 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             return Ok(false);
         }
 
-        let sw = src_rect.w as f32;
-        let sh = src_rect.h as f32;
-        let Some(dst_bbox) =
-            transform_and_clip_bbox(0.0, 0.0, sw, sh, matrix, target.bounds(), clip)
-        else {
+        let Some(eff_bounds) = effective_clip_bounds(target.bounds(), clip) else {
             return Ok(false);
         };
+
+        let sw = src_rect.w as f32;
+        let sh = src_rect.h as f32;
+        let Some(raw) = transform_bbox_raw(0.0, 0.0, sw, sh, matrix) else {
+            return Ok(false);
+        };
+
+        // Apply stereo-co-moving horizontal strip (shifts by `dx` alongside the blit).
+        let (unclipped_x0, unclipped_x1) = match local_x_clip {
+            Some((sx0, sx1)) => (raw.x.max(sx0), raw.right().min(sx1)),
+            None => (raw.x, raw.right()),
+        };
+        if unclipped_x1 <= unclipped_x0 {
+            return Ok(false);
+        }
+
+        let dst_y0 = raw.y.max(eff_bounds.y);
+        let dst_y1 = raw.bottom().min(eff_bounds.bottom());
+        if dst_y1 <= dst_y0 {
+            return Ok(false);
+        }
+
+        let dst_x0 = unclipped_x0.max(eff_bounds.x);
+        let dst_x1 = unclipped_x1.min(eff_bounds.right());
+        if dst_x1 <= dst_x0 {
+            if let Some((track, dx)) = stereo
+                && dx != 0
+            {
+                let nx0 = unclipped_x0 + dx as i32;
+                let nx1 = unclipped_x1 + dx as i32;
+                if nx0 < eff_bounds.right() && nx1 > eff_bounds.x {
+                    track.invalidate();
+                }
+            }
+            return Ok(false);
+        }
+
+        let dst_bbox = Rect::new(dst_x0, dst_y0, dst_x1 - dst_x0, dst_y1 - dst_y0);
         let Some(deltas) = compute_image_deltas(filter, matrix, sw, sh) else {
             return Ok(false);
         };
@@ -1053,7 +1247,6 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
 
         let ctrl = 1 | ((blend as u32) << 8) | ((image_mode as u32) << 12);
 
-        let dst_size_word = self.len + 4;
         self.encode_set_target(target, clip)?;
         self.push_state(state::GLOBAL_ALPHA, 0)?;
         self.push_state(state::CTRL, ctrl)?;
@@ -1069,17 +1262,15 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
 
         if let Some((track, dx)) = stereo {
             if dx != 0 {
-                let nx0 = dst_bbox.x + dx as i32;
-                let nx1 = dst_bbox.right() + dx as i32;
-                let clip_ok = match clip {
-                    Some(c) => (c.right() + dx as i32) > 0 && (c.right() + dx as i32) <= target.width as i32,
-                    None => true,
-                };
-                if nx0 >= 0 && nx1 <= target.width as i32 && clip_ok {
+                let nx0 = unclipped_x0 + dx as i32;
+                let nx1 = unclipped_x1 + dx as i32;
+                // Bit-exact iff the strip/blit does not cross screen-fixed `eff_bounds` in EITHER eye.
+                if unclipped_x0 >= eff_bounds.x
+                    && unclipped_x1 <= eff_bounds.right()
+                    && nx0 >= eff_bounds.x
+                    && nx1 <= eff_bounds.right()
+                {
                     let df = dx as f32;
-                    if clip.is_some() {
-                        track.push_packed_x(dst_size_word, dx);
-                    }
                     track.push_float_add(img_base_u_word, -df * deltas.ux);
                     if deltas.vx != 0.0 {
                         track.push_float_add(img_base_v_word, -df * deltas.vx);
@@ -1098,6 +1289,199 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         Ok(true)
     }
 
+    /// High-speed batched `A8` TrueType glyph-run encoder (`BiLinear` + `ImageMode::Multiply`).
+    ///
+    /// Emits invariant target/blend/color/source state ONCE (`22` words), updates
+    /// `IMG_DX_U` / `IMG_DY_U` / `SRC_SIZE` only when glyph dimensions change (`+12` words),
+    /// and emits only `12` words (`IMG_BASE_U/V/W`, `SRC_ORIGIN`, `RECT_DATA`, `FLUSH`) per
+    /// same-sized glyph (3.8× smaller than per-glyph `encode_blit_tracked`, merging the whole
+    /// string into a single [`StereoTrack`] tile rect).
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_a8_glyph_run_tracked(
+        &mut self,
+        target: &SurfaceDesc,
+        atlas_src: &SourceDesc,
+        glyphs: &[A8GlyphQuad],
+        dx_off: f32,
+        dy_off: f32,
+        color_abgr: u32,
+        blend: BlendMode,
+        clip: Option<Rect>,
+        reserve_words: usize,
+        mut stereo: Option<(&mut StereoTrack, i16)>,
+    ) -> Result<u16, GpuError> {
+        if glyphs.is_empty() {
+            return Ok(0);
+        }
+        let Some(eff_bounds) = effective_clip_bounds(target.bounds(), clip) else {
+            return Ok(0);
+        };
+
+        let src_premul = if !atlas_src.premultiplied && atlas_src.format.has_alpha() {
+            1u32 << 24
+        } else {
+            0
+        };
+        let src_cfg = (atlas_src.format as u32)
+            | 0x0000_0100
+            | ((PatternPad::Color as u32) << 12)
+            | ((FilterMode::BiLinear as u32) << 16)
+            | src_premul;
+        let ctrl = 1 | ((blend as u32) << 8) | ((ImageMode::Multiply as u32) << 12);
+        let zero_bits = 0.0f32.to_bits();
+        let one_bits = 1.0f32.to_bits();
+
+        let mut header_emitted = false;
+        let mut prev_sw: u16 = 0;
+        let mut prev_sh: u16 = 0;
+        let mut prev_inv_sw: f32 = 0.0;
+        let mut prev_inv_sh: f32 = 0.0;
+        let mut emitted: u16 = 0;
+        let mut run_x0 = i32::MAX;
+        let mut run_y0 = i32::MAX;
+        let mut run_x1 = i32::MIN;
+        let mut run_y1 = i32::MIN;
+
+        for g in glyphs {
+            if g.src_w == 0
+                || g.src_h == 0
+                || (g.src_x as u32) + (g.src_w as u32) > atlas_src.width as u32
+                || (g.src_y as u32) + (g.src_h as u32) > atlas_src.height as u32
+            {
+                continue;
+            }
+            let tx = g.dst_x + dx_off;
+            let ty = g.dst_y + dy_off;
+            let raw_y0 = floorf(ty) as i32;
+            let raw_y1 = ceilf(ty + (g.src_h as f32)) as i32;
+            let clip_y0 = raw_y0.max(eff_bounds.y);
+            let clip_y1 = raw_y1.min(eff_bounds.bottom());
+            if clip_y1 <= clip_y0 {
+                continue;
+            }
+
+            let raw_x0 = floorf(tx) as i32;
+            let raw_x1 = ceilf(tx + (g.src_w as f32)) as i32;
+            let clip_x0 = raw_x0.max(eff_bounds.x);
+            let clip_x1 = raw_x1.min(eff_bounds.right());
+            if clip_x1 <= clip_x0 {
+                if let Some((ref mut track, dx)) = stereo
+                    && dx != 0
+                {
+                    let nx0 = raw_x0 + dx as i32;
+                    let nx1 = raw_x1 + dx as i32;
+                    if nx0 < eff_bounds.right() && nx1 > eff_bounds.x {
+                        track.invalidate();
+                    }
+                }
+                continue;
+            }
+
+            let size_changed = g.src_w != prev_sw || g.src_h != prev_sh;
+            let need = (if !header_emitted { 22 } else { 0 })
+                + (if size_changed { 12 } else { 0 })
+                + 12
+                + reserve_words;
+            if self.remaining_words() < need {
+                if let Some((track, dx)) = stereo {
+                    track.invalidate();
+                    if emitted > 0 && run_x1 > run_x0 && run_y1 > run_y0 {
+                        track.record_tile_rect(
+                            Rect::new(run_x0, run_y0, run_x1 - run_x0, run_y1 - run_y0),
+                            dx,
+                        );
+                    }
+                }
+                return Err(GpuError::CmdBufferOverflow);
+            }
+
+            if !header_emitted {
+                self.encode_set_target(target, clip)?;
+                self.push_state(state::GLOBAL_ALPHA, 0)?;
+                self.push_state(state::CTRL, ctrl)?;
+                self.push_state(state::COLOR, color_abgr)?;
+                self.push_state(state::SRC_CFG, src_cfg)?;
+                self.push_state(state::SRC_BG, 0)?;
+                self.push_state(state::SRC_ADDR, atlas_src.bus_addr)?;
+                self.push_state(state::SRC_STRIDE, atlas_src.stride)?;
+                self.push_state(state::PATH_CFG, 0)?;
+                header_emitted = true;
+            }
+
+            if size_changed {
+                prev_sw = g.src_w;
+                prev_sh = g.src_h;
+                prev_inv_sw = 1.0f32 / (g.src_w as f32);
+                prev_inv_sh = 1.0f32 / (g.src_h as f32);
+                self.push_states(state::IMG_DX_U, &[prev_inv_sw.to_bits(), zero_bits, zero_bits])?;
+                self.push_state(state::IMG_DELTA_EN, 1)?;
+                self.push_states(state::IMG_DY_U, &[zero_bits, prev_inv_sh.to_bits(), zero_bits])?;
+                self.push_state(
+                    state::SRC_SIZE,
+                    ((g.src_h as u32) << 16) | (g.src_w as u32),
+                )?;
+            }
+
+            let u0 = -tx * prev_inv_sw;
+            let v0 = -ty * prev_inv_sh;
+            let u0_word = self.len + 1;
+            self.push_states(state::IMG_BASE_U, &[u0.to_bits(), v0.to_bits(), one_bits])?;
+            self.push_state(
+                state::SRC_ORIGIN,
+                ((g.src_y as u32) << 16) | (g.src_x as u32),
+            )?;
+            let rect_word = self.len + 2;
+            self.push_rect_data(clip_x0, clip_y0, clip_x1 - clip_x0, clip_y1 - clip_y0)?;
+            self.push_state(state::FLUSH, 0x11)?;
+
+            if let Some((ref mut track, dx)) = stereo
+                && dx != 0
+            {
+                let nx0 = raw_x0 + dx as i32;
+                let nx1 = raw_x1 + dx as i32;
+                if raw_x0 >= eff_bounds.x
+                    && raw_x1 <= eff_bounds.right()
+                    && nx0 >= eff_bounds.x
+                    && nx1 <= eff_bounds.right()
+                {
+                    track.push_float_add(u0_word, -(dx as f32) * prev_inv_sw);
+                    track.push_packed_x(rect_word, dx);
+                } else {
+                    track.invalidate();
+                }
+            }
+
+            if clip_x0 < run_x0 {
+                run_x0 = clip_x0;
+            }
+            if clip_y0 < run_y0 {
+                run_y0 = clip_y0;
+            }
+            if clip_x1 > run_x1 {
+                run_x1 = clip_x1;
+            }
+            if clip_y1 > run_y1 {
+                run_y1 = clip_y1;
+            }
+            emitted = emitted.saturating_add(1);
+        }
+
+        if emitted > 0
+            && let Some((track, dx)) = stereo
+            && run_x1 > run_x0
+            && run_y1 > run_y0
+        {
+            track.record_tile_rect(
+                Rect::new(run_x0, run_y0, run_x1 - run_x0, run_y1 - run_y0),
+                dx,
+            );
+        }
+
+        Ok(emitted)
+    }
+
     /// High-speed batched axis-aligned ASCII text string encoder.
     ///
     /// Emits the invariant target/source/delta/blend GPU state header ONCE per string (`34` words)
@@ -1107,6 +1491,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
     /// 4-corner projective transforms.
     ///
     /// Returns the number of visible glyphs emitted into the command buffer.
+    #[cfg(feature = "legacy-bitmap-font")]
     #[allow(clippy::too_many_arguments)]
     pub fn encode_text_run(
         &mut self,
@@ -1126,6 +1511,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
     }
 
     /// High-speed batched axis-aligned ASCII text string encoder with optional stereo & tile tracking.
+    #[cfg(feature = "legacy-bitmap-font")]
     #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -1142,10 +1528,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         clip: Option<Rect>,
         mut stereo: Option<(&mut StereoTrack, i16)>,
     ) -> Result<u16, GpuError> {
-        let Some(eff_bounds) = (match clip {
-            Some(c) => target.bounds().intersect(c),
-            None => Some(target.bounds()),
-        }) else {
+        let Some(eff_bounds) = effective_clip_bounds(target.bounds(), clip) else {
             return Ok(0);
         };
 
@@ -1253,6 +1636,15 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             let clip_x1 = raw_x1.min(eff_bounds.right());
             let clip_w = clip_x1 - clip_x0;
             if clip_w <= 0 {
+                if let Some((ref mut track, dx)) = stereo
+                    && dx != 0
+                {
+                    let nx0 = raw_x0 + dx as i32;
+                    let nx1 = raw_x1 + dx as i32;
+                    if nx0 < eff_bounds.right() && nx1 > eff_bounds.x {
+                        track.invalidate();
+                    }
+                }
                 continue;
             }
             if clip_x0 < run_x0 {
@@ -1263,19 +1655,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             }
 
             if !header_emitted {
-                let dst_size_word = self.len + 4;
                 self.encode_set_target(target, clip)?;
-                if let Some((ref mut track, dx)) = stereo
-                    && dx != 0
-                    && let Some(c) = clip
-                {
-                    if (c.right() + dx as i32) > 0 && (c.right() + dx as i32) <= target.width as i32
-                    {
-                        track.push_packed_x(dst_size_word, dx);
-                    } else {
-                        track.invalidate();
-                    }
-                }
                 self.push_state(state::GLOBAL_ALPHA, 0)?;
                 self.push_state(state::CTRL, ctrl)?;
                 self.push_state(state::COLOR, color_abgr)?;
@@ -1313,9 +1693,12 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             if let Some((ref mut track, dx)) = stereo
                 && dx != 0
             {
-                let nx0 = clip_x0 + dx as i32;
-                let nx1 = clip_x1 + dx as i32;
-                if nx0 >= 0 && nx1 <= target.width as i32 && clip_x0 == raw_x0 && clip_x1 == raw_x1
+                let nx0 = raw_x0 + dx as i32;
+                let nx1 = raw_x1 + dx as i32;
+                if raw_x0 >= eff_bounds.x
+                    && raw_x1 <= eff_bounds.right()
+                    && nx0 >= eff_bounds.x
+                    && nx1 <= eff_bounds.right()
                 {
                     track.push_float_add(u0_word, -(dx as f32) * inv_sw);
                     track.push_packed_x(rect_word, dx);
@@ -1367,17 +1750,24 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
     }
 }
 
+/// Effective screen-fixed clip rectangle (`target_bounds ∩ clip`).
+#[inline]
+fn effective_clip_bounds(target_bounds: Rect, clip: Option<Rect>) -> Option<Rect> {
+    match clip {
+        Some(c) => target_bounds.intersect(c),
+        None => Some(target_bounds),
+    }
+}
+
 /// Transform the 4 corners of `(min_x..max_x, min_y..max_y)` by `matrix`, reject behind-camera
-/// projective points (`w <= 1e-4`), and intersect the integer bounding box with `target` & `clip`.
+/// projective points (`w <= 1e-4`), and return the unclipped integer bounding box in target space.
 #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
-fn transform_and_clip_bbox(
+fn transform_bbox_raw(
     min_x: f32,
     min_y: f32,
     max_x: f32,
     max_y: f32,
     matrix: &Matrix3,
-    target_bounds: Rect,
-    clip: Option<Rect>,
 ) -> Option<Rect> {
     let m = &matrix.m;
     let (bx_min, by_min, bx_max, by_max) = if m[0][0] == 1.0
@@ -1437,10 +1827,5 @@ fn transform_and_clip_bbox(
         return None;
     }
 
-    let raw = Rect::new(x0, y0, x1 - x0, y1 - y0);
-    let clipped = target_bounds.intersect(raw)?;
-    match clip {
-        Some(c) => clipped.intersect(c),
-        None => Some(clipped),
-    }
+    Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
 }

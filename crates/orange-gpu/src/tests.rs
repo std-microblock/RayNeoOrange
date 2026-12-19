@@ -1,7 +1,11 @@
 use core::f32::consts::{FRAC_PI_2, PI};
 
 use crate::canvas::Gpu25DRecorder;
-use crate::cmdbuf::{CMD_DATA, CMD_END, CMD_NOP, CMD_SEMAPHORE, CMD_STALL, CMD_STATE, CommandBuffer, TessConfig};
+use crate::cmdbuf::{
+    A8GlyphQuad, CMD_DATA, CMD_END, CMD_NOP, CMD_SEMAPHORE, CMD_STALL, CMD_STATE, CommandBuffer,
+    TessConfig,
+};
+#[cfg(feature = "legacy-bitmap-font")]
 use crate::font::{
     ASCII_GLYPH_COUNT, FONT_ATLAS_BYTES, FONT_ATLAS_HEIGHT, FONT_ATLAS_WIDTH, FontAtlas, GpuFont,
     TextAlign,
@@ -561,6 +565,7 @@ fn test_cmdbuf_draw_path_gradient_clear_blit() {
 // font.rs tests
 // ============================================================================
 
+#[cfg(feature = "legacy-bitmap-font")]
 #[test]
 fn test_font_atlas_populate_and_metrics() {
     assert_eq!(FONT_ATLAS_WIDTH, 512);
@@ -740,16 +745,18 @@ fn test_gpu_25d_recorder_full_frame_flow() {
         format: TargetFormat::L8,
     };
     let tess = TessConfig::for_dimensions(540, 220);
-    let font_src = SourceDesc {
+
+    let rec = Gpu25DRecorder::new(&mut cmd_buf, &mut ramps, ramp_addrs, target, tess);
+    #[cfg(feature = "legacy-bitmap-font")]
+    let rec = rec.with_font_source(SourceDesc {
         bus_addr: 0x2114_0000,
         width: FONT_ATLAS_WIDTH as u16,
         height: FONT_ATLAS_HEIGHT as u16,
         stride: FONT_ATLAS_WIDTH as u32,
         format: SourceFormat::A8,
         premultiplied: false,
-    };
-
-    let mut rec = Gpu25DRecorder::new(&mut cmd_buf, &mut ramps, ramp_addrs, target, tess, font_src);
+    });
+    let mut rec = rec;
     rec.begin_frame(4.35, -2.65);
     assert_approx(rec.offset().0, 4.35, 1e-6);
     assert_approx(rec.offset().1, -2.65, 1e-6);
@@ -803,24 +810,43 @@ fn test_gpu_25d_recorder_full_frame_flow() {
         Err(GpuError::CmdBufferOverflow)
     );
 
-    // Axis-aligned and 2.5D perspective text
-    rec.draw_text(
-        GpuFont::Medium9x15Bold,
-        "HUD 2.5D",
-        270.0,
-        24.0,
-        255,
-        255,
-        TextAlign::Center,
-    )
-    .unwrap();
-    let tilt = Matrix3::translate(200.0, 140.0)
-        .mul(&Matrix3::perspective_tilt(40.0, 10.0, 0.2, 0.05, -0.1, 450.0));
-    rec.draw_text_transformed(GpuFont::Large10x20, "TILT", &tilt, 255, 220)
+    // Axis-aligned and 2.5D perspective text (legacy bitmap font feature)
+    #[cfg(feature = "legacy-bitmap-font")]
+    {
+        rec.draw_text(
+            GpuFont::Medium9x15Bold,
+            "HUD 2.5D",
+            270.0,
+            24.0,
+            255,
+            255,
+            TextAlign::Center,
+        )
         .unwrap();
+        let tilt = Matrix3::translate(200.0, 140.0)
+            .mul(&Matrix3::perspective_tilt(40.0, 10.0, 0.2, 0.05, -0.1, 450.0));
+        rec.draw_text_transformed(GpuFont::Large10x20, "TILT", &tilt, 255, 220)
+            .unwrap();
+    }
+
+    // Batched A8 glyph run (TrueType streaming atlas path)
+    let a8_atlas = SourceDesc {
+        bus_addr: 0x2114_0000,
+        width: 512,
+        height: 256,
+        stride: 512,
+        format: SourceFormat::A8,
+        premultiplied: false,
+    };
+    let quads = [
+        A8GlyphQuad { src_x: 0, src_y: 0, src_w: 18, src_h: 18, dst_x: 100.0, dst_y: 40.0 },
+        A8GlyphQuad { src_x: 24, src_y: 0, src_w: 18, src_h: 18, dst_x: 118.0, dst_y: 40.0 },
+        A8GlyphQuad { src_x: 48, src_y: 0, src_w: 12, src_h: 18, dst_x: 136.0, dst_y: 40.0 },
+    ];
+    assert_eq!(rec.draw_a8_glyph_run(&a8_atlas, &quads, 255, 255).unwrap(), 3);
 
     rec.finish_commands().unwrap();
-    assert!(rec.draw_calls() >= 20);
+    assert!(rec.draw_calls() >= 18);
     // Validate entire recorded command buffer packet framing
     let writes = parse_state_writes(rec.cmd_buf().as_words());
     assert!(!writes.is_empty());
@@ -843,14 +869,19 @@ fn test_stereo_patch_exact_equivalence_and_tiled_pack() {
         format: TargetFormat::L8,
     };
     let tess = TessConfig::for_dimensions(540, 220);
-    let font_src = SourceDesc {
+    let a8_atlas = SourceDesc {
         bus_addr: 0x2114_0000,
-        width: FONT_ATLAS_WIDTH as u16,
-        height: FONT_ATLAS_HEIGHT as u16,
-        stride: FONT_ATLAS_WIDTH as u32,
+        width: 512,
+        height: 256,
+        stride: 512,
         format: SourceFormat::A8,
         premultiplied: false,
     };
+    let quads = [
+        A8GlyphQuad { src_x: 0, src_y: 0, src_w: 18, src_h: 18, dst_x: 100.0, dst_y: 60.0 },
+        A8GlyphQuad { src_x: 24, src_y: 0, src_w: 18, src_h: 18, dst_x: 118.0, dst_y: 60.0 },
+        A8GlyphQuad { src_x: 48, src_y: 0, src_w: 14, src_h: 18, dst_x: 136.0, dst_y: 60.0 },
+    ];
     let ramp_addrs: [u32; GPU_GRAD_SLOTS] =
         core::array::from_fn(|i| 0x2113_0000 + (i as u32) * 0x100);
 
@@ -860,21 +891,35 @@ fn test_stereo_patch_exact_equivalence_and_tiled_pack() {
     let mut track = StereoTrack::new();
     track.reset(true);
     {
-        let mut rec = Gpu25DRecorder::new(
+        let rec = Gpu25DRecorder::new(
             &mut cmd_patched,
             &mut ramps_l,
             ramp_addrs,
             target,
             tess,
-            font_src,
         )
         .with_stereo_track(&mut track);
+        #[cfg(feature = "legacy-bitmap-font")]
+        let mut rec = rec.with_font_source(SourceDesc {
+            bus_addr: 0x2114_0000,
+            width: FONT_ATLAS_WIDTH as u16,
+            height: FONT_ATLAS_HEIGHT as u16,
+            stride: FONT_ATLAS_WIDTH as u32,
+            format: SourceFormat::A8,
+            premultiplied: false,
+        });
+        #[cfg(not(feature = "legacy-bitmap-font"))]
+        let mut rec = rec;
+
         rec.begin_frame(0.0, 0.0);
         rec.clear(0).unwrap();
         rec.set_offset(4.0, 0.0);
+        rec.set_clip(Some(Rect::new(16, 20, 508, 180)));
         rec.fill_rect(30.0, 40.0, 120.0, 8.0, 255, 255).unwrap();
         rec.stroke_rounded_rect(28.0, 46.0, 266.0, 134.0, 10.0, 1.25, 187, 255)
             .unwrap();
+        rec.draw_a8_glyph_run(&a8_atlas, &quads, 255, 255).unwrap();
+        #[cfg(feature = "legacy-bitmap-font")]
         rec.draw_text(
             GpuFont::Small6x10,
             "60.0 FPS",
@@ -911,20 +956,34 @@ fn test_stereo_patch_exact_equivalence_and_tiled_pack() {
     let mut cmd_direct = CommandBuffer::<4096>::new();
     let mut ramps_r = [[0u8; 256]; GPU_GRAD_SLOTS];
     {
-        let mut rec = Gpu25DRecorder::new(
+        let rec = Gpu25DRecorder::new(
             &mut cmd_direct,
             &mut ramps_r,
             ramp_addrs,
             target,
             tess,
-            font_src,
         );
+        #[cfg(feature = "legacy-bitmap-font")]
+        let mut rec = rec.with_font_source(SourceDesc {
+            bus_addr: 0x2114_0000,
+            width: FONT_ATLAS_WIDTH as u16,
+            height: FONT_ATLAS_HEIGHT as u16,
+            stride: FONT_ATLAS_WIDTH as u32,
+            format: SourceFormat::A8,
+            premultiplied: false,
+        });
+        #[cfg(not(feature = "legacy-bitmap-font"))]
+        let mut rec = rec;
+
         rec.begin_frame(0.0, 0.0);
         rec.clear(0).unwrap();
         rec.set_offset(-4.0, 0.0);
+        rec.set_clip(Some(Rect::new(16, 20, 508, 180)));
         rec.fill_rect(30.0, 40.0, 120.0, 8.0, 255, 255).unwrap();
         rec.stroke_rounded_rect(28.0, 46.0, 266.0, 134.0, 10.0, 1.25, 187, 255)
             .unwrap();
+        rec.draw_a8_glyph_run(&a8_atlas, &quads, 255, 255).unwrap();
+        #[cfg(feature = "legacy-bitmap-font")]
         rec.draw_text(
             GpuFont::Small6x10,
             "60.0 FPS",
@@ -1034,4 +1093,183 @@ fn test_stereo_patch_exact_equivalence_and_tiled_pack() {
         assert!(g4_tiled.iter().all(|&b| b == 0));
         assert!(prev_tiles.iter().all(|&m| m == 0));
     }
+}
+
+/// Compute signed shoelace area (2× area) of a closed VLC path contour in Y-down screen space.
+/// Positive (`> 0`) = clockwise (CW), matching `add_rect` and `add_circle`.
+fn signed_area_vlc(words: &[u32]) -> f32 {
+    let mut pts = std::vec::Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        match words[i] {
+            VLC_OP_END | VLC_OP_CLOSE => i += 1,
+            VLC_OP_MOVE | VLC_OP_LINE => {
+                pts.push((f32::from_bits(words[i + 1]), f32::from_bits(words[i + 2])));
+                i += 3;
+            }
+            VLC_OP_QUAD => {
+                pts.push((f32::from_bits(words[i + 3]), f32::from_bits(words[i + 4])));
+                i += 5;
+            }
+            VLC_OP_CUBIC => {
+                // Sample midpoint & endpoint so cubic caps reflect true winding
+                let (x0, y0) = *pts.last().unwrap();
+                let c1x = f32::from_bits(words[i + 1]);
+                let c1y = f32::from_bits(words[i + 2]);
+                let c2x = f32::from_bits(words[i + 3]);
+                let c2y = f32::from_bits(words[i + 4]);
+                let ex = f32::from_bits(words[i + 5]);
+                let ey = f32::from_bits(words[i + 6]);
+                let mx = 0.125 * x0 + 0.375 * c1x + 0.375 * c2x + 0.125 * ex;
+                let my = 0.125 * y0 + 0.375 * c1y + 0.375 * c2y + 0.125 * ey;
+                pts.push((mx, my));
+                pts.push((ex, ey));
+                i += 7;
+            }
+            other => panic!("unexpected VLC op {other:#x}"),
+        }
+    }
+    let mut area2 = 0.0f32;
+    for k in 0..pts.len() {
+        let (x0, y0) = pts[k];
+        let (x1, y1) = pts[(k + 1) % pts.len()];
+        area2 += x0 * y1 - x1 * y0;
+    }
+    area2
+}
+
+#[test]
+fn test_line_and_arc_stroke_cw_winding() {
+    let mut p = PathBuf::<192>::new();
+    p.add_rect(0.0, 0.0, 20.0, 10.0).finish();
+    assert!(signed_area_vlc(p.as_words()) > 0.0, "add_rect must be CW (+)");
+
+    p.clear();
+    p.add_line_stroke(0.0, 0.0, 20.0, 0.0, 4.0, false).finish();
+    assert!(
+        signed_area_vlc(p.as_words()) > 0.0,
+        "butt-cap add_line_stroke must be CW (+) in Y-down"
+    );
+
+    p.clear();
+    p.add_line_stroke(0.0, 0.0, 20.0, 12.0, 4.0, true).finish();
+    assert!(
+        signed_area_vlc(p.as_words()) > 0.0,
+        "round-cap add_line_stroke must be CW (+) in Y-down"
+    );
+
+    p.clear();
+    p.add_arc_stroke(50.0, 50.0, 20.0, 0.0, FRAC_PI_2, 4.0).finish();
+    let flat_arc_area = signed_area_vlc(p.as_words());
+    assert!(
+        flat_arc_area > 0.0,
+        "positive add_arc_stroke must be CW (+)"
+    );
+
+    p.clear();
+    p.add_arc_stroke(50.0, 50.0, 20.0, FRAC_PI_2, -FRAC_PI_2, 4.0)
+        .finish();
+    assert!(
+        signed_area_vlc(p.as_words()) > 0.0,
+        "negative-sweep add_arc_stroke must normalize to CW (+)"
+    );
+
+    p.clear();
+    p.add_arc_stroke_capped(50.0, 50.0, 20.0, 0.0, FRAC_PI_2, 4.0, true)
+        .finish();
+    let capped_arc_area = signed_area_vlc(p.as_words());
+    assert!(
+        capped_arc_area > flat_arc_area,
+        "round-capped add_arc_stroke_capped must be strictly CW (+) and larger than flat-capped ({capped_arc_area} vs {flat_arc_area})"
+    );
+
+    p.clear();
+    p.add_arc_stroke_capped(50.0, 50.0, 20.0, FRAC_PI_2, -FRAC_PI_2, 4.0, true)
+        .finish();
+    assert!(
+        signed_area_vlc(p.as_words()) > flat_arc_area,
+        "negative-sweep round-capped add_arc_stroke_capped must normalize to CW (+)"
+    );
+}
+
+#[test]
+fn test_stereo_track_edge_and_clip_invalidation() {
+    use crate::cmdbuf::StereoTrack;
+
+    let target = SurfaceDesc {
+        bus_addr: 0x2110_0000,
+        width: 540,
+        height: 220,
+        stride: 576,
+        format: TargetFormat::L8,
+    };
+    let tess = TessConfig::for_dimensions(540, 220);
+    let ramp_addrs: [u32; GPU_GRAD_SLOTS] =
+        core::array::from_fn(|i| 0x2113_0000 + (i as u32) * 0x100);
+    let src = SourceDesc {
+        bus_addr: 0x2118_0000,
+        width: 64,
+        height: 64,
+        stride: 64,
+        format: SourceFormat::L8,
+        premultiplied: true,
+    };
+
+    // 1. Blit partially clipped at right edge in Left eye (+7) MUST invalidate StereoTrack
+    //    (otherwise Right eye would truncate 14px off its right side!).
+    let mut cmd = CommandBuffer::<512>::new();
+    let mut ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    let mut track = StereoTrack::new();
+    track.reset(true);
+    {
+        let mut rec = Gpu25DRecorder::new(&mut cmd, &mut ramps, ramp_addrs, target, tess)
+            .with_stereo_track(&mut track);
+        rec.begin_frame(7.0, 0.0);
+        rec.blit_25d(
+            &src,
+            Rect::new(0, 0, 64, 64),
+            &Matrix3::translate(500.0, 40.0),
+            255,
+            255,
+            ImageMode::Normal,
+            FilterMode::BiLinear,
+            BlendMode::Multiply,
+        )
+        .unwrap();
+    }
+    assert!(
+        !track.valid,
+        "right-edge clipped blit must invalidate StereoTrack"
+    );
+
+    // 2. Shape culled off right edge in Left eye (+6 -> 542..562) that becomes visible in Right eye
+    //    (-6 -> 530..550) MUST invalidate StereoTrack!
+    cmd.reset();
+    track.reset(true);
+    {
+        let mut rec = Gpu25DRecorder::new(&mut cmd, &mut ramps, ramp_addrs, target, tess)
+            .with_stereo_track(&mut track);
+        rec.begin_frame(6.0, 0.0);
+        rec.fill_circle(546.0, 100.0, 10.0, 255, 255).unwrap();
+    }
+    assert!(
+        !track.valid,
+        "left-culled but right-visible circle must invalidate StereoTrack"
+    );
+
+    // 3. Vertically clipped shape that stays strictly inside screen-fixed horizontal clip bounds
+    //    in BOTH eyes MUST remain valid for fast stereo replay!
+    cmd.reset();
+    track.reset(true);
+    {
+        let mut rec = Gpu25DRecorder::new(&mut cmd, &mut ramps, ramp_addrs, target, tess)
+            .with_stereo_track(&mut track);
+        rec.begin_frame(4.0, 0.0);
+        rec.set_clip(Some(Rect::new(20, 40, 500, 140)));
+        rec.fill_circle(270.0, 42.0, 12.0, 255, 255).unwrap();
+    }
+    assert!(
+        track.valid,
+        "vertically clipped shape within horizontal clip bounds must stay valid for stereo replay"
+    );
 }

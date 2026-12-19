@@ -1,32 +1,23 @@
 //! Zero-allocation [`orange_icons::IconSink`] adapter streaming vector icons directly
 //! into Vivante `GC265` 16×-AA `FP32` VLC paths via [`orange_gpu::Gpu25DRecorder`].
 //!
-//! Consecutive contours sharing the same winding orientation (CW fills/rings/arcs vs.
-//! CCW round-capped line capsules) are batched into a single [`PathBuf`] draw call,
-//! eliminating double-blend overlap artifacts on translucent icons while preventing any
-//! opposite-winding cancellation under `FillRule::NonZero`.
+//! Because `orange-gpu`'s `PathBuf::add_line_stroke`, `add_arc_stroke`, `add_circle`,
+//! `add_circle_stroke`, `add_rounded_rect`, `add_rounded_rect_stroke`, and all `orange-icons`
+//! fills emit uniform clockwise (`+1` in Y-down) net contours, every stroke, arc, cap, and
+//! fill within an icon batches into a single `FillRule::NonZero` hardware draw call —
+//! eliminating opposite-winding cancellation and translucent joint double-blending.
 
-use libm::fabsf;
+use core::f32::consts::{FRAC_PI_2, TAU};
+
+use orange_gpu::fpu::{ceilf, fabsf};
 use orange_gpu::{
     BlendMode, FillRule, Gpu25DRecorder, GpuError, Matrix3, PathBuf, Quality,
 };
 use orange_icons::IconSink;
 
-/// Stack-allocated VLC path capacity for batched icon rendering (`384 × 4 B = 1,536 B`).
-const ICON_PATH_WORDS: usize = 384;
-
-/// Winding orientation of subpaths currently queued inside [`GpuIconSink::path`].
-///
-/// `PathBuf::add_line_stroke` emits counter-clockwise capsules (`-1` in Y-down), whereas
-/// `IconSink` fills, `add_circle`, `add_circle_stroke`, `add_arc_stroke` (positive sweep),
-/// and `add_rounded_rect_stroke` emit clockwise net contours (`+1` in Y-down). Flushing on
-/// winding transitions prevents opposite-winding cancellation where strokes meet fills.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BatchWinding {
-    None,
-    Cw,
-    Ccw,
-}
+/// Stack-allocated VLC path capacity for batched icon rendering (`640 × 4 B = 2,560 B` transient
+/// stack, zero DTCM `.bss`) — fits every icon in `orange-icons` in a single `NonZero` draw call!
+const ICON_PATH_WORDS: usize = 640;
 
 /// [`orange_icons::IconSink`] adapter writing directly into a [`Gpu25DRecorder`].
 pub struct GpuIconSink<'a, 'r, const CMD_WORDS: usize> {
@@ -34,7 +25,7 @@ pub struct GpuIconSink<'a, 'r, const CMD_WORDS: usize> {
     path: PathBuf<ICON_PATH_WORDS>,
     luma: u8,
     alpha: u8,
-    batch: BatchWinding,
+    in_fill: bool,
     overflow: bool,
 }
 
@@ -47,7 +38,7 @@ impl<'a, 'r, const CMD_WORDS: usize> GpuIconSink<'a, 'r, CMD_WORDS> {
             path: PathBuf::new(),
             luma,
             alpha,
-            batch: BatchWinding::None,
+            in_fill: false,
             overflow: false,
         }
     }
@@ -63,7 +54,6 @@ impl<'a, 'r, const CMD_WORDS: usize> GpuIconSink<'a, 'r, CMD_WORDS> {
         if self.path.is_overflowed() {
             self.overflow = true;
             self.path.clear();
-            self.batch = BatchWinding::None;
             return;
         }
         if !self.path.is_empty() {
@@ -84,30 +74,27 @@ impl<'a, 'r, const CMD_WORDS: usize> GpuIconSink<'a, 'r, CMD_WORDS> {
             }
             self.path.clear();
         }
-        self.batch = BatchWinding::None;
     }
 
     #[inline]
-    fn ensure_batch(&mut self, winding: BatchWinding, need_words: usize) {
-        if (self.batch != BatchWinding::None && self.batch != winding)
-            || self.path.len_words() + need_words + 2 > ICON_PATH_WORDS
-        {
+    fn ensure_capacity(&mut self, need_words: usize) {
+        if self.path.len_words() + need_words + 2 > ICON_PATH_WORDS {
             self.flush();
         }
-        self.batch = winding;
     }
 }
 
 impl<const CMD_WORDS: usize> IconSink for GpuIconSink<'_, '_, CMD_WORDS> {
     #[inline]
     fn begin_fill(&mut self) {
-        self.ensure_batch(BatchWinding::Cw, 128);
+        self.ensure_capacity(128);
+        self.in_fill = true;
     }
 
     #[inline]
     fn move_to(&mut self, x: f32, y: f32) {
-        if self.batch != BatchWinding::Cw {
-            self.ensure_batch(BatchWinding::Cw, 64);
+        if !self.in_fill {
+            self.ensure_capacity(64);
         }
         self.path.move_to(x, y);
     }
@@ -134,6 +121,7 @@ impl<const CMD_WORDS: usize> IconSink for GpuIconSink<'_, '_, CMD_WORDS> {
 
     #[inline]
     fn end_fill(&mut self) {
+        self.in_fill = false;
         if self.path.len_words() > ICON_PATH_WORDS - 128 {
             self.flush();
         }
@@ -144,8 +132,8 @@ impl<const CMD_WORDS: usize> IconSink for GpuIconSink<'_, '_, CMD_WORDS> {
         if w <= 0.0 || !w.is_finite() {
             return;
         }
-        // `add_line_stroke` with round caps uses at most 38 words.
-        self.ensure_batch(BatchWinding::Ccw, 44);
+        // `add_line_stroke` with round caps emits a CW (+1) capsule using at most 38 words.
+        self.ensure_capacity(44);
         self.path.add_line_stroke(x0, y0, x1, y1, w, true);
     }
 
@@ -154,8 +142,8 @@ impl<const CMD_WORDS: usize> IconSink for GpuIconSink<'_, '_, CMD_WORDS> {
         if r <= 0.0 || w <= 0.0 || !r.is_finite() || !w.is_finite() {
             return;
         }
-        // `add_circle_stroke` uses at most 64 words (outer CW + inner CCW).
-        self.ensure_batch(BatchWinding::Cw, 72);
+        // `add_circle_stroke` uses at most 64 words (outer CW + inner CCW -> +1 net winding).
+        self.ensure_capacity(72);
         self.path.add_circle_stroke(cx, cy, r, w);
     }
 
@@ -172,15 +160,22 @@ impl<const CMD_WORDS: usize> IconSink for GpuIconSink<'_, '_, CMD_WORDS> {
         if r <= 0.0 || w <= 0.0 || fabsf(sweep_rad) < 1e-4 || !r.is_finite() || !w.is_finite() {
             return;
         }
-        // Normalize sweep positive so `add_arc_stroke` always emits CW (+1) net winding.
+        // Normalize sweep positive so `add_arc_stroke_capped` always emits CW (+1) net winding.
         let (start, sweep) = if sweep_rad < 0.0 {
             (start_rad + sweep_rad, -sweep_rad)
         } else {
             (start_rad, sweep_rad)
         };
-        // `add_arc_stroke` with up to 8 cubic segments uses at most 120 words.
-        self.ensure_batch(BatchWinding::Cw, 128);
-        self.path.add_arc_stroke(cx, cy, r, start, sweep, w);
+        let need_words = if sweep >= TAU - 1e-4 {
+            72
+        } else {
+            let segs = (ceilf(sweep / FRAC_PI_2) as usize).clamp(1, 8);
+            // move(3) + 2*segs*cubic(14*segs) + 4 cap cubics(28) + close(1) + margin
+            36 + 14 * segs
+        };
+        self.ensure_capacity(need_words);
+        self.path
+            .add_arc_stroke_capped(cx, cy, r, start, sweep, w, true);
     }
 
     #[inline]
@@ -193,7 +188,7 @@ impl<const CMD_WORDS: usize> IconSink for GpuIconSink<'_, '_, CMD_WORDS> {
         let half = w * 0.5;
         let max_r = 0.5 * if rw < rh { rw } else { rh };
         let cr = r.clamp(0.0, max_r);
-        self.ensure_batch(BatchWinding::Cw, 96);
+        self.ensure_capacity(96);
         self.path.add_rounded_rect_stroke(
             x - half,
             y - half,
@@ -209,7 +204,7 @@ impl<const CMD_WORDS: usize> IconSink for GpuIconSink<'_, '_, CMD_WORDS> {
         if r <= 0.0 || !r.is_finite() {
             return;
         }
-        self.ensure_batch(BatchWinding::Cw, 36);
+        self.ensure_capacity(36);
         self.path.add_circle(cx, cy, r);
     }
 
@@ -218,7 +213,7 @@ impl<const CMD_WORDS: usize> IconSink for GpuIconSink<'_, '_, CMD_WORDS> {
         if rw <= 0.0 || rh <= 0.0 {
             return;
         }
-        self.ensure_batch(BatchWinding::Cw, 52);
+        self.ensure_capacity(52);
         self.path.add_rounded_rect(x, y, rw, rh, r);
     }
 }

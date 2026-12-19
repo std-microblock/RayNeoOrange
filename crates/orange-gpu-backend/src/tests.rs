@@ -5,7 +5,7 @@ use orange_font::{GlyphAtlas, TtfFont, measure_line};
 use orange_gpu::cmdbuf::{CMD_NOP, CommandBuffer, StereoTrack, TessConfig};
 use orange_gpu::{
     BlendMode, FilterMode, GPU_GRAD_SLOTS, GPU_L8_STRIDE, GPU_VIEWPORT_H, GPU_VIEWPORT_W,
-    Gpu25DRecorder, ImageMode, Matrix3, SourceDesc, SourceFormat, SurfaceDesc, TargetFormat,
+    Gpu25DRecorder, ImageMode, Matrix3, PatternPad, Rect, SourceFormat, SurfaceDesc, TargetFormat,
     compute_image_deltas, regs::state,
 };
 use orange_icons::{ALL_ICONS, Icon};
@@ -58,17 +58,6 @@ fn host_target() -> SurfaceDesc {
     }
 }
 
-fn dummy_font_src() -> SourceDesc {
-    SourceDesc {
-        bus_addr: ATLAS_ADDR,
-        width: 512,
-        height: 256,
-        stride: 512,
-        format: SourceFormat::A8,
-        premultiplied: false,
-    }
-}
-
 fn ramp_addrs() -> [u32; GPU_GRAD_SLOTS] {
     core::array::from_fn(|i| 0x2113_0000 + (i as u32) * 0x100)
 }
@@ -110,6 +99,52 @@ fn parse_state_writes(words: &[u32]) -> Vec<(u32, u32)> {
         }
     }
     writes
+}
+
+/// Extract every rectangle draw `(color_abgr, x, y, w, h)` emitted via `CMD_DATA` (1 QWORD).
+fn parse_rect_draws(words: &[u32]) -> Vec<(u32, i32, i32, i32, i32)> {
+    assert_eq!(words.len() % 2, 0, "command buffer must be QWORD-aligned");
+    let mut rects = Vec::new();
+    let mut cur_color = 0u32;
+    let mut cur_ctrl = 0u32;
+    let mut i = 0;
+    while i < words.len() {
+        let op = words[i];
+        match op >> 28 {
+            0 | 1 | 2 | 8 => {
+                i += 2;
+            }
+            3 => {
+                let n = ((op >> 16) & 0x0FFF) as usize;
+                let base = op & 0xFFFF;
+                for k in 0..n {
+                    let reg = base + k as u32;
+                    let val = words[i + 1 + k];
+                    if reg == state::COLOR {
+                        cur_color = val;
+                    } else if reg == state::CTRL {
+                        cur_ctrl = val;
+                    }
+                }
+                i += (n + 2) & !1;
+            }
+            4 => {
+                let qwords = (op & 0x0FFF_FFFF) as usize;
+                if qwords == 1 && (cur_ctrl & 7) == 1 {
+                    let origin = words[i + 2];
+                    let extent = words[i + 3];
+                    let x = (origin & 0xFFFF) as i16 as i32;
+                    let y = (origin >> 16) as i16 as i32;
+                    let w = (extent & 0xFFFF) as u16 as i32;
+                    let h = (extent >> 16) as u16 as i32;
+                    rects.push((cur_color, x, y, w, h));
+                }
+                i += 2 + qwords * 2;
+            }
+            other => panic!("unexpected opcode nibble {other:#x} at word {i}"),
+        }
+    }
+    rects
 }
 
 #[test]
@@ -232,7 +267,6 @@ fn render_all_48_icons_and_rotations_with_zero_overflow() {
                 ramp_addrs(),
                 host_target(),
                 tess,
-                dummy_font_src(),
             );
             rec.begin_frame(0.0, 0.0);
             {
@@ -268,7 +302,6 @@ fn render_all_48_icons_and_rotations_with_zero_overflow() {
             ramp_addrs(),
             host_target(),
             tess,
-            dummy_font_src(),
         );
         rec.begin_frame(0.0, 0.0);
 
@@ -322,7 +355,6 @@ fn render_chinese_text_and_roboto_with_real_ttf_and_verify_a8_cmdbuf() {
         ramp_addrs(),
         host_target(),
         tess,
-        dummy_font_src(),
     );
     rec.begin_frame(0.0, 0.0);
 
@@ -398,7 +430,6 @@ fn draw_text_sweep_subcharacter_slicing_and_clip_restoration() {
         ramp_addrs(),
         host_target(),
         tess,
-        dummy_font_src(),
     )
     .with_stereo_track(&mut stereo);
     rec.begin_frame(0.0, 0.0);
@@ -534,7 +565,6 @@ fn radial_dim_and_edge_fade_use_zero_grad_slots_and_preserve_stereo_track() {
         ramp_addrs(),
         host_target(),
         tess,
-        dummy_font_src(),
     )
     .with_stereo_track(&mut stereo);
     rec.begin_frame(0.0, 0.0);
@@ -559,11 +589,19 @@ fn radial_dim_and_edge_fade_use_zero_grad_slots_and_preserve_stereo_track() {
         backend.apply_radial_dim(180.0, 95.0, 40.0, 0.45, 190);
         assert_eq!(backend.draw_calls(), 2);
 
-        // 3. Waveguide edge fade along all 4 edges: must use ZERO gradient slots and restore offset!
+        // 3. Waveguide edge fade along all 4 edges: must use ZERO gradient slots and restore BOTH
+        //    offset and active clip!
+        let active_clip = RectF::new(40.0, 20.0, 460.0, 180.0);
+        backend.set_clip(Some(active_clip));
         backend.apply_edge_fade(52.0, 52.0, 20.0, 18.0);
         assert_eq!(backend.draw_calls(), 6);
         assert_eq!(backend.recorder().grad_slots_used(), 0);
         assert_eq!(backend.recorder().offset(), cursor_offset);
+        assert_eq!(
+            backend.recorder().clip(),
+            Some(Rect::new(40, 20, 460, 180))
+        );
+        backend.set_clip(None);
         assert!(!backend.had_overflow());
     }
 
@@ -581,9 +619,11 @@ fn radial_dim_and_edge_fade_use_zero_grad_slots_and_preserve_stereo_track() {
         | ((ImageMode::Multiply as u32) << 12);
     let src_cfg_bilinear = (SourceFormat::L8 as u32)
         | 0x0000_0100
+        | ((PatternPad::Clamp as u32) << 12)
         | ((FilterMode::BiLinear as u32) << 16);
     let src_cfg_linear = (SourceFormat::L8 as u32)
         | 0x0000_0100
+        | ((PatternPad::Clamp as u32) << 12)
         | ((FilterMode::Linear as u32) << 16);
 
     assert!(writes.contains(&(state::SRC_ADDR, RADIAL_ADDR)));
@@ -593,30 +633,80 @@ fn radial_dim_and_edge_fade_use_zero_grad_slots_and_preserve_stereo_track() {
     assert!(writes.contains(&(state::SRC_CFG, src_cfg_bilinear)));
     assert!(writes.contains(&(state::SRC_CFG, src_cfg_linear)));
 
-    // Mathematical verification of EdgeFadeTex sampling coordinates at all 4 viewport borders:
-    // Every border pixel must sample `u_px >= 0.5` (never out-of-bounds PadColor) and `v_px in (0, 1)`.
+    // Mathematical verification of EdgeFadeTex sampling coordinates at all 4 viewport borders AND
+    // exact midpoint (t = 0.5 -> u_px = 31.5, zero 0.5-texel phase shift):
     let span = 61.0f32;
     let w = GPU_VIEWPORT_W as f32;
     let h = GPU_VIEWPORT_H as f32;
+    let sx_l = 52.0 / span;
+    let sx_r = -52.0 / span;
+    let sy_t = 20.0 / span;
+    let sy_b = -18.0 / span;
     let cases = [
-        ("left", Matrix3::from_rows([[52.0 / span, 0.0, -52.0 / span], [0.0, h, 0.0], [0.0, 0.0, 1.0]]), 0.0, 110.0),
-        ("right", Matrix3::from_rows([[-52.0 / span, 0.0, w + 52.0 / span], [0.0, h, 0.0], [0.0, 0.0, 1.0]]), w - 1.0, 110.0),
-        ("top", Matrix3::from_rows([[0.0, w, 0.0], [20.0 / span, 0.0, -20.0 / span], [0.0, 0.0, 1.0]]), 270.0, 0.0),
-        ("bottom", Matrix3::from_rows([[0.0, w, 0.0], [-18.0 / span, 0.0, h + 18.0 / span], [0.0, 0.0, 1.0]]), 270.0, h - 1.0),
+        (
+            "left",
+            Matrix3::from_rows([[sx_l, 0.0, -1.5 * sx_l], [0.0, h, 0.0], [0.0, 0.0, 1.0]]),
+            (0.0f32, 110.0f32),
+            (26.0 - 0.5, 110.0),
+        ),
+        (
+            "right",
+            Matrix3::from_rows([[sx_r, 0.0, w - 1.5 * sx_r], [0.0, h, 0.0], [0.0, 0.0, 1.0]]),
+            (w - 1.0, 110.0),
+            (w - 26.0 - 0.5, 110.0),
+        ),
+        (
+            "top",
+            Matrix3::from_rows([[0.0, w, 0.0], [sy_t, 0.0, -1.5 * sy_t], [0.0, 0.0, 1.0]]),
+            (270.0, 0.0),
+            (270.0, 10.0 - 0.5),
+        ),
+        (
+            "bottom",
+            Matrix3::from_rows([[0.0, w, 0.0], [sy_b, 0.0, h - 1.5 * sy_b], [0.0, 0.0, 1.0]]),
+            (270.0, h - 1.0),
+            (270.0, h - 9.0 - 0.5),
+        ),
     ];
-    for (name, mat, px, py) in cases {
+    for (name, mat, (bx, by), (mx, my)) in cases {
         let d = compute_image_deltas(FilterMode::Linear, &mat, 64.0, 1.0).unwrap();
-        let u_px = (d.u0 + px * d.ux + py * d.uy) * 64.0;
-        let v_px = (d.v0 + px * d.vx + py * d.vy) * 1.0;
+        let u_border = (d.u0 + bx * d.ux + by * d.uy) * 64.0;
+        let v_border = (d.v0 + bx * d.vx + by * d.vy) * 1.0;
         assert!(
-            (0.5..4.0).contains(&u_px),
-            "{name} edge border pixel sampled unexpected u_px={u_px}"
+            (1.0..4.0).contains(&u_border),
+            "{name} edge border pixel sampled unexpected u_px={u_border}"
         );
         assert!(
-            v_px > 0.0 && v_px < 1.0,
-            "{name} edge border pixel sampled out-of-bounds v_px={v_px}"
+            v_border > 0.0 && v_border < 1.0,
+            "{name} edge border pixel sampled out-of-bounds v_px={v_border}"
+        );
+        let u_mid = (d.u0 + mx * d.ux + my * d.uy) * 64.0;
+        assert!(
+            (u_mid - 31.5).abs() < 1e-3,
+            "{name} edge midpoint sampled u_px={u_mid} (expected 31.500)"
         );
     }
+
+    // Mathematical verification of RadialMaskTex subpixel center sampling:
+    // At pixel center `(cx + dx, cy)` (`px = cx + dx - 0.5, py = cy - 0.5`), BiLinear samples
+    // exact `(u_px = 31.5, v_px = 31.5)` — the symmetric midpoint of the 4 center texels (51/255)!
+    let cx = 270.35f32;
+    let cy = 110.25f32;
+    let stereo_dx = 7.0f32;
+    let outer_r = 25.0f32;
+    let s = (outer_r * 2.0) / 64.0;
+    let rmat = Matrix3::from_rows([
+        [s, 0.0, cx + stereo_dx - outer_r],
+        [0.0, s, cy - outer_r],
+        [0.0, 0.0, 1.0],
+    ]);
+    let rd = compute_image_deltas(FilterMode::BiLinear, &rmat, 64.0, 64.0).unwrap();
+    let u_center = (rd.u0 + (cx + stereo_dx - 0.5) * rd.ux + (cy - 0.5) * rd.uy) * 64.0;
+    let v_center = (rd.v0 + (cx + stereo_dx - 0.5) * rd.vx + (cy - 0.5) * rd.vy) * 64.0;
+    assert!(
+        (u_center - 31.5).abs() < 1e-4 && (v_center - 31.5).abs() < 1e-4,
+        "radial center sampled ({u_center}, {v_center}) instead of (31.5, 31.5)"
+    );
 }
 
 #[test]
@@ -635,7 +725,6 @@ fn stereo_snapping_all_vector_primitives_gradient_fallback_and_stereo_replay() {
         ramp_addrs(),
         host_target(),
         tess,
-        dummy_font_src(),
     )
     .with_stereo_track(&mut stereo);
     rec.begin_frame(0.0, 0.0);
@@ -704,10 +793,12 @@ fn stereo_snapping_all_vector_primitives_gradient_fallback_and_stereo_replay() {
         backend.set_depth(depth::ELEVATED);
         assert_eq!(backend.recorder().offset().0, -4.0);
 
-        // Non-zero 2.5D tilt disables 0.5px snapping for continuous subpixel perspective placement.
+        // Non-zero 2.5D tilt STILL snaps binocular disparity to 0.5 px so HubApp & SettingsApp
+        // curved-horizon layers keep fast GC265 StereoTrack replay without dropping parallax!
         backend.set_tilt(Tilt25D::new(0.0, 0.22, 0.0));
         backend.set_depth(2.3);
-        assert!((backend.recorder().offset().0 - (-2.3)).abs() < 1e-5);
+        assert_eq!(backend.recorder().offset().0, -2.5);
+        backend.fill_rect(RectF::new(100.0, 60.0, 80.0, 30.0), 6.0, luma::BRIGHT, 255);
     }
 
     assert!(rec.draw_calls() >= (11 + GPU_GRAD_SLOTS + 4) as u16);
@@ -738,7 +829,6 @@ fn stereo_painter_end_to_end_scene_and_graceful_cmdbuf_overflow() {
         ramp_addrs(),
         host_target(),
         tess,
-        dummy_font_src(),
     );
     rec.begin_frame(0.0, 0.0);
 
@@ -819,7 +909,6 @@ fn stereo_painter_end_to_end_scene_and_graceful_cmdbuf_overflow() {
         ramp_addrs(),
         host_target(),
         tess,
-        dummy_font_src(),
     );
     rec_tiny.begin_frame(0.0, 0.0);
 
@@ -848,4 +937,405 @@ fn stereo_painter_end_to_end_scene_and_graceful_cmdbuf_overflow() {
     }
     // Finish reserve (16 words) guarantees `finish_commands()` STILL succeeds cleanly!
     rec_tiny.finish_commands().unwrap();
+}
+
+#[test]
+fn bit_exact_left_to_right_stereo_replay_equivalence_across_full_hud() {
+    let sh_bytes = load_font_bytes(r"fonts\SourceHanSansCN_Regular.ttf");
+    let sh = TtfFont::parse(sh_bytes.as_slice()).unwrap();
+
+    let mut atlas = Box::new(GlyphAtlas::<512, 256, 256>::new());
+    let masks = Box::new(GpuMaskTextures::new_populated());
+    let tess = TessConfig::for_dimensions(GPU_VIEWPORT_W as u16, GPU_VIEWPORT_H as u16);
+
+    let record_eye = |eye_sign: f32,
+                      cmd_buf: &mut CommandBuffer<8192>,
+                      ramps: &mut [[u8; 256]; GPU_GRAD_SLOTS],
+                      atlas: &mut GlyphAtlas<512, 256, 256>,
+                      stereo: Option<&mut StereoTrack>| {
+        let mut rec = Gpu25DRecorder::new(cmd_buf, ramps, ramp_addrs(), host_target(), tess);
+        if let Some(st) = stereo {
+            rec = rec.with_stereo_track(st);
+        }
+        rec.begin_frame(0.0, 0.0);
+        {
+            let mut backend = Gc265Backend::new(
+                &mut rec,
+                atlas,
+                ATLAS_ADDR,
+                masks.radial.source_desc(RADIAL_ADDR),
+                masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+            )
+            .with_font(&sh, sh_bytes.as_slice());
+
+            backend.clear(0);
+            backend.set_eye(eye_sign, 1.0);
+
+            // Curved-horizon tilted surface layer (Hub/Settings) with fractional depth 2.3 -> 2.5
+            backend.set_tilt(Tilt25D::new(0.0, 0.20, 0.0));
+            backend.set_depth(2.3);
+            backend.fill_rect(RectF::new(40.0, 24.0, 120.0, 32.0), 0.0, luma::FAINT, 255);
+            backend.fill_rect(RectF::new(180.0, 24.0, 120.0, 32.0), 8.0, luma::SUBTLE, 210);
+            backend.draw_icon(Icon::AppNav, 340.0, 40.0, 24.0, 0.0, luma::BRIGHT, 240);
+            backend.draw_text("复兴中路 18:47", 270.0, 78.0, 18, luma::BRIGHT, 255, TextAlign::Center);
+
+            // Screen-fixed user clip around feathered & hard-edge karaoke sweep at ELEVATED depth
+            backend.set_tilt(Tilt25D::new(0.0, 0.0, 0.0));
+            backend.set_depth(depth::ELEVATED);
+            backend.set_clip(Some(RectF::new(40.0, 90.0, 460.0, 90.0)));
+            backend.draw_text_sweep(
+                "故事的小黄花",
+                VIEWPORT_CX,
+                118.0,
+                18,
+                0.48,
+                14.0,
+                luma::BRIGHT,
+                luma::DIM,
+                255,
+                TextAlign::Center,
+            );
+            backend.draw_text_sweep(
+                "故事的小黄花",
+                VIEWPORT_CX,
+                152.0,
+                16,
+                0.52,
+                0.0,
+                luma::BRIGHT,
+                luma::SUBTLE,
+                235,
+                TextAlign::Center,
+            );
+            backend.set_clip(None);
+
+            // Cursor radial dim + viewport-locked edge fade
+            backend.set_depth(depth::CURSOR);
+            backend.apply_radial_dim(270.3, 110.2, 25.0, 0.20, 255);
+            backend.apply_edge_fade(52.0, 52.0, 20.0, 18.0);
+            assert!(!backend.had_overflow());
+        }
+        rec.finish_commands().unwrap();
+    };
+
+    let mut left_cmd = Box::new(CommandBuffer::<8192>::new());
+    let mut left_ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    let mut stereo = StereoTrack::new();
+    stereo.reset(true);
+    record_eye(1.0, &mut left_cmd, &mut left_ramps, &mut atlas, Some(&mut stereo));
+
+    assert!(
+        stereo.valid,
+        "Full HUD scene (including Tilt25D, sweep, radial dim, edge fade) must stay StereoTrack-valid!"
+    );
+    assert!(stereo.patch_len > 0);
+    stereo.apply_to_cmdbuf(&mut left_cmd);
+
+    let mut direct_right_cmd = Box::new(CommandBuffer::<8192>::new());
+    let mut right_ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    record_eye(-1.0, &mut direct_right_cmd, &mut right_ramps, &mut atlas, None);
+
+    assert_eq!(
+        left_cmd.as_words().len(),
+        direct_right_cmd.as_words().len(),
+        "Patched Right command buffer length must match direct Right recording"
+    );
+    // Verify word-for-word equivalence (allowing 1 ULP for FP32 affine u0 addition).
+    for (idx, (&pw, &dw)) in left_cmd
+        .as_words()
+        .iter()
+        .zip(direct_right_cmd.as_words().iter())
+        .enumerate()
+    {
+        if pw != dw {
+            let pf = f32::from_bits(pw);
+            let df = f32::from_bits(dw);
+            assert!(
+                pf.is_finite() && df.is_finite() && (pf - df).abs() < 1e-5,
+                "Word mismatch at index {idx}: patched={pw:#010x} ({pf}) vs direct={dw:#010x} ({df})"
+            );
+        }
+    }
+
+    // Non-zero base_dx must conservatively invalidate StereoTrack (since base_dx is symmetric, not mirrored).
+    let mut base_cmd = Box::new(CommandBuffer::<8192>::new());
+    let mut base_ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    let mut base_stereo = StereoTrack::new();
+    base_stereo.reset(true);
+    {
+        let mut rec = Gpu25DRecorder::new(&mut base_cmd, &mut base_ramps, ramp_addrs(), host_target(), tess)
+            .with_stereo_track(&mut base_stereo);
+        rec.begin_frame(0.0, 0.0);
+        let mut backend = Gc265Backend::<[u8], 512, 256, 256, 8192>::new(
+            &mut rec,
+            &mut atlas,
+            ATLAS_ADDR,
+            masks.radial.source_desc(RADIAL_ADDR),
+            masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+        )
+        .with_base_offset(3.0, 0.0);
+        backend.fill_rect(RectF::new(100.0, 60.0, 40.0, 20.0), 0.0, luma::BRIGHT, 255);
+    }
+    assert!(
+        !base_stereo.valid,
+        "Non-zero base_dx must invalidate StereoTrack instead of wrongly mirroring base_dx"
+    );
+}
+
+#[test]
+fn draw_text_sweep_exact_disjoint_coverage_endpoints_and_no_seam() {
+    let sh_bytes = load_font_bytes(r"fonts\SourceHanSansCN_Regular.ttf");
+    let sh = TtfFont::parse(sh_bytes.as_slice()).unwrap();
+
+    let mut atlas = Box::new(GlyphAtlas::<512, 256, 256>::new());
+    let masks = Box::new(GpuMaskTextures::new_populated());
+    let tess = TessConfig::for_dimensions(GPU_VIEWPORT_W as u16, GPU_VIEWPORT_H as u16);
+
+    // 1. Hard-edge split on a SINGLE wide CJK glyph at fractional stereo depth (+2.5 px):
+    //    verify EXACT 2 contiguous disjoint strips `[x0, split)` + `[split, x1)` with ZERO gap or overlap!
+    let mut cmd_buf = Box::new(CommandBuffer::<8192>::new());
+    let mut ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    let user_clip = RectF::new(10.0, 10.0, 520.0, 200.0);
+    {
+        let mut rec = Gpu25DRecorder::new(&mut cmd_buf, &mut ramps, ramp_addrs(), host_target(), tess);
+        rec.begin_frame(0.0, 0.0);
+        let mut backend = Gc265Backend::new(
+            &mut rec,
+            &mut atlas,
+            ATLAS_ADDR,
+            masks.radial.source_desc(RADIAL_ADDR),
+            masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+        )
+        .with_font(&sh, sh_bytes.as_slice());
+        backend.set_eye(1.0, 1.0);
+        backend.set_depth(2.3); // snaps to +2.5
+        backend.set_clip(Some(user_clip));
+        backend.draw_text_sweep(
+            "复",
+            VIEWPORT_CX,
+            100.0,
+            24,
+            0.50,
+            0.0,
+            luma::BRIGHT,
+            luma::DIM,
+            255,
+            TextAlign::Center,
+        );
+        assert_eq!(backend.recorder().clip(), Some(Rect::new(10, 10, 520, 200)));
+        rec.finish_commands().unwrap();
+    }
+    let rects = parse_rect_draws(cmd_buf.as_words());
+    assert_eq!(
+        rects.len(),
+        2,
+        "Hard-edge straddling single glyph must emit exactly 2 disjoint strips, got {rects:?}"
+    );
+    let (c0, x0, y0, w0, h0) = rects[0];
+    let (c1, x1, y1, w1, h1) = rects[1];
+    assert_eq!((c0 & 0xFF) as u8, luma::BRIGHT);
+    assert_eq!((c1 & 0xFF) as u8, luma::DIM);
+    assert_eq!(x0 + w0, x1, "1px seam or overlap detected at split_x: left=[{x0}..{}), right=[{x1}..{})", x0 + w0, x1 + w1);
+    assert_eq!((y0, h0), (y1, h1), "left/right strips must share identical vertical span");
+    assert!(w0 > 0 && w1 > 0);
+
+    // 2. Feathered sweep on a SINGLE wide CJK glyph: every adjacent strip must meet seamlessly!
+    let mut feather_cmd = Box::new(CommandBuffer::<8192>::new());
+    {
+        let mut rec = Gpu25DRecorder::new(&mut feather_cmd, &mut ramps, ramp_addrs(), host_target(), tess);
+        rec.begin_frame(0.0, 0.0);
+        let mut backend = Gc265Backend::new(
+            &mut rec,
+            &mut atlas,
+            ATLAS_ADDR,
+            masks.radial.source_desc(RADIAL_ADDR),
+            masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+        )
+        .with_font(&sh, sh_bytes.as_slice());
+        backend.set_eye(1.0, 1.0);
+        backend.set_depth(2.5);
+        backend.draw_text_sweep(
+            "复",
+            VIEWPORT_CX,
+            100.0,
+            24,
+            0.50,
+            12.0,
+            luma::BRIGHT,
+            luma::DIM,
+            255,
+            TextAlign::Center,
+        );
+        rec.finish_commands().unwrap();
+    }
+    let f_rects = parse_rect_draws(feather_cmd.as_words());
+    assert!(f_rects.len() >= 4, "Feathered straddling glyph must emit multiple slices");
+    for pair in f_rects.windows(2) {
+        let (_, ax, ay, aw, ah) = pair[0];
+        let (_, bx, by, _, bh) = pair[1];
+        assert_eq!(ax + aw, bx, "Feathered strips must be exact contiguous partition: {f_rects:?}");
+        assert_eq!((ay, ah), (by, bh));
+    }
+
+    // 3. Endpoints p = 0.0 (100% dim) and p = 1.0 (100% bright) even when feather > 0!
+    for &(progress, expected_luma) in &[(0.0f32, luma::DIM), (1.0f32, luma::BRIGHT)] {
+        let mut ep_cmd = Box::new(CommandBuffer::<8192>::new());
+        {
+            let mut rec = Gpu25DRecorder::new(&mut ep_cmd, &mut ramps, ramp_addrs(), host_target(), tess);
+            rec.begin_frame(0.0, 0.0);
+            let mut backend = Gc265Backend::new(
+                &mut rec,
+                &mut atlas,
+                ATLAS_ADDR,
+                masks.radial.source_desc(RADIAL_ADDR),
+                masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+            )
+            .with_font(&sh, sh_bytes.as_slice());
+            backend.draw_text_sweep(
+                "复兴中路",
+                VIEWPORT_CX,
+                100.0,
+                18,
+                progress,
+                16.0,
+                luma::BRIGHT,
+                luma::DIM,
+                255,
+                TextAlign::Center,
+            );
+            rec.finish_commands().unwrap();
+        }
+        let ep_rects = parse_rect_draws(ep_cmd.as_words());
+        assert_eq!(ep_rects.len(), 4);
+        for (color, _, _, _, _) in ep_rects {
+            assert_eq!(
+                (color & 0xFF) as u8,
+                expected_luma,
+                "Endpoint progress={progress} leaked wrong luma"
+            );
+        }
+    }
+}
+
+#[test]
+fn draw_icon_single_call_cw_batching_and_open_arc_caps() {
+    let mut cmd_buf = Box::new(CommandBuffer::<8192>::new());
+    let mut ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    let mut atlas = Box::new(GlyphAtlas::<512, 256, 256>::new());
+    let masks = Box::new(GpuMaskTextures::new_populated());
+    let tess = TessConfig::for_dimensions(GPU_VIEWPORT_W as u16, GPU_VIEWPORT_H as u16);
+
+    // Mixed stroke + arc + polygon icons must batch into a SINGLE FillRule::NonZero GPU draw call!
+    let mixed_icons = [
+        Icon::NavTurnRight,
+        Icon::AppSettings,
+        Icon::BatteryCharging,
+        Icon::WeChat,
+        Icon::NavCompass,
+        Icon::PowerOff,
+    ];
+    for &icon in &mixed_icons {
+        let mut rec = Gpu25DRecorder::new(&mut cmd_buf, &mut ramps, ramp_addrs(), host_target(), tess);
+        rec.begin_frame(0.0, 0.0);
+        {
+            let mut backend = Gc265Backend::<[u8], 512, 256, 256, 8192>::new(
+                &mut rec,
+                &mut atlas,
+                ATLAS_ADDR,
+                masks.radial.source_desc(RADIAL_ADDR),
+                masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+            );
+            backend.draw_icon(icon, VIEWPORT_CX, VIEWPORT_CY, 28.0, 0.35, luma::BRIGHT, 180);
+            assert!(!backend.had_overflow());
+            assert_eq!(
+                backend.draw_calls(),
+                1,
+                "Uniform CW icon `{}` should render in 1 single FillRule::NonZero draw call, got {}",
+                icon.name(),
+                backend.draw_calls()
+            );
+        }
+        rec.finish_commands().unwrap();
+        let _ = parse_state_writes(rec.cmd_buf().as_words());
+    }
+}
+
+#[test]
+fn reader_app_dense_chinese_page_fits_in_single_cmdbuf_with_stereo_replay() {
+    let sh_bytes = load_font_bytes(r"fonts\SourceHanSansCN_Regular.ttf");
+    let sh = TtfFont::parse(sh_bytes.as_slice()).unwrap();
+
+    let mut cmd_buf = Box::new(CommandBuffer::<8192>::new());
+    let mut ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    let mut atlas = Box::new(GlyphAtlas::<512, 256, 256>::new());
+    let masks = Box::new(GpuMaskTextures::new_populated());
+    let mut stereo = StereoTrack::new();
+    stereo.reset(true);
+    let tess = TessConfig::for_dimensions(GPU_VIEWPORT_W as u16, GPU_VIEWPORT_H as u16);
+
+    // 7 lines x 27 CJK chars = 189 glyphs (dense ReaderApp e-book page): previously overflowed
+    // CommandBuffer<8192> at 8,694 words under per-glyph blits; batched A8 runs fit easily!
+    let lines = [
+        "夜色沿着光学波导边缘缓缓漫开街道上的路灯投下温暖光影",
+        "微弱的绿色微光悬浮在眼前两米处既不遮挡视线又清晰可读",
+        "复兴中路的梧桐树叶在晚风里轻轻沙沙作响行人陆续经过街角",
+        "单色微型显示器以极低功耗呈现细腻抗锯齿字形与流畅立体景深",
+        "硬件向量引擎将整行字形合批提交显著降低总线带宽与命令体积",
+        "左右眼共用同一份命令缓冲仅需轻量原位修补即可完成双目渲染",
+        "翻到下一页时页面边缘平滑过渡所有文字与图标保持零撕裂显示",
+    ];
+
+    let mut rec = Gpu25DRecorder::new(&mut cmd_buf, &mut ramps, ramp_addrs(), host_target(), tess)
+        .with_stereo_track(&mut stereo);
+    rec.begin_frame(0.0, 0.0);
+    {
+        let mut backend = Gc265Backend::new(
+            &mut rec,
+            &mut atlas,
+            ATLAS_ADDR,
+            masks.radial.source_desc(RADIAL_ADDR),
+            masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+        )
+        .with_font(&sh, sh_bytes.as_slice());
+
+        backend.clear(0);
+        backend.set_eye(1.0, 1.0);
+        backend.set_depth(depth::SURFACE);
+        for (i, line) in lines.iter().enumerate() {
+            backend.draw_text(
+                line,
+                32.0,
+                28.0 + (i as f32) * 26.0,
+                16,
+                luma::TEXT,
+                255,
+                TextAlign::Left,
+            );
+        }
+        backend.apply_edge_fade(28.0, 28.0, 14.0, 14.0);
+        assert!(
+            !backend.had_overflow(),
+            "Dense 189-glyph Chinese ReaderApp page must NOT overflow CommandBuffer<8192>!"
+        );
+    }
+    rec.finish_commands().unwrap();
+    let words_used = rec.cmd_buf().len_words();
+    let _ = parse_state_writes(rec.cmd_buf().as_words());
+    assert!(
+        words_used < 5500,
+        "Expected batched 189-glyph page well under 5500 words, got {words_used}"
+    );
+    assert!(
+        stereo.valid && stereo.tile_op_len <= 16,
+        "Expected valid StereoTrack with merged per-line tile ops (<=16), got valid={} ops={}",
+        stereo.valid,
+        stereo.tile_op_len
+    );
+    println!(
+        "Dense 189-glyph ReaderApp page: {} words ({:.1}% of 8192), {} tile_ops, {} stereo patches",
+        words_used,
+        (words_used as f32) * 100.0 / 8192.0,
+        stereo.tile_op_len,
+        stereo.patch_len,
+    );
 }

@@ -13,11 +13,19 @@ hardware = [
     "dep:embassy-sync",
     "dep:embassy-time",
 ]
+# Legacy 60 KiB DTCM bitmap ASCII font atlas (`FontAtlas` / `GpuFont` / `draw_text`).
+# Disabled by default for `orange-firmware`, which renders TrueType/CJK via `orange-gpu-backend`
+# and `orange-font::GlyphAtlas`.
+legacy-bitmap-font = [
+    "dep:embedded-graphics-core",
+    "dep:embedded-graphics",
+]
 
 [dependencies]
 libm.workspace = true
-embedded-graphics-core.workspace = true
-embedded-graphics.workspace = true
+
+embedded-graphics-core = { workspace = true, optional = true }
+embedded-graphics = { workspace = true, optional = true }
 
 orange-pac = { workspace = true, optional = true }
 orange-hal = { workspace = true, optional = true }

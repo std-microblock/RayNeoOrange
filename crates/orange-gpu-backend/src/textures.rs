@@ -44,7 +44,7 @@ pub(crate) const EDGE_FADE_RAMP_SPAN: f32 = (EDGE_FADE_WIDTH - 3) as f32;
 /// Center pixels (`r <= 0.06`) store `51` (`20%` transmittance), transitioning smoothly
 /// via cubic Hermite smoothstep to `255` (`100%` unchanged) for `r >= 0.94`. Because the
 /// entire 2-pixel outer perimeter is `255`, hardware `FilterMode::BiLinear` +
-/// `PatternPad::Color` (`0, 0`) + `BlendMode::Multiply` on an `L8` target evaluates to an
+/// `PatternPad::Clamp` + `BlendMode::Multiply` on an `L8` target evaluates to an
 /// exact `1.0 × dst` no-op along the outer quad boundary with zero edge seam.
 ///
 /// Zero-initialized by [`Self::new`] so static instances live in `.bss` (zero flash bloat);
@@ -142,8 +142,8 @@ impl RadialMaskTex {
 ///
 /// Layout:
 /// - `pixels[0] = 0`: dark guard texel placed just outside the physical viewport border so
-///   `FilterMode::Linear` + `PatternPad::Color` never samples out-of-bounds transparency on
-///   the dark edge even for fade widths `> 64 px`.
+///   `FilterMode::Linear` + `PatternPad::Clamp` stays at pure `0` along the outer bezel
+///   even for wide fade spans.
 /// - `pixels[1] = 0` .. `pixels[62] = 255`: smoothstep cubic luminance ramp from pure black
 ///   (waveguide air) at the border to `255` (100% unchanged) inward.
 /// - `pixels[63] = 255`: bright guard texel ensuring seamless `1.0 × dst` falloff into the

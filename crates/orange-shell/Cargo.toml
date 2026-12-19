@@ -8,7 +8,7 @@ license.workspace = true
 orange-anim = { workspace = true }
 orange-icons = { workspace = true }
 orange-protocol = { workspace = true }
-orange-ui = { path = "../orange-ui", default-features = false }
+orange-ui = { workspace = true }
 orange-app-sdk = { workspace = true }
 heapless = { workspace = true }
 libm = { workspace = true }

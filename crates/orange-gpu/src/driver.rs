@@ -1,7 +1,8 @@
 //! Hardware driver for the BEST1700 Vivante `GC265` (`GCNanoUltraV`) GPU (`0x401F_0000`, NVIC 33).
 //!
 //! Manages static 64-byte-aligned DTCM buffers (`L8` render target, tessellation buffer,
-//! 32 KiB command buffer, 4× 256 B linear gradient ramps, and 45 KiB `A8` glyph atlas),
+//! 32 KiB command buffer, 8× 256 B linear gradient ramps, and optional 60 KiB legacy `A8`
+//! ASCII glyph atlas when `feature = "legacy-bitmap-font"` is enabled),
 //! interrupt-driven async command submission, and exact Stock `1.0.8.13` soft-reset & error recovery.
 
 use core::cell::UnsafeCell;
@@ -14,6 +15,7 @@ use orange_hal::{silicon, time};
 use orange_pac::{base, irq, nvic_disable, nvic_enable, read32, write32};
 
 use crate::cmdbuf::{ALL_TILES_MASK, CommandBuffer, StereoTrack, TessConfig};
+#[cfg(feature = "legacy-bitmap-font")]
 use crate::font::FontAtlas;
 use crate::regs::{
     self, GpuError, SourceDesc, SourceFormat, SurfaceDesc, TargetFormat,
@@ -108,7 +110,8 @@ pub struct GpuWorkspace {
     pub grad_ramps: [[u8; 256]; GPU_GRAD_SLOTS],
     /// Cached `(y0, y1)` key per gradient ramp slot (`0` = empty, `0x0001_0000 | (y0<<8) | y1`).
     pub grad_ramp_keys: [u32; GPU_GRAD_SLOTS],
-    /// `512 × 120` `A8` ASCII glyph atlas (`61,440` B).
+    /// Optional legacy `512 × 120` `A8` ASCII glyph atlas (`61,440` B, gated by `legacy-bitmap-font`).
+    #[cfg(feature = "legacy-bitmap-font")]
     pub font_atlas: FontAtlas,
     /// Per-frame Left->Right stereo word-patch log & 16-pixel dirty-tile mask.
     pub stereo: StereoTrack,
@@ -118,7 +121,7 @@ pub struct GpuWorkspace {
 
 impl GpuWorkspace {
     const fn new() -> Self {
-        // Keep EVERY field zero-initialized so the entire ~270 KiB static resides in `.bss`
+        // Keep EVERY field zero-initialized so the entire static resides in `.bss`
         // (zero flash footprint / Fast OTA payload bloat). Runtime non-zero defaults are
         // written in `GpuDevice::init()`.
         Self {
@@ -128,6 +131,7 @@ impl GpuWorkspace {
             recovery_buf: CommandBuffer::new(),
             grad_ramps: [[0u8; 256]; GPU_GRAD_SLOTS],
             grad_ramp_keys: [0u32; GPU_GRAD_SLOTS],
+            #[cfg(feature = "legacy-bitmap-font")]
             font_atlas: FontAtlas::new(),
             stereo: StereoTrack::new(),
             prev_eye_tiles: [[0u64; GPU_VIEWPORT_H]; 2],
@@ -152,7 +156,8 @@ impl GpuWorkspace {
         to_gpu_bus_addr(self.tess_buf.as_ptr() as u32)
     }
 
-    /// GPU bus descriptor for the packed `A8` font atlas.
+    /// GPU bus descriptor for the packed legacy `A8` ASCII font atlas.
+    #[cfg(feature = "legacy-bitmap-font")]
     #[inline]
     pub fn font_source(&self) -> SourceDesc {
         self.font_atlas
@@ -311,6 +316,7 @@ impl GpuDevice {
         let ws = take_gpu_workspace()?;
         ws.prev_eye_tiles = [[ALL_TILES_MASK; GPU_VIEWPORT_H]; 2];
         ws.grad_ramp_keys = [0u32; GPU_GRAD_SLOTS];
+        #[cfg(feature = "legacy-bitmap-font")]
         ws.font_atlas.populate();
 
         let freq_mhz = GPU_DEFAULT_FREQ_MHZ;

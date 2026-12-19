@@ -57,7 +57,7 @@ orange-anim = { path = "crates/orange-anim" }
 orange-icons = { path = "crates/orange-icons" }
 orange-font = { path = "crates/orange-font" }
 orange-protocol = { path = "crates/orange-protocol" }
-orange-ui = { path = "crates/orange-ui" }
+orange-ui = { path = "crates/orange-ui", default-features = false }
 orange-gpu-backend = { path = "crates/orange-gpu-backend" }
 orange-app-sdk = { path = "crates/orange-app-sdk" }
 orange-shell = { path = "crates/orange-shell" }

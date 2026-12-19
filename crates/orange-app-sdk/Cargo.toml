@@ -9,5 +9,5 @@ description = "Unified OrangeApp trait, system snapshot, input events, and shell
 orange-anim = { workspace = true }
 orange-icons = { workspace = true }
 orange-protocol = { workspace = true }
-orange-ui = { path = "../orange-ui", default-features = false }
+orange-ui = { workspace = true }
 heapless = { workspace = true }

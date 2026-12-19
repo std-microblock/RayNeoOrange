@@ -3,12 +3,13 @@
 
 use crate::fpu::{fabsf, roundf, sqrtf};
 
-use crate::cmdbuf::{CommandBuffer, StereoTrack, TessConfig};
+use crate::cmdbuf::{A8GlyphQuad, CommandBuffer, StereoTrack, TessConfig};
 #[cfg(feature = "hardware")]
 use crate::cmdbuf::ALL_TILES_MASK;
+#[cfg(feature = "legacy-bitmap-font")]
 use crate::font::{FontAtlas, GpuFont, TextAlign};
 use crate::matrix::Matrix3;
-use crate::path::PathBuf;
+use crate::path::{PathBounds, PathBuf};
 use crate::regs::{
     BlendMode, FillRule, FilterMode, GpuError, ImageMode, PatternPad, Quality, Rect, Rgba8,
     SourceDesc, SourceFormat, SurfaceDesc,
@@ -45,7 +46,8 @@ pub struct Gpu25DRecorder<'a, const MAX_WORDS: usize> {
     grad_slot: usize,
     target: SurfaceDesc,
     tess_cfg: TessConfig,
-    font_src: SourceDesc,
+    #[cfg(feature = "legacy-bitmap-font")]
+    font_src: Option<SourceDesc>,
     dx: f32,
     dy: f32,
     clip: Option<Rect>,
@@ -61,7 +63,6 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         grad_bus_addrs: [u32; GPU_GRAD_SLOTS],
         target: SurfaceDesc,
         tess_cfg: TessConfig,
-        font_src: SourceDesc,
     ) -> Self {
         Self {
             cmd_buf,
@@ -71,7 +72,8 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
             grad_slot: 0,
             target,
             tess_cfg,
-            font_src,
+            #[cfg(feature = "legacy-bitmap-font")]
+            font_src: None,
             dx: 0.0,
             dy: 0.0,
             clip: None,
@@ -80,10 +82,27 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         }
     }
 
+    /// Attach a legacy bitmap `A8` font atlas descriptor for [`Self::draw_text`] /
+    /// [`Self::draw_text_transformed`].
+    #[cfg(feature = "legacy-bitmap-font")]
+    pub fn with_font_source(mut self, font_src: SourceDesc) -> Self {
+        self.font_src = Some(font_src);
+        self
+    }
+
     /// Attach an optional [`StereoTrack`] for Left->Right command patching and 32-pixel dirty-tile tracking.
     pub fn with_stereo_track(mut self, track: &'a mut StereoTrack) -> Self {
         self.stereo = Some(track);
         self
+    }
+
+    /// Explicitly invalidate Left->Right stereo replay for the current frame (e.g. when a
+    /// non-symmetric base horizontal offset is active).
+    #[inline]
+    pub fn invalidate_stereo(&mut self) {
+        if let Some(track) = self.stereo.as_deref_mut() {
+            track.invalidate();
+        }
     }
 
     /// Compute the integer horizontal flip delta `(-2 * dx)` for Left->Right stereo replay,
@@ -216,8 +235,7 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
     }
 
     /// Fill an arbitrary `FP32` vector path transformed by `matrix` (plus active `(dx, dy)` offset).
-    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
-    #[inline(never)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn fill_path<const N: usize>(
         &mut self,
@@ -229,7 +247,43 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         quality: Quality,
         blend: BlendMode,
     ) -> Result<(), GpuError> {
-        let padded_path = (path.len_words() + 2) & !1;
+        if path.is_overflowed() {
+            return Err(GpuError::CmdBufferOverflow);
+        }
+        let Some(bounds) = path.bounds() else {
+            return Ok(());
+        };
+        self.fill_path_words(
+            path.as_words(),
+            path.is_finished(),
+            bounds,
+            matrix,
+            luma,
+            alpha,
+            fill_rule,
+            quality,
+            blend,
+        )
+    }
+
+    /// Non-generic ITCM implementation of [`Self::fill_path`], eliminating per-`PathBuf<N>`
+    /// code bloat across ITCM and Flash.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_path_words(
+        &mut self,
+        path_words: &[u32],
+        has_end: bool,
+        bounds: PathBounds,
+        matrix: &Matrix3,
+        luma: u8,
+        alpha: u8,
+        fill_rule: FillRule,
+        quality: Quality,
+        blend: BlendMode,
+    ) -> Result<(), GpuError> {
+        let padded_path = (path_words.len() + if has_end { 0 } else { 1 } + 1) & !1;
         self.ensure_headroom(40 + padded_path)?;
         let eff_mat = self.offset_matrix(matrix);
         let color = Rgba8::from_gray_alpha(luma, alpha).to_abgr32_premul();
@@ -237,10 +291,12 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         let tess_cfg = self.tess_cfg;
         let clip = self.clip;
         let stereo = Self::stereo_pair_for(&mut self.stereo, self.dx);
-        if self.cmd_buf.encode_draw_path_tracked(
+        if self.cmd_buf.encode_draw_path_words_tracked(
             &target,
             &tess_cfg,
-            path,
+            path_words,
+            has_end,
+            bounds,
             &eff_mat,
             color,
             fill_rule,
@@ -258,15 +314,57 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
     /// Fill an `FP32` vector path with a hardware 256-step linear gradient from `p0` to `p1`
     /// (in path-local coordinates before `matrix` and `(dx, dy)`).
     ///
-    /// Allocates one of the 4 static `256 × 1` `L8` ramp slots per submission batch. Returns
-    /// `Err(GpuError::CmdBufferOverflow)` if all 4 slots are used or command space is low
+    /// Allocates one of the static `256 × 1` `L8` ramp slots per submission batch. Returns
+    /// `Err(GpuError::CmdBufferOverflow)` if all ramp slots are used or command space is low
     /// (call `submit_and_continue_async()` on [`Gpu25DCanvas`] to flush mid-frame).
-    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
-    #[inline(never)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn fill_path_linear_gradient<const N: usize>(
         &mut self,
         path: &PathBuf<N>,
+        matrix: &Matrix3,
+        p0: (f32, f32),
+        p1: (f32, f32),
+        luma0: u8,
+        luma1: u8,
+        alpha0: u8,
+        alpha1: u8,
+        fill_rule: FillRule,
+        quality: Quality,
+        blend: BlendMode,
+    ) -> Result<(), GpuError> {
+        if path.is_overflowed() {
+            return Err(GpuError::CmdBufferOverflow);
+        }
+        let Some(bounds) = path.bounds() else {
+            return Ok(());
+        };
+        self.fill_path_linear_gradient_words(
+            path.as_words(),
+            path.is_finished(),
+            bounds,
+            matrix,
+            p0,
+            p1,
+            luma0,
+            luma1,
+            alpha0,
+            alpha1,
+            fill_rule,
+            quality,
+            blend,
+        )
+    }
+
+    /// Non-generic ITCM implementation of [`Self::fill_path_linear_gradient`].
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_path_linear_gradient_words(
+        &mut self,
+        path_words: &[u32],
+        has_end: bool,
+        bounds: PathBounds,
         matrix: &Matrix3,
         p0: (f32, f32),
         p1: (f32, f32),
@@ -285,13 +383,15 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         let vy = sy1 - sy0;
         let len_sq = vx * vx + vy * vy;
         if len_sq < 1e-6 {
-            return self.fill_path(path, matrix, luma0, alpha0, fill_rule, quality, blend);
+            return self.fill_path_words(
+                path_words, has_end, bounds, matrix, luma0, alpha0, fill_rule, quality, blend,
+            );
         }
 
         if self.grad_slot >= GPU_GRAD_SLOTS {
             return Err(GpuError::CmdBufferOverflow);
         }
-        let padded_path = (path.len_words() + 2) & !1;
+        let padded_path = (path_words.len() + if has_end { 0 } else { 1 } + 1) & !1;
         self.ensure_headroom(68 + padded_path)?;
 
         let slot = self.grad_slot;
@@ -339,10 +439,12 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         let tess_cfg = self.tess_cfg;
         let clip = self.clip;
         let stereo = Self::stereo_pair_for(&mut self.stereo, self.dx);
-        if self.cmd_buf.encode_draw_linear_gradient_tracked(
+        if self.cmd_buf.encode_draw_linear_gradient_words_tracked(
             &target,
             &tess_cfg,
-            path,
+            path_words,
+            has_end,
+            bounds,
             &eff_mat,
             &ramp_src,
             &grad_mat,
@@ -387,24 +489,51 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
                 && fabsf(h - rh) < 1e-3
             {
                 let raw = Rect::new(rx as i32, ry as i32, rw as i32, rh as i32);
-                let eff = match self.clip {
-                    Some(c) => match raw.intersect(c) {
-                        Some(r) => r,
-                        None => return Ok(()),
-                    },
-                    None => raw,
+                let Some(eff_bounds) = (match self.clip {
+                    Some(c) => self.target.bounds().intersect(c),
+                    None => Some(self.target.bounds()),
+                }) else {
+                    return Ok(());
                 };
-                if let Some(clipped) = self.target.bounds().intersect(eff) {
-                    self.ensure_headroom(20)?;
-                    let target = self.target;
-                    let stereo = Self::stereo_pair_for(&mut self.stereo, self.dx);
-                    self.cmd_buf.encode_clear_tracked(
-                        &target,
-                        Rgba8::from_gray_alpha(luma, 255),
-                        Some(clipped),
-                        stereo,
-                    )?;
-                    self.draw_calls = self.draw_calls.saturating_add(1);
+                match eff_bounds.intersect(raw) {
+                    Some(clipped) => {
+                        self.ensure_headroom(20)?;
+                        let target = self.target;
+                        let mut stereo = Self::stereo_pair_for(&mut self.stereo, self.dx);
+                        if let Some((ref mut track, dx)) = stereo
+                            && dx != 0
+                        {
+                            let nx0 = raw.x + dx as i32;
+                            let nx1 = raw.right() + dx as i32;
+                            if raw.x < eff_bounds.x
+                                || raw.right() > eff_bounds.right()
+                                || nx0 < eff_bounds.x
+                                || nx1 > eff_bounds.right()
+                            {
+                                track.invalidate();
+                            }
+                        }
+                        self.cmd_buf.encode_clear_tracked(
+                            &target,
+                            Rgba8::from_gray_alpha(luma, 255),
+                            Some(clipped),
+                            stereo,
+                        )?;
+                        self.draw_calls = self.draw_calls.saturating_add(1);
+                    }
+                    None => {
+                        if let Some((track, dx)) = Self::stereo_pair_for(&mut self.stereo, self.dx)
+                            && dx != 0
+                            && raw.y < eff_bounds.bottom()
+                            && raw.bottom() > eff_bounds.y
+                        {
+                            let nx0 = raw.x + dx as i32;
+                            let nx1 = raw.right() + dx as i32;
+                            if nx0 < eff_bounds.right() && nx1 > eff_bounds.x {
+                                track.invalidate();
+                            }
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -558,7 +687,7 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         )
     }
 
-    /// Stroke a 16x-AA circular arc / gauge ring.
+    /// Stroke a 16x-AA circular arc / gauge ring with flat end-caps.
     #[allow(clippy::too_many_arguments)]
     pub fn stroke_arc(
         &mut self,
@@ -571,8 +700,25 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         luma: u8,
         alpha: u8,
     ) -> Result<(), GpuError> {
+        self.stroke_arc_capped(cx, cy, r, start_rad, sweep_rad, stroke_w, false, luma, alpha)
+    }
+
+    /// Stroke a 16x-AA circular arc / gauge ring with optional semicircular rounded end-caps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_arc_capped(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        start_rad: f32,
+        sweep_rad: f32,
+        stroke_w: f32,
+        round_caps: bool,
+        luma: u8,
+        alpha: u8,
+    ) -> Result<(), GpuError> {
         let mut p = PathBuf::<192>::new();
-        p.add_arc_stroke(cx, cy, r, start_rad, sweep_rad, stroke_w)
+        p.add_arc_stroke_capped(cx, cy, r, start_rad, sweep_rad, stroke_w, round_caps)
             .finish();
         self.fill_path(
             &p,
@@ -702,7 +848,7 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         )
     }
 
-    /// Hardware 2D or 2.5D perspective-transformed image blit.
+    /// Hardware 2D or 2.5D perspective-transformed image blit (`PatternPad::Color`).
     #[allow(clippy::too_many_arguments)]
     pub fn blit_25d(
         &mut self,
@@ -715,13 +861,45 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         filter: FilterMode,
         blend: BlendMode,
     ) -> Result<(), GpuError> {
+        self.blit_25d_padded(
+            src,
+            src_rect,
+            matrix,
+            luma,
+            alpha,
+            image_mode,
+            filter,
+            PatternPad::Color,
+            blend,
+            None,
+        )
+    }
+
+    /// Hardware 2D or 2.5D perspective-transformed image blit with explicit [`PatternPad`] mode
+    /// and optional stereo-co-moving horizontal strip `local_x_clip = Some((sx0, sx1))` in
+    /// Left-eye target space (shifts alongside the blit under `StereoTrack` replay while
+    /// preserving the recorder's screen-fixed `clip`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_25d_padded(
+        &mut self,
+        src: &SourceDesc,
+        src_rect: Rect,
+        matrix: &Matrix3,
+        luma: u8,
+        alpha: u8,
+        image_mode: ImageMode,
+        filter: FilterMode,
+        pad: PatternPad,
+        blend: BlendMode,
+        local_x_clip: Option<(i32, i32)>,
+    ) -> Result<(), GpuError> {
         self.ensure_headroom(46)?;
         let eff_mat = self.offset_matrix(matrix);
         let color = Rgba8::from_gray_alpha(luma, alpha).to_abgr32();
         let target = self.target;
         let clip = self.clip;
         let stereo = Self::stereo_pair_for(&mut self.stereo, self.dx);
-        if self.cmd_buf.encode_blit_tracked(
+        if self.cmd_buf.encode_blit_strip_tracked(
             &target,
             src,
             src_rect,
@@ -729,14 +907,49 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
             color,
             image_mode,
             filter,
-            PatternPad::Color,
+            pad,
             blend,
             clip,
+            local_x_clip,
             stereo,
         )? {
             self.draw_calls = self.draw_calls.saturating_add(1);
         }
         Ok(())
+    }
+
+    /// High-speed batched `A8` TrueType glyph-run draw (`BiLinear` + `ImageMode::Multiply` +
+    /// `BlendMode::SrcOver`), sharing invariant GPU state across all glyphs in the slice.
+    pub fn draw_a8_glyph_run(
+        &mut self,
+        atlas_src: &SourceDesc,
+        glyphs: &[A8GlyphQuad],
+        luma: u8,
+        alpha: u8,
+    ) -> Result<u16, GpuError> {
+        if glyphs.is_empty() {
+            return Ok(0);
+        }
+        let color = Rgba8::from_gray_alpha(luma, alpha).to_abgr32();
+        let target = self.target;
+        let clip = self.clip;
+        let dx_off = self.dx;
+        let dy_off = self.dy;
+        let stereo = Self::stereo_pair_for(&mut self.stereo, self.dx);
+        let emitted = self.cmd_buf.encode_a8_glyph_run_tracked(
+            &target,
+            atlas_src,
+            glyphs,
+            dx_off,
+            dy_off,
+            color,
+            BlendMode::SrcOver,
+            clip,
+            FINISH_RESERVE_WORDS,
+            stereo,
+        )?;
+        self.draw_calls = self.draw_calls.saturating_add(emitted);
+        Ok(emitted)
     }
 
     /// Draw subpixel-accurate ASCII text from the 1 px-padded `A8` glyph atlas at `(x, y)`.
@@ -745,6 +958,7 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
     /// - At exact integer coordinates, samples 1:1 texel centers with zero blur;
     /// - At fractional subpixel coordinates (e.g. from smooth IMU stabilization or subpixel
     ///   stereo depth), smoothly filters across adjacent pixels into 8-bit `L8`.
+    #[cfg(feature = "legacy-bitmap-font")]
     #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -758,6 +972,9 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         alpha: u8,
         align: TextAlign,
     ) -> Result<(), GpuError> {
+        let Some(font_src) = self.font_src else {
+            return Ok(());
+        };
         let (tw, _) = font.measure_text(text);
         let start_x = self.dx
             + match align {
@@ -773,7 +990,6 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         }
         self.ensure_headroom(36 + non_space * 12)?;
         let target = self.target;
-        let font_src = self.font_src;
         let clip = self.clip;
         let stereo = Self::stereo_pair_for(&mut self.stereo, self.dx);
         let emitted = self.cmd_buf.encode_text_run_tracked(
@@ -794,6 +1010,7 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
 
     /// Draw true 2.5D scaled, rotated, or perspective-tilted ASCII text using bilinear
     /// hardware filtering over the 1 px-padded `A8` glyph atlas.
+    #[cfg(feature = "legacy-bitmap-font")]
     pub fn draw_text_transformed(
         &mut self,
         font: GpuFont,
@@ -802,11 +1019,13 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
         luma: u8,
         alpha: u8,
     ) -> Result<(), GpuError> {
+        let Some(font_src) = self.font_src else {
+            return Ok(());
+        };
         let (cw, _) = font.char_metrics();
         let color = Rgba8::from_gray_alpha(luma, alpha).to_abgr32();
         let base_mat = self.offset_matrix(matrix);
         let target = self.target;
-        let font_src = self.font_src;
         let clip = self.clip;
         let mut cur_x = 0.0f32;
 
@@ -999,7 +1218,8 @@ impl Gpu25DCanvas {
         let tess_cfg = self.gpu.tess_config();
         let ws = self.gpu.workspace_mut();
         let target = ws.target_surface();
-        let font_src = ws.font_source();
+        #[cfg(feature = "legacy-bitmap-font")]
+        let font_src = Some(ws.font_source());
         let grad_bus_addrs = ws.grad_bus_addrs();
         let mut rec = Gpu25DRecorder {
             cmd_buf: &mut ws.cmd_buf,
@@ -1009,6 +1229,7 @@ impl Gpu25DCanvas {
             grad_slot: self.grad_slot,
             target,
             tess_cfg,
+            #[cfg(feature = "legacy-bitmap-font")]
             font_src,
             dx: self.dx,
             dy: self.dy,
@@ -1219,7 +1440,8 @@ impl Gpu25DCanvas {
         })
     }
 
-    /// Draw crisp axis-aligned ASCII text from the `A8` glyph atlas.
+    /// Draw crisp axis-aligned ASCII text from the legacy `A8` glyph atlas.
+    #[cfg(feature = "legacy-bitmap-font")]
     #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -1237,6 +1459,7 @@ impl Gpu25DCanvas {
     }
 
     /// Draw true 2.5D scaled, rotated, or perspective-tilted ASCII text.
+    #[cfg(feature = "legacy-bitmap-font")]
     pub fn draw_text_transformed(
         &mut self,
         font: GpuFont,

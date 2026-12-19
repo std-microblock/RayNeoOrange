@@ -429,7 +429,9 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
     }
 
     /// Add a smooth stroked circular arc / gauge ring centered at `(cx, cy)` with centerline
-    /// radius `r`, starting angle `start_rad`, angular sweep `sweep_rad`, and thickness `stroke_w`.
+    /// radius `r`, starting angle `start_rad`, angular sweep `sweep_rad`, and thickness `stroke_w`
+    /// (flat/butt end-caps).
+    #[inline]
     pub fn add_arc_stroke(
         &mut self,
         cx: f32,
@@ -439,12 +441,36 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
         sweep_rad: f32,
         stroke_w: f32,
     ) -> &mut Self {
+        self.add_arc_stroke_capped(cx, cy, r, start_rad, sweep_rad, stroke_w, false)
+    }
+
+    /// Add a smooth stroked circular arc / gauge ring with optional watertight semicircular
+    /// rounded end-caps (single non-self-intersecting CW `+1` contour under `FillRule::NonZero`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_arc_stroke_capped(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        start_rad: f32,
+        sweep_rad: f32,
+        stroke_w: f32,
+        round_caps: bool,
+    ) -> &mut Self {
         if stroke_w <= 0.0 || sweep_rad.abs() < 1e-4 {
             return self;
         }
         if sweep_rad.abs() >= TAU - 1e-4 {
             return self.add_circle_stroke(cx, cy, r, stroke_w);
         }
+
+        // Normalize negative sweeps so the emitted contour always has CW (+1) net winding
+        // under `FillRule::NonZero` in Y-down screen coordinates.
+        let (start_rad, sweep_rad) = if sweep_rad < 0.0 {
+            (start_rad + sweep_rad, -sweep_rad)
+        } else {
+            (start_rad, sweep_rad)
+        };
 
         let half = stroke_w * 0.5;
         let r_out = r + half;
@@ -460,7 +486,8 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
         // Start on outer arc at start_rad
         let a0 = start_rad;
         let (s0, c0) = (sinf(a0), cosf(a0));
-        self.move_to(cx + r_out * c0, cy + r_out * s0);
+        let p_out0 = (cx + r_out * c0, cy + r_out * s0);
+        self.move_to(p_out0.0, p_out0.1);
 
         // Trace outer arc forward: start_rad -> start_rad + sweep_rad
         let mut a = a0;
@@ -485,7 +512,36 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
         if r_in <= 0.01 {
             self.line_to(cx, cy).close()
         } else {
-            self.line_to(cx + r_in * ca, cy + r_in * sa);
+            let p_in_end = (cx + r_in * ca, cy + r_in * sa);
+            if round_caps {
+                // C1-smooth CW semicircular cap around end centerline `(cx + r*ca, cy + r*sa)`.
+                let p_out_end = (cx + r_out * ca, cy + r_out * sa);
+                let rx = ca * half;
+                let ry = sa * half;
+                let tx = -sa * half;
+                let ty = ca * half;
+                let tip = (cx + r * ca + tx, cy + r * sa + ty);
+                let k = KAPPA;
+                self.cubic_to(
+                    p_out_end.0 + tx * k,
+                    p_out_end.1 + ty * k,
+                    tip.0 + rx * k,
+                    tip.1 + ry * k,
+                    tip.0,
+                    tip.1,
+                )
+                .cubic_to(
+                    tip.0 - rx * k,
+                    tip.1 - ry * k,
+                    p_in_end.0 + tx * k,
+                    p_in_end.1 + ty * k,
+                    p_in_end.0,
+                    p_in_end.1,
+                );
+            } else {
+                self.line_to(p_in_end.0, p_in_end.1);
+            }
+
             let rev_step = -step;
             let rev_alpha = -alpha;
             for _ in 0..segs {
@@ -501,6 +557,33 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
                 a = next_a;
                 ca = cb;
                 sa = sb;
+            }
+
+            if round_caps {
+                // C1-smooth CW semicircular cap around start centerline `(cx + r*c0, cy + r*s0)`.
+                let p_in0 = (cx + r_in * c0, cy + r_in * s0);
+                let rx0 = c0 * half;
+                let ry0 = s0 * half;
+                let tx0 = -s0 * half;
+                let ty0 = c0 * half;
+                let tip0 = (cx + r * c0 - tx0, cy + r * s0 - ty0);
+                let k = KAPPA;
+                self.cubic_to(
+                    p_in0.0 - tx0 * k,
+                    p_in0.1 - ty0 * k,
+                    tip0.0 - rx0 * k,
+                    tip0.1 - ry0 * k,
+                    tip0.0,
+                    tip0.1,
+                )
+                .cubic_to(
+                    tip0.0 + rx0 * k,
+                    tip0.1 + ry0 * k,
+                    p_out0.0 - tx0 * k,
+                    p_out0.1 - ty0 * k,
+                    p_out0.0,
+                    p_out0.1,
+                );
             }
             self.close()
         }
@@ -534,9 +617,11 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
         let inv_len = 1.0 / sqrtf(len_sq);
         let tx = dx * inv_len;
         let ty = dy * inv_len;
-        // Perpendicular left/right normals (length = half)
-        let nx = -ty * half;
-        let ny = tx * half;
+        // Left-hand normal in Y-down screen coordinates so the capsule contour winds
+        // clockwise (+1), matching `add_rect`, `add_circle`, `add_arc_stroke`, and icon fills
+        // under `FillRule::NonZero` (zero opposite-winding cancellation when batched together).
+        let nx = ty * half;
+        let ny = -tx * half;
 
         let p0_l = (x0 + nx, y0 + ny);
         let p1_l = (x1 + nx, y1 + ny);

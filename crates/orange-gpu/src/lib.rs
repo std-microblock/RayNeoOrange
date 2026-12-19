@@ -6,7 +6,7 @@
 //! - 3×3 projective transform matrices, 2.5D perspective tilt/homography, and image deltas ([`matrix`])
 //! - Hardware `FP32` VLC vector path builder ([`path`])
 //! - 64-bit aligned command buffer encoder ([`cmdbuf`])
-//! - Packed `512 × 90` `A8` ASCII glyph atlas ([`font`])
+//! - Optional packed `512 × 120` `A8` ASCII glyph atlas (`font`, `legacy-bitmap-font` feature)
 //! - High-speed `L8` -> `Gray4Canvas` packer with 2×2 Bayer dithering ([`pack`])
 //! - Hardware DTCM workspace, NVIC 33 interrupt handler, async submit & Stock recovery ([`driver`], `hardware` feature)
 //! - High-level 2.5D vector/gradient/blit/text canvas ([`canvas`])
@@ -15,6 +15,7 @@ pub mod canvas;
 pub mod cmdbuf;
 #[cfg(feature = "hardware")]
 pub mod driver;
+#[cfg(feature = "legacy-bitmap-font")]
 pub mod font;
 pub mod fpu;
 pub mod matrix;
@@ -41,13 +42,15 @@ pub use canvas::{Gpu25DRecorder, GpuFrameStats};
 #[cfg(feature = "hardware")]
 pub use canvas::Gpu25DCanvas;
 pub use cmdbuf::{
-    ALL_TILES_MASK, CommandBuffer, StereoPatch, StereoTrack, TessConfig, TileOp, mark_tile_span,
+    A8GlyphQuad, ALL_TILES_MASK, CommandBuffer, StereoPatch, StereoTrack, TessConfig, TileOp,
+    mark_tile_span,
 };
 #[cfg(feature = "hardware")]
 pub use driver::{
     GPU_DEFAULT_FREQ_MHZ, GpuDevice, GpuInfo, GpuWorkspace, irq_count, last_irq_flags,
     orange_irq_gpu, take_gpu_workspace, to_gpu_bus_addr,
 };
+#[cfg(feature = "legacy-bitmap-font")]
 pub use font::{FONT_ATLAS_BYTES, FONT_ATLAS_HEIGHT, FONT_ATLAS_WIDTH, FontAtlas, GpuFont, TextAlign};
 pub use matrix::{ImageDeltas, Matrix3, compute_image_deltas};
 pub use pack::{DitherMode, has_helium_mve, mvfr1_raw, pack_l8_to_gray4, pack_l8_to_gray4_tiled};
