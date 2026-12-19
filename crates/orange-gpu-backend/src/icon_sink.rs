@@ -15,14 +15,16 @@ use orange_gpu::{
 };
 use orange_icons::IconSink;
 
-/// Stack-allocated VLC path capacity for batched icon rendering (`640 × 4 B = 2,560 B` transient
-/// stack, zero DTCM `.bss`) — fits every icon in `orange-icons` in a single `NonZero` draw call!
-const ICON_PATH_WORDS: usize = 640;
+/// VLC path capacity for batched icon rendering (`640 × 4 B = 2,560 B`) — fits every icon
+/// in `orange-icons` in a single `NonZero` draw call.
+pub const ICON_PATH_WORDS: usize = 640;
 
-/// [`orange_icons::IconSink`] adapter writing directly into a [`Gpu25DRecorder`].
+/// [`orange_icons::IconSink`] adapter writing directly into a [`Gpu25DRecorder`] through a
+/// caller-owned [`PathBuf`] scratch buffer (keeping `GpuIconSink` pointer-sized and
+/// eliminating by-value `2.6 KiB` copies on the MSP stack).
 pub struct GpuIconSink<'a, 'r, const CMD_WORDS: usize> {
     rec: &'a mut Gpu25DRecorder<'r, CMD_WORDS>,
-    path: PathBuf<ICON_PATH_WORDS>,
+    path: &'a mut PathBuf<ICON_PATH_WORDS>,
     luma: u8,
     alpha: u8,
     in_fill: bool,
@@ -30,17 +32,39 @@ pub struct GpuIconSink<'a, 'r, const CMD_WORDS: usize> {
 }
 
 impl<'a, 'r, const CMD_WORDS: usize> GpuIconSink<'a, 'r, CMD_WORDS> {
-    /// Construct a new icon sink targeting `rec` with monochrome `(luma, alpha)`.
+    /// Construct a new icon sink targeting `rec` using the caller-owned `path` scratch buffer
+    /// and monochrome `(luma, alpha)`.
+    ///
+    /// Resets `path` on entry so a single stack or `.bss` [`PathBuf`] can be reused across
+    /// icons without moving `2.6 KiB` by value.
     #[inline]
-    pub fn new(rec: &'a mut Gpu25DRecorder<'r, CMD_WORDS>, luma: u8, alpha: u8) -> Self {
+    pub fn with_scratch(
+        rec: &'a mut Gpu25DRecorder<'r, CMD_WORDS>,
+        path: &'a mut PathBuf<ICON_PATH_WORDS>,
+        luma: u8,
+        alpha: u8,
+    ) -> Self {
+        path.clear();
         Self {
             rec,
-            path: PathBuf::new(),
+            path,
             luma,
             alpha,
             in_fill: false,
             overflow: false,
         }
+    }
+
+    /// Construct a new icon sink targeting `rec` with the given `path` scratch buffer and
+    /// monochrome `(luma, alpha)` (alias for [`Self::with_scratch`]).
+    #[inline]
+    pub fn new(
+        rec: &'a mut Gpu25DRecorder<'r, CMD_WORDS>,
+        path: &'a mut PathBuf<ICON_PATH_WORDS>,
+        luma: u8,
+        alpha: u8,
+    ) -> Self {
+        Self::with_scratch(rec, path, luma, alpha)
     }
 
     /// Returns `true` if any draw call emitted by this sink hit [`GpuError::CmdBufferOverflow`].
@@ -61,7 +85,7 @@ impl<'a, 'r, const CMD_WORDS: usize> GpuIconSink<'a, 'r, CMD_WORDS> {
             if self.path.is_overflowed() {
                 self.overflow = true;
             } else if let Err(err) = self.rec.fill_path(
-                &self.path,
+                &*self.path,
                 &Matrix3::identity(),
                 self.luma,
                 self.alpha,

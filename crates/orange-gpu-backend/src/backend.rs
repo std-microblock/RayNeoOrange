@@ -13,7 +13,7 @@ use orange_gpu::{
 use orange_icons::{Icon, TransformSink};
 use orange_ui::{RectF, RenderBackend, TextAlign, Tilt25D, VIEWPORT_H, VIEWPORT_W};
 
-use crate::icon_sink::GpuIconSink;
+use crate::icon_sink::{GpuIconSink, ICON_PATH_WORDS};
 use crate::textures::RADIAL_MASK_INNER_FACTOR;
 
 /// Maximum polygon vertices accepted in a single [`PathBuf`] by [`RenderBackend::fill_poly`]
@@ -43,6 +43,7 @@ pub struct Gc265Backend<
     font: Option<&'a TtfFont>,
     font_data: Option<&'a D>,
     font_id: u8,
+    icon_scratch: Option<&'a mut PathBuf<ICON_PATH_WORDS>>,
     radial_mask_src: SourceDesc,
     edge_fade_src: SourceDesc,
     eye_sign: f32,
@@ -89,6 +90,7 @@ impl<
             font: None,
             font_data: None,
             font_id: 0,
+            icon_scratch: None,
             radial_mask_src,
             edge_fade_src,
             eye_sign: 0.0,
@@ -138,6 +140,14 @@ impl<
     #[inline]
     pub fn set_font_id(&mut self, font_id: u8) {
         self.font_id = font_id;
+    }
+
+    /// Attach a reusable [`PathBuf`] scratch buffer (e.g. from `.bss` / `GraphicsBuffers`)
+    /// so [`RenderBackend::draw_icon`] avoids allocating a `2.6 KiB` path buffer on the MSP stack.
+    #[inline]
+    pub fn with_icon_scratch(mut self, path: &'a mut PathBuf<ICON_PATH_WORDS>) -> Self {
+        self.icon_scratch = Some(path);
+        self
     }
 
     /// Override the logical viewport dimensions used for edge fades and sweep scissor clamping
@@ -633,11 +643,12 @@ impl<
             return;
         }
         let rot = sanitize_f32(rot_rad);
-        let mut sink = GpuIconSink::new(self.rec, luma, alpha);
-        let mut xf = TransformSink::rotated(&mut sink, cx, cy, size, rot);
-        orange_icons::emit_icon(icon, &mut xf);
-        sink.flush();
-        if sink.had_overflow() {
+        let overflowed = if let Some(path) = self.icon_scratch.as_deref_mut() {
+            draw_icon_into(self.rec, path, icon, cx, cy, size, rot, luma, alpha)
+        } else {
+            draw_icon_stack(self.rec, icon, cx, cy, size, rot, luma, alpha)
+        };
+        if overflowed {
             self.overflow_flag = true;
         }
     }
@@ -1259,6 +1270,45 @@ pub(crate) fn select_raster_bucket(base_size_px: u8, scale: f32) -> (u8, f32) {
         }
     }
     (raster_px, eff_px / (raster_px as f32))
+}
+
+/// Emit a single vector icon into `rec` using a caller-owned `path` scratch buffer.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_into<const CMD_WORDS: usize>(
+    rec: &mut Gpu25DRecorder<'_, CMD_WORDS>,
+    path: &mut PathBuf<ICON_PATH_WORDS>,
+    icon: Icon,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    rot: f32,
+    luma: u8,
+    alpha: u8,
+) -> bool {
+    let mut sink = GpuIconSink::with_scratch(rec, path, luma, alpha);
+    let mut xf = TransformSink::rotated(&mut sink, cx, cy, size, rot);
+    orange_icons::emit_icon(icon, &mut xf);
+    sink.flush();
+    sink.had_overflow()
+}
+
+/// Fallback icon emission when no external `.bss` scratch is attached: keeps the single
+/// `2.6 KiB` [`PathBuf`] isolated in a non-inlined leaf frame with zero second by-value move.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_stack<const CMD_WORDS: usize>(
+    rec: &mut Gpu25DRecorder<'_, CMD_WORDS>,
+    icon: Icon,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    rot: f32,
+    luma: u8,
+    alpha: u8,
+) -> bool {
+    let mut path = PathBuf::<ICON_PATH_WORDS>::new();
+    draw_icon_into(rec, &mut path, icon, cx, cy, size, rot, luma, alpha)
 }
 
 #[inline]

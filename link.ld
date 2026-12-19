@@ -40,7 +40,7 @@ MEMORY
 
 /* Initial Main Stack Pointer at top of usable DTCM (below persistent 0x202E0000 log) */
 _stack_top   = 0x202E0000;
-_stack_limit = 0x202D8000; /* 32 KiB MSP stack */
+_stack_limit = 0x202D0000; /* 64 KiB MSP stack */
 
 SECTIONS
 {
@@ -134,3 +134,5 @@ SECTIONS
         *(.eh_frame*)
     }
 }
+
+ASSERT(__ebss <= _stack_limit, "DTCM .bss overlaps 64 KiB MSP stack!");

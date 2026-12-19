@@ -18,7 +18,7 @@ pub mod icon_sink;
 pub mod textures;
 
 pub use backend::Gc265Backend;
-pub use icon_sink::GpuIconSink;
+pub use icon_sink::{GpuIconSink, ICON_PATH_WORDS};
 pub use textures::{
     EDGE_FADE_HEIGHT, EDGE_FADE_WIDTH, EdgeFadeTex, GpuMaskTextures, RADIAL_MASK_BYTES,
     RADIAL_MASK_INNER_FACTOR, RADIAL_MASK_INNER_R, RADIAL_MASK_INNER_VAL, RADIAL_MASK_OUTER_R,

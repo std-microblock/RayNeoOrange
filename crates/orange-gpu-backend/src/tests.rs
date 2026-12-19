@@ -237,6 +237,12 @@ fn textures_alignment_footprint_and_profiles() {
     assert_eq!(e_desc.stride, 64);
     assert_eq!(e_desc.format, SourceFormat::L8);
 
+    assert!(
+        core::mem::size_of::<crate::GpuIconSink<'_, '_, 8192>>() < 48,
+        "GpuIconSink must borrow PathBuf by reference (< 48 B), got {} B",
+        core::mem::size_of::<crate::GpuIconSink<'_, '_, 8192>>()
+    );
+
     println!(
         "Footprints: RadialMaskTex={} B (align {}), EdgeFadeTex={} B (align {}), GpuMaskTextures={} B, Gc265Backend={} B, GpuIconSink={} B",
         core::mem::size_of::<RadialMaskTex>(),
@@ -1794,4 +1800,75 @@ fn scaled_text_and_sweep_left_to_right_stereo_replay_bit_exact() {
     reader_cmd.encode_finish().unwrap();
     assert!(reader_cmd.len_words() < 5500);
     assert!(reader_stereo.valid && reader_stereo.tile_op_len <= 16);
+}
+
+#[test]
+fn icon_scratch_reuse_matches_stack_path_bit_exact_and_keeps_sink_tiny() {
+    use crate::icon_sink::{GpuIconSink, ICON_PATH_WORDS};
+
+    assert!(core::mem::size_of::<GpuIconSink<'_, '_, 8192>>() < 48);
+
+    let mut atlas = Box::new(GlyphAtlas::<512, 256, 256>::new());
+    let masks = Box::new(GpuMaskTextures::new_populated());
+    let tess = TessConfig::for_dimensions(GPU_VIEWPORT_W as u16, GPU_VIEWPORT_H as u16);
+
+    let mut stack_cmd = Box::new(CommandBuffer::<8192>::new());
+    let mut stack_ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    {
+        let mut rec = Gpu25DRecorder::new(
+            &mut stack_cmd,
+            &mut stack_ramps,
+            ramp_addrs(),
+            host_target(),
+            tess,
+        );
+        rec.begin_frame(0.0, 0.0);
+        let mut backend = Gc265Backend::<[u8], 512, 256, 256, 8192>::new(
+            &mut rec,
+            &mut atlas,
+            ATLAS_ADDR,
+            masks.radial.source_desc(RADIAL_ADDR),
+            masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+        );
+        backend.draw_icon(Icon::AppSettings, 120.0, 110.0, 28.0, 0.35, luma::BRIGHT, 220);
+        backend.draw_icon(Icon::NavTurnRight, 270.0, 110.0, 32.0, 0.0, luma::TEXT, 255);
+        assert!(!backend.had_overflow());
+        assert_eq!(backend.draw_calls(), 2);
+        rec.finish_commands().unwrap();
+    }
+
+    let mut scratch_cmd = Box::new(CommandBuffer::<8192>::new());
+    let mut scratch_ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    let mut shared_path = Box::new(orange_gpu::PathBuf::<ICON_PATH_WORDS>::new());
+    // Pre-dirty the scratch buffer to verify `GpuIconSink::with_scratch` always clears it!
+    shared_path.add_circle(10.0, 10.0, 5.0);
+    {
+        let mut rec = Gpu25DRecorder::new(
+            &mut scratch_cmd,
+            &mut scratch_ramps,
+            ramp_addrs(),
+            host_target(),
+            tess,
+        );
+        rec.begin_frame(0.0, 0.0);
+        let mut backend = Gc265Backend::<[u8], 512, 256, 256, 8192>::new(
+            &mut rec,
+            &mut atlas,
+            ATLAS_ADDR,
+            masks.radial.source_desc(RADIAL_ADDR),
+            masks.edge_fade.source_desc(EDGE_FADE_ADDR),
+        )
+        .with_icon_scratch(&mut shared_path);
+        backend.draw_icon(Icon::AppSettings, 120.0, 110.0, 28.0, 0.35, luma::BRIGHT, 220);
+        backend.draw_icon(Icon::NavTurnRight, 270.0, 110.0, 32.0, 0.0, luma::TEXT, 255);
+        assert!(!backend.had_overflow());
+        assert_eq!(backend.draw_calls(), 2);
+        rec.finish_commands().unwrap();
+    }
+
+    assert_eq!(
+        stack_cmd.as_words(),
+        scratch_cmd.as_words(),
+        "with_icon_scratch output must be bit-exact identical to stack-scratch draw_icon"
+    );
 }
