@@ -1,0 +1,13 @@
+[package]
+name = "orange-gpu-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vivante GC265 hardware RenderBackend adapter bridging orange-ui, orange-icons, and orange-font to orange-gpu"
+
+[dependencies]
+orange-gpu = { workspace = true }
+orange-font = { workspace = true }
+orange-icons = { workspace = true }
+orange-ui = { path = "../orange-ui", default-features = false }
+libm = { workspace = true }

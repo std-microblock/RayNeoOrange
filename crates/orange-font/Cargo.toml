@@ -1,0 +1,10 @@
+[package]
+name = "orange-font"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Zero-heap no_std TrueType (glyf) and CJK anti-aliased A8 glyph rasterizer and LRU atlas for RayNeoOrange OS"
+
+[dependencies]
+heapless = "0.9.4"
+libm = "0.2.16"

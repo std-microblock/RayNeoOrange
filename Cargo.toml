@@ -8,8 +8,10 @@ members = [
     "crates/orange-gpu",
     "crates/orange-anim",
     "crates/orange-icons",
+    "crates/orange-font",
     "crates/orange-protocol",
     "crates/orange-ui",
+    "crates/orange-gpu-backend",
     "crates/orange-app-sdk",
     "crates/orange-shell",
     "crates/apps/orange-app-hub",
@@ -52,8 +54,10 @@ orange-display = { path = "crates/orange-display" }
 orange-gpu = { path = "crates/orange-gpu" }
 orange-anim = { path = "crates/orange-anim" }
 orange-icons = { path = "crates/orange-icons" }
+orange-font = { path = "crates/orange-font" }
 orange-protocol = { path = "crates/orange-protocol" }
 orange-ui = { path = "crates/orange-ui" }
+orange-gpu-backend = { path = "crates/orange-gpu-backend" }
 orange-app-sdk = { path = "crates/orange-app-sdk" }
 orange-shell = { path = "crates/orange-shell" }
 orange-app-hub = { path = "crates/apps/orange-app-hub" }
