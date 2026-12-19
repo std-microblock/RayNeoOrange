@@ -24,6 +24,17 @@ use crate::*;
 // Mock RenderBackend & AppRegistry for Deterministic Host Testing
 // ============================================================================
 
+#[derive(Debug, Clone, Copy)]
+struct RecordedStrokeLine {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    stroke_w: f32,
+    luma: u8,
+    depth: f32,
+}
+
 #[derive(Default)]
 struct RecordingBackend {
     clears: usize,
@@ -32,6 +43,8 @@ struct RecordingBackend {
     radial_dims: std::vec::Vec<(f32, f32, f32, f32, f32)>,
     fill_rects: std::vec::Vec<(RectF, f32, u8, u8, f32)>,
     fill_circles: std::vec::Vec<(f32, f32, f32, u8, u8, f32)>,
+    stroke_lines: std::vec::Vec<RecordedStrokeLine>,
+    icon_sizes: std::vec::Vec<(Icon, f32)>,
     arcs: usize,
     cur_depth: f32,
     eye_sign: f32,
@@ -100,15 +113,24 @@ impl RenderBackend for RecordingBackend {
     }
     fn stroke_line(
         &mut self,
-        _x0: f32,
-        _y0: f32,
-        _x1: f32,
-        _y1: f32,
-        _stroke_w: f32,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stroke_w: f32,
         _round_caps: bool,
-        _luma: u8,
+        luma: u8,
         _alpha: u8,
     ) {
+        self.stroke_lines.push(RecordedStrokeLine {
+            x0,
+            y0,
+            x1,
+            y1,
+            stroke_w,
+            luma,
+            depth: self.cur_depth,
+        });
     }
     fn fill_poly(&mut self, _pts: &[(f32, f32)], _luma: u8, _alpha: u8) {}
     fn stroke_polyline(
@@ -125,12 +147,13 @@ impl RenderBackend for RecordingBackend {
         icon: Icon,
         cx: f32,
         cy: f32,
-        _size: f32,
+        size: f32,
         _rot_rad: f32,
         _luma: u8,
         alpha: u8,
     ) {
         self.icon_draws.push((icon, cx, cy, self.cur_depth, alpha));
+        self.icon_sizes.push((icon, size));
     }
     fn draw_text(
         &mut self,
@@ -1590,4 +1613,140 @@ fn toast_and_charge_ring_matte_backdrops_and_quick_panel_hold_dimming() {
         has_caption_matte_pill,
         "Charge ring must draw a dark matte capsule pill behind its caption on depth::HOVER"
     );
+}
+
+#[test]
+fn quick_panel_click_pulse_bounces_icon_and_converges_cleanly_with_brightness_meter() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new_active(&mut reg);
+    let mut backend = RecordingBackend::default();
+
+    // Open Quick Panel and settle completely (hovering FocusDepth initially, so Brightness is unhovered).
+    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
+    let (fx, fy) = QuickPanel::cell_center(QuickAction::FocusDepth);
+    shell.set_pointer_screen_pos(fx, fy, 1.0 / 60.0);
+    step_and_render(&mut shell, &mut reg, &mut backend, 60, 1.0 / 60.0);
+    assert!(shell.quick_panel().is_open());
+    assert!(!shell.quick_panel().is_animating());
+    assert!(!shell.needs_render(&reg));
+
+    // Render while Brightness (index 0) is unhovered -> verify 26 px × 1.5 px luminance meter is DIM.
+    let bright_cell = QuickPanel::cell_rect(QuickAction::Brightness);
+    let expected_meter_y = bright_cell.bottom() + 3.0;
+    let expected_fill_w =
+        quick_panel::BRIGHTNESS_METER_W * (shell.system().brightness as f32 / 255.0);
+
+    backend.stroke_lines.clear();
+    backend.fill_rects.clear();
+    {
+        let mut painter = StereoPainter::new(&mut backend);
+        shell.render(&mut painter, &mut reg);
+    }
+    assert!(
+        backend.stroke_lines.iter().any(|l| {
+            (l.y0 - expected_meter_y).abs() < 0.2
+                && (l.y1 - expected_meter_y).abs() < 0.2
+                && ((l.x1 - l.x0) - quick_panel::BRIGHTNESS_METER_W).abs() < 0.2
+                && (l.stroke_w - 1.0).abs() < 0.1
+                && l.luma == luma::FAINT
+        }),
+        "expected unhovered 26 px brightness meter track hairline"
+    );
+    assert!(
+        backend.stroke_lines.iter().any(|l| {
+            (l.y0 - expected_meter_y).abs() < 0.2
+                && (l.y1 - expected_meter_y).abs() < 0.2
+                && ((l.x1 - l.x0) - expected_fill_w).abs() < 0.3
+                && (l.stroke_w - quick_panel::BRIGHTNESS_METER_STROKE_W).abs() < 0.1
+                && l.luma == luma::DIM
+        }),
+        "expected unhovered 1.5 px brightness meter fill proportional to sys.brightness / 255.0"
+    );
+    // Only the single full-viewport scrim rect is filled; zero card boxes around tiles!
+    assert_eq!(backend.fill_rects.len(), 1);
+
+    // Aim at Brightness tile and settle hover -> luminance meter brightens toward luma::BRIGHT!
+    let (bx, by) = QuickPanel::cell_center(QuickAction::Brightness);
+    for _ in 0..45 {
+        shell.set_pointer_screen_pos(bx, by, 1.0 / 60.0);
+        step_and_render(&mut shell, &mut reg, &mut backend, 1, 1.0 / 60.0);
+    }
+    assert!(!shell.quick_panel().is_animating());
+
+    backend.stroke_lines.clear();
+    backend.icon_sizes.clear();
+    {
+        let mut painter = StereoPainter::new(&mut backend);
+        shell.render(&mut painter, &mut reg);
+    }
+    let hovered_base_icon_sz = backend
+        .icon_sizes
+        .iter()
+        .find_map(|&(ic, sz)| (ic == Icon::Brightness).then_some(sz))
+        .expect("Brightness icon missing");
+    assert!(
+        backend.stroke_lines.iter().any(|l| {
+            (l.y0 - l.y1).abs() < 0.1
+                && l.y0 > bright_cell.bottom() + 2.0
+                && l.stroke_w >= quick_panel::BRIGHTNESS_METER_STROKE_W
+                && l.luma >= luma::TEXT
+                && l.depth > depth::SURFACE + 2.0
+        }),
+        "hovered Brightness luminance meter must brighten and lift in parallax"
+    );
+
+    // Click Brightness via TempleTap (routes through QuickPanel::activate_widget) -> fires click_pulse!
+    shell.handle_input(ShellInput::TempleTap, &mut reg);
+    assert_eq!(shell.quick_panel().last_clicked_index(), Some(0));
+    assert!(shell.quick_panel().is_click_pulse_active());
+    assert!(shell.quick_panel().is_animating());
+    assert!(shell.needs_render(&reg));
+
+    // Sample first 0.35 s (21 frames at 60 Hz): verify ~1.16x icon bounce on Brightness only!
+    let mut max_pulse = 1.0f32;
+    let mut max_icon_sz = hovered_base_icon_sz;
+    for _ in 0..21 {
+        shell.tick(1.0 / 60.0, &mut reg);
+        let s = shell.quick_panel().click_pulse_scale(QuickAction::Brightness);
+        if s > max_pulse {
+            max_pulse = s;
+        }
+        assert!(
+            (shell.quick_panel().click_pulse_scale(QuickAction::FocusDepth) - 1.0).abs() < 1e-6,
+            "unclicked tiles must stay at 1.0 scale"
+        );
+        backend.icon_sizes.clear();
+        {
+            let mut painter = StereoPainter::new(&mut backend);
+            shell.render(&mut painter, &mut reg);
+        }
+        if let Some(sz) = backend
+            .icon_sizes
+            .iter()
+            .find_map(|&(ic, sz)| (ic == Icon::Brightness).then_some(sz))
+            && sz > max_icon_sz
+        {
+            max_icon_sz = sz;
+        }
+    }
+    assert!(
+        (1.13..=1.20).contains(&max_pulse),
+        "expected QuickPanel click_pulse peak around ~1.16x, got {max_pulse}"
+    );
+    assert!(
+        max_icon_sz > hovered_base_icon_sz * 1.12,
+        "expected clicked Brightness icon to bounce visibly (base={hovered_base_icon_sz}, peak={max_icon_sz})"
+    );
+    let at_350ms = shell.quick_panel().click_pulse_scale(QuickAction::Brightness);
+    assert!(
+        (at_350ms - 1.0).abs() < 0.03,
+        "expected click_pulse to visually settle near 1.0 within 0.35s, got {at_350ms}"
+    );
+
+    // Advance until full spring convergence -> is_animating() == false and zero idle redraws!
+    step_and_render(&mut shell, &mut reg, &mut backend, 60, 1.0 / 60.0);
+    assert!(!shell.quick_panel().is_click_pulse_active());
+    assert!(!shell.quick_panel().is_animating());
+    assert_eq!(shell.quick_panel().last_clicked_index(), None);
+    assert!(!shell.needs_render(&reg));
 }

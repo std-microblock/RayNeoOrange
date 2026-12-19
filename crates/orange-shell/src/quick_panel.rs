@@ -13,7 +13,7 @@
 use core::fmt::Write;
 
 use heapless::String;
-use orange_anim::{DefaultAnimBank, Spring1D, SpringPreset, clamp01, lerp};
+use orange_anim::{DefaultAnimBank, Spring1D, SpringPreset, clamp, clamp01, lerp};
 use orange_app_sdk::{SettingDelta, SystemSnapshot};
 use orange_icons::Icon;
 use orange_protocol::system::WakeMode;
@@ -32,6 +32,14 @@ pub const QUICK_GRID_RECT: RectF = RectF::new(54.0, 42.0, 432.0, 152.0);
 const QUICK_GRID_GAP_X: f32 = 18.0;
 const QUICK_GRID_GAP_Y: f32 = 14.0;
 const QUICK_MAGNET_STRENGTH: f32 = 0.48;
+
+/// Velocity impulse applied to `QuickPanel::click_pulse` (`SpringPreset::Bouncy`, `k=240, c=16`)
+/// so activating any tile pops its icon crisply `1.0 -> ~1.16 -> 1.0`.
+const CLICK_PULSE_IMPULSE: f32 = 5.45;
+
+/// Super-minimal luminance meter hairline dimensions rendered under the `亮度` tile (`index 0`).
+pub const BRIGHTNESS_METER_W: f32 = 26.0;
+pub const BRIGHTNESS_METER_STROKE_W: f32 = 1.5;
 
 /// The 6 Quick Control Panel actions arranged in a `3 × 2` floating icon-first grid.
 #[repr(u8)]
@@ -222,6 +230,10 @@ pub struct QuickPanel {
     hover_factors: [f32; 6],
     /// Focused index used when stepping across cells with the optical crown.
     crown_index: usize,
+    /// Row-major index (`0..6`) of the most recently clicked tile for tactile bounce feedback.
+    last_clicked_idx: Option<usize>,
+    /// Tactile click confirmation bounce spring (`1.0 -> ~1.16 -> 1.0`, `SpringPreset::Bouncy`).
+    click_pulse: Spring1D,
 }
 
 impl Default for QuickPanel {
@@ -238,6 +250,8 @@ impl QuickPanel {
             open_spring: Spring1D::new(0.0, SpringPreset::Snappy),
             hover_factors: [0.0; 6],
             crown_index: 0,
+            last_clicked_idx: None,
+            click_pulse: Spring1D::new(1.0, SpringPreset::Bouncy),
         }
     }
 
@@ -281,6 +295,8 @@ impl QuickPanel {
     pub fn open(&mut self) {
         self.open = true;
         self.open_spring.set_target(1.0);
+        self.last_clicked_idx = None;
+        self.click_pulse.snap(1.0);
     }
 
     /// Close the Quick Control Panel with a snappy nonlinear spring exit.
@@ -294,6 +310,8 @@ impl QuickPanel {
         self.open = false;
         self.open_spring.snap(0.0);
         self.hover_factors = [0.0; 6];
+        self.last_clicked_idx = None;
+        self.click_pulse.snap(1.0);
     }
 
     /// Toggle open/closed state and return the new logical `is_open()` state.
@@ -315,13 +333,37 @@ impl QuickPanel {
     /// Visual visibility flag (`true` while open OR spring-animating closed).
     #[inline]
     pub fn is_visible(&self) -> bool {
-        self.open || self.open_progress() > 0.008 || self.is_animating()
+        self.open
+            || self.open_progress() > 0.008
+            || !self.open_spring.is_settled(Spring1D::DEFAULT_EPS)
     }
 
-    /// Returns `true` while the open/close spring is still moving.
+    /// Returns `true` while a tile click confirmation pulse spring is still active.
+    #[inline]
+    pub fn is_click_pulse_active(&self) -> bool {
+        self.last_clicked_idx.is_some() && !self.click_pulse.is_settled(Spring1D::DEFAULT_EPS)
+    }
+
+    /// Returns `true` while the open/close spring OR tile click confirmation bounce is still moving.
     #[inline]
     pub fn is_animating(&self) -> bool {
-        !self.open_spring.is_settled(Spring1D::DEFAULT_EPS)
+        !self.open_spring.is_settled(Spring1D::DEFAULT_EPS) || self.is_click_pulse_active()
+    }
+
+    /// Row-major index (`0..6`) of the tile currently bouncing after a click, if any.
+    #[inline]
+    pub const fn last_clicked_index(&self) -> Option<usize> {
+        self.last_clicked_idx
+    }
+
+    /// Current click-confirmation scale multiplier (`1.0 -> ~1.16 -> 1.0`) for `action`.
+    #[inline]
+    pub fn click_pulse_scale(&self, action: QuickAction) -> f32 {
+        if self.last_clicked_idx == Some(action.index()) {
+            clamp(self.click_pulse.value(), 0.88, 1.25)
+        } else {
+            1.0
+        }
     }
 
     /// Current clamped open animation progress in `[0.0, 1.0]`.
@@ -343,12 +385,19 @@ impl QuickPanel {
         lerp(depth::SURFACE, depth::HOVER, self.hover_factors[action.index()])
     }
 
-    /// Step the panel open/close spring and refresh per-action hover springs from `pointer`.
+    /// Step the panel open/close spring, click confirmation pulse, and per-action hover springs.
     pub fn tick(&mut self, dt_s: f32, pointer: &ImuPointer, anim: &mut DefaultAnimBank) {
         if dt_s.is_finite() && dt_s > 0.0 {
             self.open_spring.step(dt_s);
             if self.open_spring.is_settled(Spring1D::DEFAULT_EPS) {
                 self.open_spring.snap(self.open_spring.target());
+            }
+            if self.is_click_pulse_active() {
+                self.click_pulse.step(dt_s);
+                if self.click_pulse.is_settled(Spring1D::DEFAULT_EPS) {
+                    self.click_pulse.snap(1.0);
+                    self.last_clicked_idx = None;
+                }
             }
         }
         if self.is_visible() {
@@ -361,6 +410,12 @@ impl QuickPanel {
             }
         } else {
             self.hover_factors = [0.0; 6];
+            if self.last_clicked_idx.is_some()
+                || !self.click_pulse.is_settled(Spring1D::DEFAULT_EPS)
+            {
+                self.click_pulse.snap(1.0);
+                self.last_clicked_idx = None;
+            }
         }
     }
 
@@ -393,6 +448,9 @@ impl QuickPanel {
         action: QuickAction,
         sys: &SystemSnapshot,
     ) -> QuickPanelOutcome {
+        self.last_clicked_idx = Some(action.index());
+        self.click_pulse.snap(1.0);
+        self.click_pulse.impulse(CLICK_PULSE_IMPULSE);
         match action {
             QuickAction::Brightness => {
                 let next = next_brightness_preset(sys.brightness);
@@ -425,6 +483,8 @@ impl QuickPanel {
         for &hf in &self.hover_factors {
             h.write_f32_quantized(hf, 0.01);
         }
+        h.write_u8(self.last_clicked_idx.map_or(u8::MAX, |i| i as u8));
+        h.write_f32_quantized(self.click_pulse.value(), 0.005);
     }
 
     /// Render the sleek de-cardified `2 × 3` Quick Control Panel with simultaneous hover
@@ -553,7 +613,8 @@ impl QuickPanel {
                         );
                     }
 
-                    // Floating brightened vector icon from `orange-icons`
+                    // Floating brightened vector icon from `orange-icons` (pops 1.0 -> ~1.16 -> 1.0 on click)
+                    let click_scale = self.click_pulse_scale(action);
                     let base_icon_luma = if action.is_accent_on(sys) {
                         165
                     } else {
@@ -564,7 +625,7 @@ impl QuickPanel {
                         action.icon(sys),
                         cx,
                         icon_cy,
-                        24.0,
+                        24.0 * click_scale,
                         0.0,
                         icon_luma,
                         255,
@@ -594,6 +655,42 @@ impl QuickPanel {
                         235,
                         TextAlign::Center,
                     );
+
+                    // Super-minimal 26 px × 1.5 px luminance meter hairline under `亮度` (index 0)
+                    if action == QuickAction::Brightness {
+                        let meter_y = cell.bottom() + 3.0;
+                        let meter_x0 = cx - BRIGHTNESS_METER_W * 0.5;
+                        let meter_x1 = cx + BRIGHTNESS_METER_W * 0.5;
+                        let frac = clamp01((sys.brightness as f32) / 255.0);
+                        let track_luma = ImuPointer::hover_luma(hover, luma::FAINT, luma::SUBTLE);
+                        let track_alpha = luma::scale_alpha(255, lerp(0.55, 0.78, hover));
+                        cell_p.stroke_line(
+                            meter_x0,
+                            meter_y,
+                            meter_x1,
+                            meter_y,
+                            1.0,
+                            true,
+                            track_luma,
+                            track_alpha,
+                        );
+                        let fill_w = BRIGHTNESS_METER_W * frac;
+                        if fill_w > 0.5 {
+                            let fill_luma =
+                                ImuPointer::hover_luma(hover, luma::DIM, luma::BRIGHT);
+                            let fill_alpha = luma::scale_alpha(255, lerp(0.75, 1.0, hover));
+                            cell_p.stroke_line(
+                                meter_x0,
+                                meter_y,
+                                meter_x0 + fill_w,
+                                meter_y,
+                                BRIGHTNESS_METER_STROKE_W,
+                                true,
+                                fill_luma,
+                                fill_alpha,
+                            );
+                        }
+                    }
                 });
             }
 
