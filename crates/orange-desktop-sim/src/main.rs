@@ -1,4 +1,9 @@
-//! RayNeoOrange OS Desktop Simulator & 540×220 / 2× 1080×440 Waveguide PNG Frame Dumper.
+//! RayNeoOrange OS Desktop Simulator, Waveguide PNG Frame Dumper & Animation Filmstrip Generator.
+//!
+//! Dumps 15 deterministic PNG artifacts:
+//! - `01`..`11`: Single screens (`540×220` / 2× `1080×440`)
+//! - `12_nav_3d_stereo_lr.png`: Binocular Left/Right stereo pair (`1080×220`)
+//! - `13`..`15`: Vertical 4-panel animation progression filmstrips (`540×880`)
 //!
 //! Usage:
 //! ```text
@@ -54,7 +59,8 @@ fn main() {
                      \n\
                      OPTIONS:\n\
                        --out-dir <DIR>    Output directory for PNG frames (default: sim_frames)\n\
-                       --scale <1..4>     Integer pixel upscale for 01..11 (default: 2 => 1080x440)\n\
+                       --scale <1..4>     Integer pixel upscale for 01..11 (default: 2 => 1080x440;\n\
+                                          12 stereo is 1080x220, 13..15 filmstrips are 540x880)\n\
                        --font <PATH>      Optional TrueType CJK font override\n\
                        -h, --help         Show this help"
                 );

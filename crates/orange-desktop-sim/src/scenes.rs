@@ -1,21 +1,25 @@
-//! Deterministic 60 fps OS scenario runner dumping all 12 RayNeoOrange OS screens as
-//! crisp monochrome green waveguide PNGs (`540×220` / 2× `1080×440`, plus `1080×220`
-//! binocular Left/Right stereo side-by-side).
+//! Deterministic 60 fps OS scenario runner dumping all 15 RayNeoOrange OS screens as
+//! crisp monochrome green waveguide PNGs:
+//! - `01`..`11`: single screens at `540×220` / 2× `1080×440`
+//! - `12_nav_3d_stereo_lr.png`: `1080×220` binocular Left/Right stereo side-by-side
+//! - `13`..`15`: `540×880` vertical 4-panel animation progression contact filmstrips
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 use heapless::String as HString;
+use orange_app_music::compute_line_sweep_progress;
 use orange_app_sdk::{AppId, AppRegistry};
 use orange_icons::Icon;
 use orange_protocol::notify::{NotificationToast, NotifyAppKind, NotifyMessage};
 use orange_protocol::system::{ClockSync, HandoffCmd, PhoneState, SystemMessage};
 use orange_shell::{OrangeShell, QuickAction, QuickPanel, ShellInput};
-use orange_ui::{RectF, RenderBackend, StereoPainter, TextAlign, Tilt25D};
+use orange_ui::{RectF, RenderBackend, StereoPainter, TextAlign, Tilt25D, luma};
 
 use crate::app_set::OrangeAppSet;
 use crate::png_out::{
-    WAVEGUIDE_H, WAVEGUIDE_W, stereo_lr_side_by_side_rgb, write_rgb_png, write_waveguide_png,
+    WAVEGUIDE_H, WAVEGUIDE_W, l8_to_waveguide_rgb_scaled, stereo_lr_side_by_side_rgb,
+    write_rgb_png, write_waveguide_png,
 };
 use crate::soft_backend::SoftBackend;
 
@@ -175,6 +179,133 @@ pub fn render_mono(shell: &mut OrangeShell, apps: &mut OrangeAppSet, backend: &m
     shell.finish_frame(apps);
 }
 
+/// Advance the full OS loop (`tick` + `MeasureOnlyBackend` render) in 60 Hz steps plus a
+/// precise final fractional remainder so `elapsed_s` lands cleanly on `target_s`.
+fn advance_to_time(
+    shell: &mut OrangeShell,
+    apps: &mut OrangeAppSet,
+    backend: &SoftBackend,
+    elapsed_s: &mut f32,
+    target_s: f32,
+) {
+    let mut noop = MeasureOnlyBackend(backend);
+    while *elapsed_s + FRAME_DT_S < target_s - 1e-5 {
+        shell.tick(FRAME_DT_S, apps);
+        if shell.needs_render(apps) {
+            let mut painter = StereoPainter::new(&mut noop);
+            shell.render(&mut painter, apps);
+        }
+        *elapsed_s += FRAME_DT_S;
+    }
+    let rem = target_s - *elapsed_s;
+    if rem > 1e-5 {
+        shell.tick(rem, apps);
+        if shell.needs_render(apps) {
+            let mut painter = StereoPainter::new(&mut noop);
+            shell.render(&mut painter, apps);
+        }
+        *elapsed_s = target_s;
+    }
+}
+
+/// Stamp a crisp, unobtrusive timestamp & telemetry capsule into an open corner of `backend`
+/// right before snapshotting a filmstrip frame (without altering any OS state).
+fn stamp_filmstrip_badge(backend: &mut SoftBackend, label: &str, bottom_left: bool) {
+    let font_px: u8 = 11;
+    let (tw, _) = backend.measure_text(label, font_px);
+    let pad_x = 6.0;
+    let badge_w = (tw + pad_x * 2.0).max(58.0);
+    let badge_h = 17.0;
+    let bx = 8.0;
+    let by = if bottom_left {
+        (WAVEGUIDE_H as f32) - badge_h - 7.0
+    } else {
+        7.0
+    };
+    let rect = RectF::new(bx, by, badge_w, badge_h);
+
+    backend.set_eye(0.0, 1.0);
+    backend.set_depth(0.0);
+    backend.set_clip(None);
+    backend.set_tilt(Tilt25D::ZERO);
+
+    backend.fill_rect(rect, 4.5, luma::BG, 232);
+    backend.stroke_rect(rect, 4.5, 1.0, luma::SUBTLE, 185);
+    backend.draw_text(
+        label,
+        bx + pad_x,
+        by + badge_h * 0.5,
+        font_px,
+        luma::TEXT,
+        245,
+        TextAlign::Left,
+    );
+}
+
+/// Vertically stack 4 logical `540 × 220` `L8` frames into a `540 × 880` monochrome green
+/// waveguide contact strip with crisp 1px emerald separator hairlines between panels.
+fn stack_filmstrip_4_rgb(frames: &[Vec<u8>; 4]) -> Vec<u8> {
+    let w = WAVEGUIDE_W;
+    let h = WAVEGUIDE_H;
+    let panel_bytes = w * h * 3;
+    let mut rgb = vec![0u8; panel_bytes * 4];
+
+    for (panel_idx, frame) in frames.iter().enumerate() {
+        let panel_rgb = l8_to_waveguide_rgb_scaled(frame, w, h, 1);
+        let dst_off = panel_idx * panel_bytes;
+        rgb[dst_off..dst_off + panel_bytes].copy_from_slice(&panel_rgb);
+
+        if panel_idx > 0 {
+            for x in 0..w {
+                let off = dst_off + x * 3;
+                if rgb[off + 1] < 64 {
+                    rgb[off] = 6;
+                    rgb[off + 1] = 74;
+                    rgb[off + 2] = 36;
+                }
+            }
+        }
+    }
+    rgb
+}
+
+fn save_filmstrip_4_scene(
+    out_dir: &Path,
+    name: &'static str,
+    frames: &[Vec<u8>; 4],
+) -> io::Result<SceneReport> {
+    let rgb = stack_filmstrip_4_rgb(frames);
+    let width = WAVEGUIDE_W as u32;
+    let height = (WAVEGUIDE_H * 4) as u32;
+    let path = out_dir.join(name);
+    write_rgb_png(&path, width, height, &rgb)?;
+
+    let non_zero_pixels = frames
+        .iter()
+        .map(|f| f.iter().filter(|&&v| v > 0).count())
+        .sum();
+    let bright_pixels = frames
+        .iter()
+        .map(|f| f.iter().filter(|&&v| v >= 128).count())
+        .sum();
+    let max_luma = frames
+        .iter()
+        .flat_map(|f| f.iter().copied())
+        .max()
+        .unwrap_or(0);
+
+    Ok(SceneReport {
+        name,
+        path,
+        width,
+        height,
+        non_zero_pixels,
+        bright_pixels,
+        max_luma,
+        stereo_diff_pixels: None,
+    })
+}
+
 fn hstr<const N: usize>(s: &str) -> HString<N> {
     let mut out = HString::new();
     for ch in s.chars() {
@@ -250,11 +381,13 @@ fn save_mono_scene(
     })
 }
 
-/// Drive `OrangeShell` + `OrangeAppSet` + `SoftBackend` through all 12 showcase screens
+/// Drive `OrangeShell` + `OrangeAppSet` + `SoftBackend` through all 15 showcase screens
+/// (11 single views, 1 binocular stereo L/R capture, and 3 vertical 4-panel animation filmstrips)
 /// and write every crisp monochrome green waveguide PNG into `out_dir`.
 ///
 /// - Screens `01`..`11` are rendered at `(540 * scale) × (220 * scale)` (`scale = 2` -> `1080×440`).
 /// - Screen `12_nav_3d_stereo_lr.png` is always exact `1080 × 220` (Left + Right eyes side-by-side).
+/// - Filmstrips `13`..`15` are always exact `540 × 880` (4 stacked `540 × 220` timestamped frames).
 pub fn dump_all_scenes(
     backend: &mut SoftBackend,
     out_dir: &Path,
@@ -262,7 +395,7 @@ pub fn dump_all_scenes(
 ) -> io::Result<Vec<SceneReport>> {
     std::fs::create_dir_all(out_dir)?;
     let font_ready = backend.has_ttf();
-    let mut reports = Vec::with_capacity(12);
+    let mut reports = Vec::with_capacity(15);
 
     // ------------------------------------------------------------------------
     // 01_glance.png — Settled split-slide Glance with clock, unread icons, batteries & live hint
@@ -551,6 +684,136 @@ pub fn dump_all_scenes(
             max_luma,
             stereo_diff_pixels: Some(diff_pixels),
         });
+    }
+
+    // ------------------------------------------------------------------------
+    // 13_anim_glance_split.png — 4-panel Glance split-slide progression (540×880)
+    //   Timestamps: t=0.05s, 0.14s, 0.26s, 0.42s proving nonlinear EaseOutExpo
+    //   inward split-slide from left (-48px) & right (+48px) + smooth fade-in.
+    // ------------------------------------------------------------------------
+    {
+        let (mut shell, mut apps) = make_seeded_os(font_ready);
+        shell.handle_input(ShellInput::WakeGesture, &mut apps);
+        let timestamps = [0.05f32, 0.14, 0.26, 0.42];
+        let mut elapsed_s = 0.0f32;
+        let mut frames: [Vec<u8>; 4] = Default::default();
+
+        for (idx, &t) in timestamps.iter().enumerate() {
+            advance_to_time(&mut shell, &mut apps, backend, &mut elapsed_s, t);
+            render_mono(&mut shell, &mut apps, backend);
+            let dx = shell.glance().right_offset_x().abs();
+            let op_pct = (shell.glance().opacity() * 100.0).round() as u32;
+            let badge = format!("{}/4 t={:.2}s dx={:.1}px {}%", idx + 1, t, dx, op_pct);
+            stamp_filmstrip_badge(backend, &badge, true);
+            frames[idx] = backend.snapshot_l8();
+        }
+        reports.push(save_filmstrip_4_scene(
+            out_dir,
+            "13_anim_glance_split.png",
+            &frames,
+        )?);
+    }
+
+    // ------------------------------------------------------------------------
+    // 14_anim_music_sweep.png — 4-panel Music lyric spring glide + sweep (540×880)
+    //   Spans Line 3 ("随记忆一直晃到现在") -> Line 4 ("为你翘课的那一天", 42.10s)
+    //   proving BOTH vertical spring column glide AND sub-char horizontal gradient sweep.
+    // ------------------------------------------------------------------------
+    {
+        let (mut shell, mut apps) = make_seeded_os(font_ready);
+        shell.on_system_message(
+            SystemMessage::HandoffCmd(HandoffCmd::StartMusic),
+            &mut apps,
+        );
+        assert_eq!(shell.active_app(), AppId::Music);
+        // Settle initial wake transition and lock lyric springs onto Line 3 (settled at 41_900 ms).
+        warmup_frames(&mut shell, &mut apps, backend, 24, FRAME_DT_S);
+        apps.music.set_position_ms(41_500);
+        warmup_frames(&mut shell, &mut apps, backend, 24, FRAME_DT_S);
+
+        // Relative offsets from settled 41.90s:
+        //   0.00s -> 41.90s (Line 3 centered & 100% bright, Line 4 waiting below)
+        //   0.32s -> 42.22s (+120ms after 42.10s switch: column caught mid-vertical-spring-glide!)
+        //   1.30s -> 43.20s (Line 4 settled at center, horizontal sweep mid-character ~41%)
+        //   2.65s -> 44.55s (Line 4 horizontal sweep progressed cleanly to ~87%)
+        let rel_times = [0.00f32, 0.32, 1.30, 2.65];
+        let mut elapsed_s = 0.0f32;
+        let mut frames: [Vec<u8>; 4] = Default::default();
+
+        for (idx, &t) in rel_times.iter().enumerate() {
+            if t > elapsed_s {
+                advance_to_time(&mut shell, &mut apps, backend, &mut elapsed_s, t);
+            }
+            render_mono(&mut shell, &mut apps, backend);
+            let pos_ms = apps.music.position_ms();
+            let line_idx = apps.music.active_line_index().unwrap_or(0);
+            let sweep_pct = apps
+                .music
+                .active_line()
+                .map(|l| (compute_line_sweep_progress(l, pos_ms) * 100.0).round() as u32)
+                .unwrap_or(0);
+            let stage = if idx == 1 { "glide" } else { "sweep" };
+            let badge = format!(
+                "{}/4 t={:.2}s L{} {} {}%",
+                idx + 1,
+                (pos_ms as f32) * 0.001,
+                line_idx,
+                stage,
+                sweep_pct
+            );
+            stamp_filmstrip_badge(backend, &badge, false);
+            frames[idx] = backend.snapshot_l8();
+        }
+        reports.push(save_filmstrip_4_scene(
+            out_dir,
+            "14_anim_music_sweep.png",
+            &frames,
+        )?);
+    }
+
+    // ------------------------------------------------------------------------
+    // 15_anim_charge_ring.png — 4-panel Long-Press Charge Ring over Quick Panel (540×880)
+    //   Timestamps: t=0.15s, 0.40s, 0.65s, 0.84s proving EaseOutCubic ring growth,
+    //   dark circular/capsule matte backdrop, Quick Panel dimming, and 1.0->0.92 scale-down.
+    // ------------------------------------------------------------------------
+    {
+        let (mut shell, mut apps) = make_seeded_os(font_ready);
+        shell.wake_to_active(&mut apps);
+        warmup_frames(&mut shell, &mut apps, backend, 30, FRAME_DT_S);
+        shell.handle_input(ShellInput::CrownDoubleClick, &mut apps);
+        // Hover Brightness (top-left tile) so the pointer sits cleanly off to the side while
+        // Quick Panel's center FocusDepth column sits directly behind the Charge Ring matte disk.
+        let (cx, cy) = QuickPanel::cell_center(QuickAction::Brightness);
+        for _ in 0..42 {
+            shell.set_pointer_screen_pos(cx, cy, FRAME_DT_S);
+            warmup_frames(&mut shell, &mut apps, backend, 1, FRAME_DT_S);
+        }
+
+        shell.handle_input(ShellInput::CrownLongPressStart, &mut apps);
+        let timestamps = [0.15f32, 0.40, 0.65, 0.84];
+        let mut elapsed_s = 0.0f32;
+        let mut frames: [Vec<u8>; 4] = Default::default();
+
+        for (idx, &t) in timestamps.iter().enumerate() {
+            advance_to_time(&mut shell, &mut apps, backend, &mut elapsed_s, t);
+            render_mono(&mut shell, &mut apps, backend);
+            let arc_pct = (shell.charge_ring().display_progress() * 100.0).round() as u32;
+            let scale_x = shell.charge_ring().screen_scale();
+            let badge = format!(
+                "{}/4 t={:.2}s arc={}% {:.2}x",
+                idx + 1,
+                t,
+                arc_pct,
+                scale_x
+            );
+            stamp_filmstrip_badge(backend, &badge, false);
+            frames[idx] = backend.snapshot_l8();
+        }
+        reports.push(save_filmstrip_4_scene(
+            out_dir,
+            "15_anim_charge_ring.png",
+            &frames,
+        )?);
     }
 
     // Drain any queued outbound events cleanly just as firmware would.
