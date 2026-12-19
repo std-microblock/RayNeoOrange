@@ -1,7 +1,8 @@
 //! Dual-mode optical rendering pipelines for `orange-app-nav`:
-//! - [`render_immersive_3d`]: 3D extruded wireframe city, glowing multi-pass route ribbon,
-//!   POI diamond reticles + Chinese labels, ego arrow, soft edge fade, focal turn header,
-//!   and bottom ETA bar.
+//! - [`render_immersive_3d`]: GC265 word-budgeted 3D perspective city (4-tier architectural LOD),
+//!   seamless depth-sorted glowing route ribbon with forward-gliding directional chevrons,
+//!   vanishing-point road corridor curbs, intersection turn beacon, floating POI diamond markers
+//!   + Chinese labels, glowing ego delta, soft edge fade, focal turn header, and bottom ETA bar.
 //! - [`render_lite`]: ultra-transparent Light-Disturbance (轻打扰) HUD leaving >90% FOV open
 //!   with a single bottom line and snappy slide-down junction turn banner.
 //! - [`render_idle`]: calm zero-motion end-of-navigation indicator.
@@ -12,7 +13,7 @@ use orange_anim::{clamp, clamp01, lerp, smoothstep};
 use orange_app_sdk::SystemSnapshot;
 use orange_icons::Icon;
 use orange_protocol::nav::{
-    MAX_BUILDINGS, MAX_POIS, NavSummary, NavVectorFrame,
+    MAX_BUILDINGS, MAX_POIS, MAX_ROUTE_POINTS, Maneuver, NavSummary, NavVectorFrame,
 };
 use orange_ui::{
     RectF, RenderBackend, StereoPainter, TextAlign, VIEWPORT_CX, VIEWPORT_W, VisualProps, depth,
@@ -23,38 +24,57 @@ use crate::format::{
     format_dist_zh, format_eta_line, format_instruction, format_lite_line, maneuver_icon,
 };
 use crate::proj::{
-    Camera3D, ProjectedBox, sort_boxes_back_to_front, transform_ego_xz,
+    Camera3D, FOG_END_M, ProjectedBox, sort_boxes_back_to_front, transform_ego_xz,
 };
 
-/// Maximum subdivided route vertices drawn on the stack (zero heap allocation).
-const MAX_SUBDIV_ROUTE: usize = 56;
+/// Maximum raw subdivided route points collected on the stack before screen-space decimation.
+const MAX_RAW_ROUTE_PTS: usize = 40;
 
-/// Target maximum world length (meters) per subdivided route segment for smooth perspective
-/// width tapering and continuous binocular depth progression.
-const ROUTE_SUBDIV_STEP_M: f32 = 6.5;
+/// Maximum projected route centerline vertices kept after screen-space decimation (`<= 10` segments).
+const MAX_DECIMATED_ROUTE_VERTS: usize = 11;
+
+/// Maximum depth-sorted outer ribbon strips emitted (`far -> mid -> near`).
+const MAX_ROUTE_OUTER_STRIPS: usize = 3;
+
+/// Maximum depth-sorted core spine strips emitted (`far-mid -> near`).
+const MAX_ROUTE_CORE_STRIPS: usize = 2;
+
+/// Target maximum world span (meters) before adding an intermediate route depth breakpoint.
+const ROUTE_SUBDIV_SPAN_M: f32 = 15.0;
+
+/// Maximum extruded 3D buildings rendered per eye (nearest in frustum, painter-sorted back-to-front).
+const MAX_RENDERED_BUILDINGS: usize = 10;
+
+/// Maximum non-overlapping POI callouts rendered simultaneously on the `540 × 220` waveguide.
+const MAX_RENDERED_POIS: usize = 3;
 
 /// Floating height (meters) of POI diamond markers above the ground plane.
 const POI_FLOAT_Y_M: f32 = 4.2;
 
-/// Bottom screen-Y cutoff for the glowing route ribbon so it emanates cleanly from the
-/// ego arrow (`cy = 178`) without extending downward behind the bottom ETA bar (`y = 207`).
+/// Bottom screen-Y cutoff for the glowing route ribbon and road curbs so ground geometry emanates
+/// cleanly from the ego arrow (`cy = 178`) without bleeding behind the bottom ETA bar (`y = 207`).
 const ROUTE_MAX_SCREEN_Y: f32 = 184.0;
 
-/// Clip a projected screen-space segment to `sy <= max_y` so route geometry never bleeds
+/// Screen-space `(sx, sy, z_cam)` endpoint of a bottom-clipped 3D line segment.
+type ClippedSeg = ((f32, f32, f32), (f32, f32, f32));
+
+/// Clip a projected screen-space segment to `sy <= max_y` so route & curb geometry never bleeds
 /// into the bottom ETA typography band.
 #[inline]
 fn clip_segment_bottom_y(
     x0: f32,
     y0: f32,
+    z0: f32,
     x1: f32,
     y1: f32,
+    z1: f32,
     max_y: f32,
-) -> Option<(f32, f32, f32, f32)> {
+) -> Option<ClippedSeg> {
     if y0 > max_y && y1 > max_y {
         return None;
     }
     if y0 <= max_y && y1 <= max_y {
-        return Some((x0, y0, x1, y1));
+        return Some(((x0, y0, z0), (x1, y1, z1)));
     }
     let dy = y1 - y0;
     if libm::fabsf(dy) <= 1e-5 {
@@ -62,11 +82,85 @@ fn clip_segment_bottom_y(
     }
     let t = clamp01((max_y - y0) / dy);
     let cx = lerp(x0, x1, t);
+    let cz = lerp(z0, z1, t);
     if y0 > max_y {
-        Some((cx, max_y, x1, y1))
+        Some(((cx, max_y, cz), (x1, y1, z1)))
     } else {
-        Some((x0, y0, cx, max_y))
+        Some(((x0, y0, z0), (cx, max_y, cz)))
     }
+}
+
+/// Perpendicular distance from point `p` to chord `(a, b)` in screen pixels.
+#[inline]
+fn point_to_chord_dist(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len = libm::hypotf(dx, dy);
+    if len <= 1e-4 {
+        return libm::hypotf(p.0 - a.0, p.1 - a.1);
+    }
+    libm::fabsf(dy * p.0 - dx * p.1 + b.0 * a.1 - b.1 * a.0) / len
+}
+
+/// Emit a continuous miter-joined polygon ribbon (`fill_poly`) along `pts[0..n]` (`2 <= n <= 16`)
+/// with uniform half-width `half_w`. Uses clamped miter joins (`<= 1.65×`) so corners are crisp
+/// with zero round-cap command bloat and zero joint overlap dots.
+fn fill_mitered_strip_const_w<B: RenderBackend>(
+    painter: &mut StereoPainter<'_, B>,
+    pts: &[(f32, f32)],
+    half_w: f32,
+    luma: u8,
+    alpha: u8,
+) {
+    let n = pts.len().min(16);
+    if n < 2 || alpha == 0 || !half_w.is_finite() || half_w <= 0.05 {
+        return;
+    }
+    let mut seg_n = [(0.0f32, -1.0f32); 15];
+    let mut any_valid = false;
+    let mut last_valid = (0.0f32, -1.0f32);
+    for k in 0..(n - 1) {
+        let dx = pts[k + 1].0 - pts[k].0;
+        let dy = pts[k + 1].1 - pts[k].1;
+        let len = libm::hypotf(dx, dy);
+        if len > 1e-3 {
+            let nrm = (-dy / len, dx / len);
+            seg_n[k] = nrm;
+            last_valid = nrm;
+            any_valid = true;
+        } else {
+            seg_n[k] = last_valid;
+        }
+    }
+    if !any_valid {
+        return;
+    }
+
+    let mut poly = [(0.0f32, 0.0f32); 32];
+    for i in 0..n {
+        let (mx, my, scale) = if i == 0 {
+            (seg_n[0].0, seg_n[0].1, 1.0)
+        } else if i == n - 1 {
+            (seg_n[n - 2].0, seg_n[n - 2].1, 1.0)
+        } else {
+            let ax = seg_n[i - 1].0 + seg_n[i].0;
+            let ay = seg_n[i - 1].1 + seg_n[i].1;
+            let alen = libm::hypotf(ax, ay);
+            if alen < 0.25 {
+                (seg_n[i].0, seg_n[i].1, 1.0)
+            } else {
+                let ux = ax / alen;
+                let uy = ay / alen;
+                let cos_half = (ux * seg_n[i].0 + uy * seg_n[i].1).max(0.45);
+                (ux, uy, clamp(1.0 / cos_half, 1.0, 1.65))
+            }
+        };
+        let hw = half_w * scale;
+        poly[i] = (pts[i].0 + mx * hw, pts[i].1 + my * hw);
+        poly[2 * n - 1 - i] = (pts[i].0 - mx * hw, pts[i].1 - my * hw);
+    }
+
+    painter.fill_poly(&poly[..(2 * n)], luma, alpha);
 }
 
 /// Snapshots of animated visual parameters passed into render functions.
@@ -86,12 +180,12 @@ pub struct NavRenderParams {
     pub route_pulse_phase: f32,
     /// Explicit stereoscopic eye sign (`+1.0` Left, `-1.0` Right, `0.0` use backend `set_depth`).
     pub eye_sign: f32,
-    /// Whether ego is currently moving (for subtle route flow pulses).
+    /// Whether ego is currently moving (for animated route flow chevrons).
     pub is_moving: bool,
 }
 
-/// Render the `Immersive3D` 3D wireframe city, glowing route, POIs, ego arrow, edge fade,
-/// elevated turn header, and bottom ETA bar.
+/// Render the `Immersive3D` 3D architectural city, seamless glowing route ribbon, turn beacon,
+/// POIs, ego arrow, edge fade, elevated turn header, and bottom ETA bar.
 pub fn render_immersive_3d<B: RenderBackend>(
     painter: &mut StereoPainter<'_, B>,
     summary: &NavSummary,
@@ -110,11 +204,11 @@ pub fn render_immersive_3d<B: RenderBackend>(
 
     // Gentle pull-back zoom & depth recession during 3D -> Lite morph.
     let world_scale = lerp(1.0, 0.94, m);
-    let world_layer = VisualProps::scaled_around(VIEWPORT_CX, 126.0, world_scale)
-        .with_opacity(imm_alpha);
+    let world_layer =
+        VisualProps::scaled_around(VIEWPORT_CX, 126.0, world_scale).with_opacity(imm_alpha);
 
     painter.with_layer(world_layer, |p| {
-        // 1. Whisper-faint perspective road corridor curb rails grounding the street plane.
+        // 1. Pair of crisp continuous vanishing-point street curb rails (only 2 stroke_line calls).
         draw_road_corridor_guides(
             p,
             &cam,
@@ -124,7 +218,7 @@ pub fn render_immersive_3d<B: RenderBackend>(
             imm_alpha,
         );
 
-        // 2. True 3D Extruded Perspective Wireframe City (back-to-front painter's order).
+        // 2. True 3D Extruded Perspective City with 4-tier GC265 architectural LOD (back-to-front).
         draw_3d_buildings(
             p,
             &cam,
@@ -135,7 +229,7 @@ pub fn render_immersive_3d<B: RenderBackend>(
             imm_alpha,
         );
 
-        // 3. Glowing Route Ribbon rendered crisply above ground & translucent city footprints.
+        // 3. Seamless Depth-Sorted Glowing Route Ribbon + 3 Forward-Gliding Chevron Arrowheads.
         draw_glowing_route(
             p,
             &cam,
@@ -148,7 +242,19 @@ pub fn render_immersive_3d<B: RenderBackend>(
             imm_alpha,
         );
 
-        // 4. Floating POI Diamond Markers + Chinese Labels.
+        // 4. Upcoming Intersection Turn Beacon (subtle vertical light pillar + hovering chevron).
+        draw_turn_beacon(
+            p,
+            &cam,
+            summary,
+            frame,
+            params.ego_dz_m,
+            params.ego_yaw_rad,
+            use_backend_depth,
+            imm_alpha,
+        );
+
+        // 5. Floating POI Diamond Markers + Chinese Labels (collision-culled, nearest-first).
         draw_pois(
             p,
             &cam,
@@ -159,11 +265,11 @@ pub fn render_immersive_3d<B: RenderBackend>(
             imm_alpha,
         );
 
-        // 5. Crisp Bottom Ego Delta Arrow.
+        // 6. Crisp Bottom Ego Delta Arrow with soft translucent halo.
         draw_ego_arrow(p, frame, params.ego_yaw_rad, use_backend_depth, imm_alpha);
     });
 
-    // 6. Soft horizon & border waveguide fade BEFORE crisp foreground HUD typography!
+    // 7. Soft horizon & border waveguide fade BEFORE crisp foreground HUD typography!
     // Exact (30.0, 30.0, 64.0, 24.0) in settled Immersive3D (`imm_alpha == 1.0`) so distant
     // 3D building silhouettes melt smoothly into open sky well below the top turn header.
     if imm_alpha > 0.04 {
@@ -175,7 +281,7 @@ pub fn render_immersive_3d<B: RenderBackend>(
         );
     }
 
-    // 7. Top Focal Turn Guidance on `depth::ELEVATED` (glides subtly up during 3D -> Lite morph).
+    // 8. Top Focal Turn Guidance on `depth::ELEVATED` (glides subtly up during 3D -> Lite morph).
     let header_dy = -14.0 * smoothstep(0.0, 0.75, m);
     let header_props = VisualProps::IDENTITY
         .with_depth(depth::ELEVATED)
@@ -185,7 +291,7 @@ pub fn render_immersive_3d<B: RenderBackend>(
         draw_top_focal_turn_header(p, summary);
     });
 
-    // 8. Bottom ETA line on `depth::SURFACE` (`"18:50 到达 · 1.4公里 · 3分钟"`).
+    // 9. Bottom ETA line on `depth::SURFACE` (`"18:50 到达 · 1.4公里 · 3分钟"`).
     let eta_props = VisualProps::IDENTITY
         .with_depth(depth::SURFACE)
         .with_opacity(imm_alpha);
@@ -203,7 +309,7 @@ pub fn render_immersive_3d<B: RenderBackend>(
     });
 }
 
-/// Render subtle receding sidewalk curb ticks/lines along the central street corridor.
+/// Render a pair of crisp continuous vanishing-point street curb rails (`2 × stroke_line` = 108w).
 fn draw_road_corridor_guides<B: RenderBackend>(
     painter: &mut StereoPainter<'_, B>,
     cam: &Camera3D,
@@ -213,35 +319,71 @@ fn draw_road_corridor_guides<B: RenderBackend>(
     depth_scale: f32,
 ) {
     let curb_x = 5.4f32;
-    let z_steps = [0.0f32, 12.0, 26.0, 44.0, 68.0];
     for &side in &[-curb_x, curb_x] {
-        for w in z_steps.windows(2) {
-            let p0_xz = transform_ego_xz(side, w[0], ego_dz_m, ego_yaw_rad);
-            let p1_xz = transform_ego_xz(side, w[1], ego_dz_m, ego_yaw_rad);
-            if let Some((s0, s1)) =
-                cam.project_segment_world((p0_xz.0, 0.0, p0_xz.1), (p1_xz.0, 0.0, p1_xz.1))
-            {
-                let z_mid = 0.5 * (s0.z_cam + s1.z_cam);
-                let fog = cam.fog_attenuation(z_mid);
-                if fog <= 0.02 {
-                    continue;
-                }
-                let alpha = luma::scale_alpha(58, fog);
-                let d_px = if use_backend_depth {
-                    cam.stereo_depth_px(z_mid) * depth_scale
-                } else {
-                    0.0
-                };
-                painter.with_abs_depth(d_px, |p| {
-                    p.stroke_line(s0.sx, s0.sy, s1.sx, s1.sy, 1.0, false, luma::SUBTLE, alpha);
-                });
-            }
+        let p0_xz = transform_ego_xz(side, 0.0, ego_dz_m, ego_yaw_rad);
+        let p1_xz = transform_ego_xz(side, 72.0, ego_dz_m, ego_yaw_rad);
+        let Some((s0, s1)) =
+            cam.project_segment_world((p0_xz.0, 0.0, p0_xz.1), (p1_xz.0, 0.0, p1_xz.1))
+        else {
+            continue;
+        };
+        let Some(((ax, ay, az), (bx, by, bz))) = clip_segment_bottom_y(
+            s0.sx,
+            s0.sy,
+            s0.z_cam,
+            s1.sx,
+            s1.sy,
+            s1.z_cam,
+            ROUTE_MAX_SCREEN_Y,
+        ) else {
+            continue;
+        };
+        let z_mid = 0.5 * (az + bz);
+        let fog = cam.fog_attenuation(z_mid);
+        if fog <= 0.02 {
+            continue;
         }
+        let alpha = luma::scale_alpha(62, fog);
+        let d_px = if use_backend_depth {
+            cam.stereo_depth_px(z_mid) * depth_scale
+        } else {
+            0.0
+        };
+        painter.with_abs_depth(d_px, |p| {
+            p.stroke_line(ax, ay, bx, by, 1.0, false, luma::SUBTLE, alpha);
+        });
     }
 }
 
-/// Render extruded 3D buildings in strict back-to-front painter's order with shaded translucent
-/// faces, crisp wireframe edges, binocular depth stratification, and smooth distance fog.
+/// Exhaustive visible vertical wall topology of a convex 3D box viewed from outside.
+#[derive(Clone, Copy)]
+enum VisibleWalls {
+    None,
+    /// Single visible wall `a` spanning corners `(a, (a+1)&3)`.
+    One(usize),
+    /// Two adjacent visible walls `a` and `b = (a+1)&3`, sharing front corner `b`
+    /// along cyclic corner chain `(a, b, (b+1)&3)`.
+    Two(usize, usize),
+}
+
+#[inline]
+fn classify_visible_walls(wall_visible: &[bool; 4]) -> VisibleWalls {
+    for a in 0..4 {
+        let b = (a + 1) & 3;
+        if wall_visible[a] && wall_visible[b] {
+            return VisibleWalls::Two(a, b);
+        }
+    }
+    for (a, &vis) in wall_visible.iter().enumerate() {
+        if vis {
+            return VisibleWalls::One(a);
+        }
+    }
+    VisibleWalls::None
+}
+
+/// Render extruded 3D buildings in strict back-to-front painter's order, capped to the nearest
+/// `MAX_RENDERED_BUILDINGS` in frustum with 4-tier architectural LOD (zero `round_caps=true`).
 fn draw_3d_buildings<B: RenderBackend>(
     painter: &mut StereoPainter<'_, B>,
     cam: &Camera3D,
@@ -277,9 +419,15 @@ fn draw_3d_buildings<B: RenderBackend>(
         return;
     }
 
+    // Sort strictly back-to-front (largest `center_z_cam` first), then keep the nearest
+    // `MAX_RENDERED_BUILDINGS` slice — preserving exact back-to-front painter order!
     sort_boxes_back_to_front(&mut boxes[..count]);
+    let start = count.saturating_sub(MAX_RENDERED_BUILDINGS);
+    let visible = &boxes[start..count];
+    let vis_len = visible.len();
 
-    for pb in &boxes[..count] {
+    for (idx, pb) in visible.iter().enumerate() {
+        let rank_from_front = (vis_len - 1) - idx;
         let fog = pb.fog_01;
         let d_px = if use_backend_depth {
             pb.stereo_depth_px * depth_scale
@@ -287,119 +435,157 @@ fn draw_3d_buildings<B: RenderBackend>(
             0.0
         };
         let c = &pb.corners;
+        let walls = classify_visible_walls(&pb.wall_visible);
+        let edge_w_scale = clamp(32.0 / pb.center_z_cam.max(12.0), 0.72, 1.25);
 
         painter.with_abs_depth(d_px, |p| {
-            // --- Pass A: Soft low-luma shaded front/side walls ---
-            for i in 0..4 {
-                if !pb.wall_visible[i] {
-                    continue;
+            // --- Tier 3: Distant atmospheric skyline (`z > 55m` or rank >= 6) ---
+            // Single 6-vertex extruded prism silhouette (60w, atmospheric perspective!).
+            if pb.center_z_cam > 55.0 || rank_from_front >= 6 {
+                let sil_alpha = luma::scale_alpha(92, fog);
+                match walls {
+                    VisibleWalls::Two(a, b) => {
+                        let d = (b + 1) & 3;
+                        if pb.roof_visible {
+                            let back = (d + 1) & 3;
+                            let hull = [c[a], c[b], c[d], c[d + 4], c[back + 4], c[a + 4]];
+                            p.fill_poly(&hull, 40, sil_alpha);
+                        } else {
+                            let body = [c[a], c[b], c[d], c[d + 4], c[b + 4], c[a + 4]];
+                            p.fill_poly(&body, 36, sil_alpha);
+                        }
+                    }
+                    VisibleWalls::One(a) => {
+                        let b = (a + 1) & 3;
+                        if pb.roof_visible {
+                            let c2 = (b + 1) & 3;
+                            let c3 = (c2 + 1) & 3;
+                            let hull = [c[a], c[b], c[b + 4], c[c2 + 4], c[c3 + 4], c[a + 4]];
+                            p.fill_poly(&hull, 40, sil_alpha);
+                        } else {
+                            let quad = [c[a], c[b], c[b + 4], c[a + 4]];
+                            p.fill_poly(&quad, 36, sil_alpha);
+                        }
+                    }
+                    VisibleWalls::None => {
+                        if pb.roof_visible {
+                            let roof = [c[4], c[5], c[6], c[7]];
+                            p.fill_poly(&roof, 44, sil_alpha);
+                        }
+                    }
                 }
-                let j = (i + 1) & 3;
-                let quad = [c[i], c[j], c[j + 4], c[i + 4]];
-                let shade = pb.wall_shade[i];
-                let fill_luma = luma::lerp_luma(24, 46, shade);
-                let fill_alpha = luma::scale_alpha(96, fog * lerp(0.75, 1.0, shade));
-                p.fill_poly(&quad, fill_luma, fill_alpha);
+                return;
             }
 
-            // --- Pass B: Soft luminous roof face ---
-            if pb.roof_visible {
-                let roof = [c[4], c[5], c[6], c[7]];
-                let roof_alpha = luma::scale_alpha(112, fog);
-                p.fill_poly(&roof, 54, roof_alpha);
-            }
+            // --- Tier 0: Hero foreground pair (`rank < 2 && z <= 46m`) ---
+            // Individually shaded walls + luminous roof + crisp front roof rim + vertical front corner.
+            let is_hero = rank_from_front < 2 && pb.center_z_cam <= 46.0;
+            // --- Tier 1: Crisp mid street canyon pair (`rank < 4 && z <= 55m`) ---
+            // Unified extruded body + luminous roof + crisp front roof rim.
+            let has_roof_rim = is_hero || (rank_from_front < 4 && pb.center_z_cam <= 55.0);
 
-            // --- Pass C: Crisp wireframe edges (fading smoothly into distance fog) ---
-            let edge_w_scale = clamp(32.0 / pb.center_z_cam.max(12.0), 0.72, 1.25);
-
-            // Track which vertical pillars belong to at least one visible wall.
-            let mut pillar_visible = [false; 4];
-            let mut pillar_shade = [0.0f32; 4];
-
-            for i in 0..4 {
-                if !pb.wall_visible[i] {
-                    continue;
-                }
-                let j = (i + 1) & 3;
-                pillar_visible[i] = true;
-                pillar_visible[j] = true;
-                if pb.wall_shade[i] > pillar_shade[i] {
-                    pillar_shade[i] = pb.wall_shade[i];
-                }
-                if pb.wall_shade[i] > pillar_shade[j] {
-                    pillar_shade[j] = pb.wall_shade[i];
-                }
-
-                // Visible ground base edge (softer grounding wireframe)
-                let base_alpha = luma::scale_alpha(150, fog);
-                p.stroke_line(
-                    c[i].0,
-                    c[i].1,
-                    c[j].0,
-                    c[j].1,
-                    0.95 * edge_w_scale,
-                    false,
-                    luma::DIM,
-                    base_alpha,
-                );
-            }
-
-            // Visible vertical corner pillars
-            for i in 0..4 {
-                if !pillar_visible[i] {
-                    continue;
-                }
-                let v_luma = luma::lerp_luma(luma::DIM, luma::TEXT, pillar_shade[i]);
-                let v_alpha = luma::scale_alpha(200, fog);
-                p.stroke_line(
-                    c[i].0,
-                    c[i].1,
-                    c[i + 4].0,
-                    c[i + 4].1,
-                    1.05 * edge_w_scale,
-                    false,
-                    v_luma,
-                    v_alpha,
-                );
-            }
-
-            // Crisp roof perimeter (highest contrast architectural outline)
-            if pb.roof_visible {
-                let roof_pts = [c[4], c[5], c[6], c[7]];
-                let roof_edge_alpha = luma::scale_alpha(232, fog);
-                p.stroke_polyline(
-                    &roof_pts,
-                    1.20 * edge_w_scale,
-                    true,
-                    luma::TEXT,
-                    roof_edge_alpha,
-                );
-            } else {
-                // Draw top edges of visible walls if camera is below roof height
+            if is_hero {
                 for i in 0..4 {
                     if !pb.wall_visible[i] {
                         continue;
                     }
                     let j = (i + 1) & 3;
-                    let top_alpha = luma::scale_alpha(220, fog);
-                    p.stroke_line(
-                        c[i + 4].0,
-                        c[i + 4].1,
-                        c[j + 4].0,
-                        c[j + 4].1,
-                        1.15 * edge_w_scale,
-                        false,
-                        luma::TEXT,
-                        top_alpha,
-                    );
+                    let quad = [c[i], c[j], c[j + 4], c[i + 4]];
+                    let shade = pb.wall_shade[i];
+                    let fill_luma = luma::lerp_luma(24, 50, shade);
+                    let fill_alpha = luma::scale_alpha(100, fog * lerp(0.75, 1.0, shade));
+                    p.fill_poly(&quad, fill_luma, fill_alpha);
+                }
+            } else {
+                // Tier 1 & Tier 2: unified translucent wall prism body (1 fill_poly instead of 2).
+                match walls {
+                    VisibleWalls::Two(a, b) => {
+                        let d = (b + 1) & 3;
+                        let body = [c[a], c[b], c[d], c[d + 4], c[b + 4], c[a + 4]];
+                        let avg_shade = 0.5 * (pb.wall_shade[a] + pb.wall_shade[b]);
+                        let fill_luma = luma::lerp_luma(26, 44, avg_shade);
+                        let fill_alpha = luma::scale_alpha(94, fog);
+                        p.fill_poly(&body, fill_luma, fill_alpha);
+                    }
+                    VisibleWalls::One(a) => {
+                        let b = (a + 1) & 3;
+                        let quad = [c[a], c[b], c[b + 4], c[a + 4]];
+                        let shade = pb.wall_shade[a];
+                        let fill_luma = luma::lerp_luma(26, 46, shade);
+                        let fill_alpha = luma::scale_alpha(96, fog);
+                        p.fill_poly(&quad, fill_luma, fill_alpha);
+                    }
+                    VisibleWalls::None => {}
+                }
+            }
+
+            // Luminous roof cap face
+            if pb.roof_visible {
+                let roof = [c[4], c[5], c[6], c[7]];
+                let roof_luma = if is_hero { 58 } else { 54 };
+                let roof_alpha = luma::scale_alpha(116, fog);
+                p.fill_poly(&roof, roof_luma, roof_alpha);
+            }
+
+            // Crisp architectural front roof rim highlight (flat mitered strip, zero round caps!)
+            if has_roof_rim {
+                let rim_alpha = luma::scale_alpha(if is_hero { 236 } else { 222 }, fog);
+                let rim_half_w = 0.65 * edge_w_scale;
+                match walls {
+                    VisibleWalls::Two(a, b) => {
+                        let d = (b + 1) & 3;
+                        let rim_pts = [c[a + 4], c[b + 4], c[d + 4]];
+                        fill_mitered_strip_const_w(p, &rim_pts, rim_half_w, luma::TEXT, rim_alpha);
+
+                        // Hero foreground buildings get 1 crisp vertical front-corner highlight!
+                        if is_hero {
+                            let corner_alpha = luma::scale_alpha(202, fog);
+                            p.stroke_line(
+                                c[b].0,
+                                c[b].1,
+                                c[b + 4].0,
+                                c[b + 4].1,
+                                1.1 * edge_w_scale,
+                                false,
+                                luma::TEXT,
+                                corner_alpha,
+                            );
+                        }
+                    }
+                    VisibleWalls::One(a) => {
+                        let b = (a + 1) & 3;
+                        p.stroke_line(
+                            c[a + 4].0,
+                            c[a + 4].1,
+                            c[b + 4].0,
+                            c[b + 4].1,
+                            1.25 * edge_w_scale,
+                            false,
+                            luma::TEXT,
+                            rim_alpha,
+                        );
+                    }
+                    VisibleWalls::None => {}
                 }
             }
         });
     }
 }
 
-/// Render the multi-pass **Glowing Route Ribbon** (wide dim atmospheric glow + bright crisp core)
-/// subdivided smoothly for accurate perspective tapering and depth progression.
+/// Projected screen-space route centerline vertex.
+#[derive(Clone, Copy)]
+struct RouteVert {
+    sx: f32,
+    sy: f32,
+    z_cam: f32,
+    cum_len_px: f32,
+}
+
+/// Render the **Seamless Glowing Route Ribbon** using 3 depth-sorted mitered `fill_poly` strips
+/// (outer soft translucent green highway ribbon + crisp narrow glowing core spine) plus 3
+/// forward-gliding chevron arrowheads (`fill_poly` triangles, animated ONLY when `is_moving`).
+///
+/// Zero `stroke_line(..., round_caps=true)` calls, zero beaded joint dots, `< 700` GC265 words!
 #[allow(clippy::too_many_arguments)]
 fn draw_glowing_route<B: RenderBackend>(
     painter: &mut StereoPainter<'_, B>,
@@ -416,9 +602,9 @@ fn draw_glowing_route<B: RenderBackend>(
         return;
     }
 
-    // Subdivide route polyline into <= ROUTE_SUBDIV_STEP_M spans in ego-interpolated world space.
-    let mut world_pts = [(0.0f32, 0.0f32); MAX_SUBDIV_ROUTE];
-
+    // 1. Transform raw route vertices into ego world space, subdividing only very long straight
+    // spans (`> ROUTE_SUBDIV_SPAN_M`) so depth bucketing has smooth breakpoints.
+    let mut world_pts = [(0.0f32, 0.0f32); MAX_RAW_ROUTE_PTS];
     let first = frame.route[0];
     world_pts[0] = transform_ego_xz(
         (first.x_dm as f32) * 0.1,
@@ -426,7 +612,7 @@ fn draw_glowing_route<B: RenderBackend>(
         ego_dz_m,
         ego_yaw_rad,
     );
-    let mut pt_count = 1usize;
+    let mut w_count = 1usize;
 
     for w in frame.route.windows(2) {
         let a = transform_ego_xz(
@@ -442,101 +628,449 @@ fn draw_glowing_route<B: RenderBackend>(
             ego_yaw_rad,
         );
         let seg_len = libm::hypotf(b.0 - a.0, b.1 - a.1);
-        let divs = clamp(libm::ceilf(seg_len / ROUTE_SUBDIV_STEP_M), 1.0, 6.0) as usize;
+        let divs = if seg_len > ROUTE_SUBDIV_SPAN_M {
+            clamp(libm::ceilf(seg_len / ROUTE_SUBDIV_SPAN_M), 2.0, 3.0) as usize
+        } else {
+            1
+        };
         for step in 1..=divs {
-            if pt_count >= MAX_SUBDIV_ROUTE {
+            if w_count >= MAX_RAW_ROUTE_PTS {
                 break;
             }
             let t = (step as f32) / (divs as f32);
-            world_pts[pt_count] = (lerp(a.0, b.0, t), lerp(a.1, b.1, t));
-            pt_count += 1;
+            world_pts[w_count] = (lerp(a.0, b.0, t), lerp(a.1, b.1, t));
+            w_count += 1;
         }
-        if pt_count >= MAX_SUBDIV_ROUTE {
+        if w_count >= MAX_RAW_ROUTE_PTS {
             break;
         }
     }
 
-    if pt_count < 2 {
+    if w_count < 2 {
         return;
     }
 
-    // Draw far-to-near so near segments naturally layer atop distant turn segments.
-    // Pass 1: Wide dim outer glow ribbon.
-    for idx in (0..(pt_count - 1)).rev() {
+    // 2. Project route centerline once, clipping against near plane & bottom ETA cutoff.
+    let mut proj = [RouteVert {
+        sx: 0.0,
+        sy: 0.0,
+        z_cam: 0.0,
+        cum_len_px: 0.0,
+    }; MAX_RAW_ROUTE_PTS];
+    let mut p_count = 0usize;
+
+    for idx in 0..(w_count - 1) {
         let p0 = world_pts[idx];
         let p1 = world_pts[idx + 1];
-        if let Some((s0, s1)) = cam.project_segment_world((p0.0, 0.05, p0.1), (p1.0, 0.05, p1.1)) {
-            let Some((ax, ay, bx, by)) =
-                clip_segment_bottom_y(s0.sx, s0.sy, s1.sx, s1.sy, ROUTE_MAX_SCREEN_Y)
-            else {
-                continue;
+        let Some((s0, s1)) =
+            cam.project_segment_world((p0.0, 0.06, p0.1), (p1.0, 0.06, p1.1))
+        else {
+            continue;
+        };
+        let Some(((ax, ay, az), (bx, by, bz))) = clip_segment_bottom_y(
+            s0.sx,
+            s0.sy,
+            s0.z_cam,
+            s1.sx,
+            s1.sy,
+            s1.z_cam,
+            ROUTE_MAX_SCREEN_Y,
+        ) else {
+            continue;
+        };
+        if cam.fog_attenuation(az) <= 0.01 && cam.fog_attenuation(bz) <= 0.01 {
+            continue;
+        }
+        if p_count == 0 {
+            proj[0] = RouteVert {
+                sx: ax,
+                sy: ay,
+                z_cam: az,
+                cum_len_px: 0.0,
             };
-            let z_mid = 0.5 * (s0.z_cam + s1.z_cam);
-            let fog = cam.fog_attenuation(z_mid);
-            if fog <= 0.02 {
-                continue;
+            p_count = 1;
+        } else {
+            let prev = proj[p_count - 1];
+            if libm::hypotf(ax - prev.sx, ay - prev.sy) > 2.5 && p_count < MAX_RAW_ROUTE_PTS {
+                proj[p_count] = RouteVert {
+                    sx: ax,
+                    sy: ay,
+                    z_cam: az,
+                    cum_len_px: 0.0,
+                };
+                p_count += 1;
             }
-            let persp = clamp(30.0 / z_mid.max(10.0), 0.38, 1.35);
-            let glow_w = 10.5 * persp;
-            let glow_alpha = luma::scale_alpha(92, fog);
-            let d_px = if use_backend_depth {
-                cam.stereo_depth_px(z_mid) * depth_scale
-            } else {
-                0.0
-            };
-            painter.with_abs_depth(d_px, |p| {
-                p.stroke_line(ax, ay, bx, by, glow_w, true, luma::SUBTLE, glow_alpha);
-            });
+        }
+        if p_count < MAX_RAW_ROUTE_PTS {
+            let prev = proj[p_count - 1];
+            let is_last_raw = idx + 2 == w_count;
+            if is_last_raw || libm::hypotf(bx - prev.sx, by - prev.sy) >= 3.0 {
+                proj[p_count] = RouteVert {
+                    sx: bx,
+                    sy: by,
+                    z_cam: bz,
+                    cum_len_px: 0.0,
+                };
+                p_count += 1;
+            }
         }
     }
 
-    // Pass 2: Bright razor-sharp route core + gentle directional flow shimmer.
-    let seg_total = (pt_count - 1) as f32;
-    for idx in (0..(pt_count - 1)).rev() {
-        let p0 = world_pts[idx];
-        let p1 = world_pts[idx + 1];
-        if let Some((s0, s1)) = cam.project_segment_world((p0.0, 0.08, p0.1), (p1.0, 0.08, p1.1)) {
-            let Some((ax, ay, bx, by)) =
-                clip_segment_bottom_y(s0.sx, s0.sy, s1.sx, s1.sy, ROUTE_MAX_SCREEN_Y)
-            else {
-                continue;
+    if p_count < 2 {
+        return;
+    }
+
+    // 3. Screen-space decimate to `<= MAX_DECIMATED_ROUTE_VERTS` (`<= 12` segments),
+    // preserving turn corners and depth breakpoints while collapsing redundant collinear points.
+    while p_count > MAX_DECIMATED_ROUTE_VERTS {
+        let mut drop_idx = 1usize;
+        let mut min_imp = f32::MAX;
+        for i in 1..(p_count - 1) {
+            let perp = point_to_chord_dist(
+                (proj[i].sx, proj[i].sy),
+                (proj[i - 1].sx, proj[i - 1].sy),
+                (proj[i + 1].sx, proj[i + 1].sy),
+            );
+            let z_span = libm::fabsf(proj[i + 1].z_cam - proj[i - 1].z_cam);
+            let imp = perp + 0.06 * z_span;
+            if imp < min_imp {
+                min_imp = imp;
+                drop_idx = i;
+            }
+        }
+        for k in drop_idx..(p_count - 1) {
+            proj[k] = proj[k + 1];
+        }
+        p_count -= 1;
+    }
+
+    // Compute cumulative projected screen arc length for uniform chevron placement.
+    proj[0].cum_len_px = 0.0;
+    for i in 1..p_count {
+        let seg_px = libm::hypotf(proj[i].sx - proj[i - 1].sx, proj[i].sy - proj[i - 1].sy);
+        proj[i].cum_len_px = proj[i - 1].cum_len_px + seg_px;
+    }
+    let total_px = proj[p_count - 1].cum_len_px;
+    if total_px < 1.5 {
+        return;
+    }
+
+    // 4. Precompute continuous mitered outer & core ribbon edges across the full centerline
+    // so adjacent depth strips share exact boundary vertices with zero gaps or corner seams!
+    let segs = p_count - 1;
+    let mut seg_n = [(0.0f32, -1.0f32); MAX_DECIMATED_ROUTE_VERTS];
+    let mut last_n = (0.0f32, -1.0f32);
+    for k in 0..segs {
+        let dx = proj[k + 1].sx - proj[k].sx;
+        let dy = proj[k + 1].sy - proj[k].sy;
+        let len = libm::hypotf(dx, dy);
+        if len > 1e-3 {
+            let nrm = (-dy / len, dx / len);
+            seg_n[k] = nrm;
+            last_n = nrm;
+        } else {
+            seg_n[k] = last_n;
+        }
+    }
+
+    let mut outer_l = [(0.0f32, 0.0f32); MAX_DECIMATED_ROUTE_VERTS];
+    let mut outer_r = [(0.0f32, 0.0f32); MAX_DECIMATED_ROUTE_VERTS];
+    let mut core_l = [(0.0f32, 0.0f32); MAX_DECIMATED_ROUTE_VERTS];
+    let mut core_r = [(0.0f32, 0.0f32); MAX_DECIMATED_ROUTE_VERTS];
+
+    for i in 0..p_count {
+        let (mx, my, m_scale) = if i == 0 {
+            (seg_n[0].0, seg_n[0].1, 1.0)
+        } else if i == p_count - 1 {
+            (seg_n[segs - 1].0, seg_n[segs - 1].1, 1.0)
+        } else {
+            let ax = seg_n[i - 1].0 + seg_n[i].0;
+            let ay = seg_n[i - 1].1 + seg_n[i].1;
+            let alen = libm::hypotf(ax, ay);
+            if alen < 0.25 {
+                (seg_n[i].0, seg_n[i].1, 1.0)
+            } else {
+                let ux = ax / alen;
+                let uy = ay / alen;
+                let cos_half = (ux * seg_n[i].0 + uy * seg_n[i].1).max(0.45);
+                (ux, uy, clamp(1.0 / cos_half, 1.0, 1.65))
+            }
+        };
+
+        let persp = clamp(30.0 / proj[i].z_cam.max(10.0), 0.36, 1.38);
+        let hw_outer = 6.2 * persp * m_scale;
+        let hw_core = 1.65 * persp * m_scale;
+
+        let cx = proj[i].sx;
+        let cy = proj[i].sy;
+        outer_l[i] = (cx + mx * hw_outer, cy + my * hw_outer);
+        outer_r[i] = (cx - mx * hw_outer, cy - my * hw_outer);
+        core_l[i] = (cx + mx * hw_core, cy + my * hw_core);
+        core_r[i] = (cx - mx * hw_core, cy - my * hw_core);
+    }
+
+    let outer_strips = segs.clamp(1, MAX_ROUTE_OUTER_STRIPS);
+    let core_strips = segs.clamp(1, MAX_ROUTE_CORE_STRIPS);
+    let mut strip_poly = [(0.0f32, 0.0f32); MAX_DECIMATED_ROUTE_VERTS * 2];
+
+    // 5. Pass 1: Outer soft translucent green road ribbon (far-to-near, alpha 85 -> 32 with depth).
+    for s in (0..outer_strips).rev() {
+        let v0 = (s * segs) / outer_strips;
+        let v1 = ((s + 1) * segs) / outer_strips;
+        let k_pts = v1 - v0 + 1;
+        if k_pts < 2 {
+            continue;
+        }
+        let z_mid = 0.5 * (proj[v0].z_cam + proj[v1].z_cam);
+        let fog = cam.fog_attenuation(z_mid);
+        if fog <= 0.02 {
+            continue;
+        }
+        let dist_t = clamp01((z_mid - 22.0) / (FOG_END_M - 22.0));
+        let base_alpha = clamp(libm::roundf(lerp(85.0, 32.0, dist_t)), 24.0, 90.0) as u8;
+        let outer_alpha = luma::scale_alpha(base_alpha, fog);
+        let d_px = if use_backend_depth {
+            cam.stereo_depth_px(z_mid) * depth_scale
+        } else {
+            0.0
+        };
+
+        for j in 0..k_pts {
+            strip_poly[j] = outer_l[v0 + j];
+            strip_poly[2 * k_pts - 1 - j] = outer_r[v0 + j];
+        }
+        painter.with_abs_depth(d_px, |p| {
+            p.fill_poly(&strip_poly[..(2 * k_pts)], luma::DIM, outer_alpha);
+        });
+    }
+
+    // 6. Pass 2: Crisp narrow glowing core spine (far-to-near, 2 seamless depth-graded strips).
+    for s in (0..core_strips).rev() {
+        let v0 = (s * segs) / core_strips;
+        let v1 = ((s + 1) * segs) / core_strips;
+        let k_pts = v1 - v0 + 1;
+        if k_pts < 2 {
+            continue;
+        }
+        let z_mid = 0.5 * (proj[v0].z_cam + proj[v1].z_cam);
+        let fog = cam.fog_attenuation(z_mid);
+        if fog <= 0.02 {
+            continue;
+        }
+        let core_alpha = luma::scale_alpha(244, fog);
+        let d_px = if use_backend_depth {
+            cam.stereo_depth_px(z_mid) * depth_scale
+        } else {
+            0.0
+        };
+
+        for j in 0..k_pts {
+            strip_poly[j] = core_l[v0 + j];
+            strip_poly[2 * k_pts - 1 - j] = core_r[v0 + j];
+        }
+        painter.with_abs_depth(d_px, |p| {
+            p.fill_poly(&strip_poly[..(2 * k_pts)], luma::BRIGHT, core_alpha);
+        });
+    }
+
+    // 7. Pass 3: 3 forward-gliding chevron arrowheads (`fill_poly` 3-vertex triangles, ~156w total).
+    // Animated smoothly along the highway ribbon ONLY when `is_moving`; static anchors when parked.
+    if total_px >= 18.0 {
+        for k in 0..3 {
+            let u = if is_moving {
+                let raw = (pulse_phase + (k as f32) / 3.0) % 1.0;
+                let wrapped = if raw < 0.0 { raw + 1.0 } else { raw };
+                lerp(0.10, 0.88, wrapped)
+            } else {
+                0.22 + (k as f32) * 0.28
             };
-            let z_mid = 0.5 * (s0.z_cam + s1.z_cam);
-            let fog = cam.fog_attenuation(z_mid);
-            if fog <= 0.02 {
+            let target_dist = u * total_px;
+
+            // Locate segment containing `target_dist`.
+            let mut seg_i = 0usize;
+            while seg_i + 1 < segs && proj[seg_i + 1].cum_len_px < target_dist {
+                seg_i += 1;
+            }
+            let d0 = proj[seg_i].cum_len_px;
+            let d1 = proj[seg_i + 1].cum_len_px;
+            let span = (d1 - d0).max(1e-3);
+            let frac = clamp01((target_dist - d0) / span);
+
+            let px = lerp(proj[seg_i].sx, proj[seg_i + 1].sx, frac);
+            let py = lerp(proj[seg_i].sy, proj[seg_i + 1].sy, frac);
+            let z_cam = lerp(proj[seg_i].z_cam, proj[seg_i + 1].z_cam, frac);
+
+            let dx = proj[seg_i + 1].sx - proj[seg_i].sx;
+            let dy = proj[seg_i + 1].sy - proj[seg_i].sy;
+            let seg_len = libm::hypotf(dx, dy);
+            if seg_len <= 1e-3 {
                 continue;
             }
-            let persp = clamp(30.0 / z_mid.max(10.0), 0.38, 1.35);
-            let core_w = 3.8 * persp;
-            let mid_w = 6.2 * persp;
+            let tx = dx / seg_len;
+            let ty = dy / seg_len;
+            let rx = -ty;
+            let ry = tx;
 
-            // Optional subtle traveling energy highlight gliding forward along the route
-            let pulse_boost = if is_moving {
-                let frac = (idx as f32) / seg_total.max(1.0);
-                let wave = 0.5 + 0.5 * libm::cosf((frac * 2.5 - pulse_phase) * 2.0 * PI);
-                wave * 0.14
+            let fog = cam.fog_attenuation(z_cam);
+            let end_fade = if is_moving {
+                smoothstep(0.08, 0.20, u) * (1.0 - smoothstep(0.76, 0.90, u))
             } else {
-                0.0
+                1.0
             };
-            let core_luma = luma::lerp_luma(220, luma::BRIGHT, 0.65 + pulse_boost * 2.5);
-            let mid_alpha = luma::scale_alpha(132, fog);
-            let core_alpha = luma::scale_alpha(248, fog);
+            let chev_alpha = luma::scale_alpha(252, fog * end_fade);
+            if chev_alpha <= 8 {
+                continue;
+            }
+
+            let sz = clamp(5.8 * (30.0 / z_cam.max(10.0)), 2.8, 7.2);
+            let tip = (px + tx * sz * 1.05, py + ty * sz * 1.05);
+            let wing_l = (
+                px - tx * sz * 0.60 - rx * sz * 0.85,
+                py - ty * sz * 0.60 - ry * sz * 0.85,
+            );
+            let wing_r = (
+                px - tx * sz * 0.60 + rx * sz * 0.85,
+                py - ty * sz * 0.60 + ry * sz * 0.85,
+            );
 
             let d_px = if use_backend_depth {
-                cam.stereo_depth_px(z_mid) * depth_scale
+                clamp(cam.stereo_depth_px(z_cam) + 0.15, 0.0, 3.6) * depth_scale
             } else {
                 0.0
             };
             painter.with_abs_depth(d_px, |p| {
-                p.stroke_line(ax, ay, bx, by, mid_w, true, luma::DIM, mid_alpha);
-                p.stroke_line(ax, ay, bx, by, core_w, true, core_luma, core_alpha);
+                p.fill_poly(&[tip, wing_r, wing_l], luma::BRIGHT, chev_alpha);
             });
         }
     }
 }
 
-/// Render floating POI diamond markers (`Icon::PoiDiamond`), delicate ground tethers,
-/// and crisp Chinese labels (`全家便利店`, `星巴克`) sorted back-to-front.
+/// Render a subtle glowing intersection turn beacon hovering above the upcoming turn vertex
+/// (1 vertical light pillar `stroke_line` + 1 directional chevron `fill_poly` = 106w total)
+/// with continuous binocular stereo depth (`FAR -> MID`).
+#[allow(clippy::too_many_arguments)]
+fn draw_turn_beacon<B: RenderBackend>(
+    painter: &mut StereoPainter<'_, B>,
+    cam: &Camera3D,
+    summary: &NavSummary,
+    frame: &NavVectorFrame,
+    ego_dz_m: f32,
+    ego_yaw_rad: f32,
+    use_backend_depth: bool,
+    depth_scale: f32,
+) {
+    if summary.maneuver == Maneuver::Straight || frame.route.len() < 3 {
+        return;
+    }
+
+    let n = frame.route.len().min(MAX_ROUTE_POINTS);
+    let mut pts = [(0.0f32, 0.0f32); MAX_ROUTE_POINTS];
+    for (i, rp) in frame.route.iter().take(n).enumerate() {
+        pts[i] = transform_ego_xz(
+            (rp.x_dm as f32) * 0.1,
+            (rp.z_dm as f32) * 0.1,
+            ego_dz_m,
+            ego_yaw_rad,
+        );
+    }
+
+    let span = if n >= 5 { 2 } else { 1 };
+    let mut best_cos = 0.92f32;
+    let mut best_turn: Option<(f32, f32, f32, f32)> = None;
+
+    for i in span..(n - span) {
+        let vin = (pts[i].0 - pts[i - span].0, pts[i].1 - pts[i - span].1);
+        let vout = (pts[i + span].0 - pts[i].0, pts[i + span].1 - pts[i].1);
+        let lin = libm::hypotf(vin.0, vin.1);
+        let lout = libm::hypotf(vout.0, vout.1);
+        if lin < 1.0 || lout < 1.0 {
+            continue;
+        }
+        let cos_ang = (vin.0 * vout.0 + vin.1 * vout.1) / (lin * lout);
+        if cos_ang < best_cos
+            && let Some(ground) = cam.project_world(pts[i].0, 0.0, pts[i].1)
+            && (10.0..=96.0).contains(&ground.z_cam)
+            && (28.0..=(VIEWPORT_W - 28.0)).contains(&ground.sx)
+            && (56.0..=180.0).contains(&ground.sy)
+        {
+            best_cos = cos_ang;
+            best_turn = Some((pts[i].0, pts[i].1, vout.0 / lout, vout.1 / lout));
+        }
+    }
+
+    let Some((tx, tz, ox, oz)) = best_turn else {
+        return;
+    };
+    let Some(base) = cam.project_world(tx, 0.25, tz) else {
+        return;
+    };
+    let Some(top) = cam.project_world(tx, 4.2, tz) else {
+        return;
+    };
+    let Some(chev_c) = cam.project_world(tx, 5.2, tz) else {
+        return;
+    };
+    let fog = cam.fog_attenuation(top.z_cam);
+    if fog <= 0.08 || chev_c.sy < 46.0 || chev_c.sy > 176.0 {
+        return;
+    }
+
+    // Screen-space outgoing turn direction for the hovering arrowhead.
+    let (dx, dy) = if let Some(ahead) = cam.project_world(tx + ox * 2.5, 5.2, tz + oz * 2.5) {
+        let vx = ahead.sx - chev_c.sx;
+        let vy = ahead.sy - chev_c.sy;
+        let vlen = libm::hypotf(vx, vy);
+        if vlen > 0.5 {
+            (vx / vlen, vy / vlen)
+        } else {
+            (1.0, 0.0)
+        }
+    } else {
+        match summary.maneuver {
+            Maneuver::TurnLeft | Maneuver::SlightLeft | Maneuver::Uturn => (-1.0, 0.0),
+            _ => (1.0, 0.0),
+        }
+    };
+    let rx = -dy;
+    let ry = dx;
+
+    let sz = clamp(7.2 * (34.0 / chev_c.z_cam.max(16.0)), 4.0, 8.4);
+    let tip = (chev_c.sx + dx * sz * 1.15, chev_c.sy + dy * sz * 1.15);
+    let back_l = (
+        chev_c.sx - dx * sz * 0.65 - rx * sz * 0.80,
+        chev_c.sy - dy * sz * 0.65 - ry * sz * 0.80,
+    );
+    let back_r = (
+        chev_c.sx - dx * sz * 0.65 + rx * sz * 0.80,
+        chev_c.sy - dy * sz * 0.65 + ry * sz * 0.80,
+    );
+
+    let pillar_alpha = luma::scale_alpha(132, fog);
+    let chev_alpha = luma::scale_alpha(232, fog);
+    let d_px = if use_backend_depth {
+        clamp(cam.stereo_depth_px(top.z_cam) + 0.20, 0.0, 3.6) * depth_scale
+    } else {
+        0.0
+    };
+
+    painter.with_abs_depth(d_px, |p| {
+        p.stroke_line(
+            base.sx,
+            base.sy,
+            top.sx,
+            top.sy,
+            1.2,
+            false,
+            luma::DIM,
+            pillar_alpha,
+        );
+        p.fill_poly(&[tip, back_r, back_l], luma::BRIGHT, chev_alpha);
+    });
+}
+
+/// Render floating POI diamond markers (`Icon::PoiDiamond`), delicate near ground tethers,
+/// and crisp Chinese labels (`全家便利店`, `星巴克`) with nearest-first collision culling,
+/// drawn strictly back-to-front.
 fn draw_pois<B: RenderBackend>(
     painter: &mut StereoPainter<'_, B>,
     cam: &Camera3D,
@@ -555,6 +1089,7 @@ fn draw_pois<B: RenderBackend>(
         base_sy: f32,
         z_cam: f32,
         fog: f32,
+        near_rank: usize,
     }
 
     let mut items = [PoiItem {
@@ -565,6 +1100,7 @@ fn draw_pois<B: RenderBackend>(
         base_sy: 0.0,
         z_cam: 0.0,
         fog: 0.0,
+        near_rank: 0,
     }; MAX_POIS];
     let mut count = 0usize;
 
@@ -585,7 +1121,12 @@ fn draw_pois<B: RenderBackend>(
             continue;
         };
         let fog = cam.fog_attenuation(top.z_cam);
-        if fog <= 0.05 || top.sx < 22.0 || top.sx > VIEWPORT_W - 22.0 || top.sy < 46.0 || top.sy > 192.0 {
+        if fog <= 0.05
+            || top.sx < 22.0
+            || top.sx > VIEWPORT_W - 22.0
+            || top.sy < 46.0
+            || top.sy > 192.0
+        {
             continue;
         }
         items[count] = PoiItem {
@@ -596,22 +1137,46 @@ fn draw_pois<B: RenderBackend>(
             base_sy: base.sy,
             z_cam: top.z_cam,
             fog,
+            near_rank: 0,
         };
         count += 1;
     }
 
-    // Insertion sort back-to-front (largest z_cam first)
+    if count == 0 {
+        return;
+    }
+
+    // Sort nearest-first to prioritize closest POIs and cull colliding farther labels.
     for i in 1..count {
         let key = items[i];
         let mut j = i;
-        while j > 0 && items[j - 1].z_cam < key.z_cam {
+        while j > 0 && items[j - 1].z_cam > key.z_cam {
             items[j] = items[j - 1];
             j -= 1;
         }
         items[j] = key;
     }
 
+    let mut selected = [items[0]; MAX_RENDERED_POIS];
+    let mut sel_count = 0usize;
     for item in &items[..count] {
+        if sel_count >= MAX_RENDERED_POIS {
+            break;
+        }
+        let overlaps = selected[..sel_count].iter().any(|prev| {
+            libm::fabsf(prev.sx - item.sx) < 64.0 && libm::fabsf(prev.sy - item.sy) < 16.0
+        });
+        if overlaps {
+            continue;
+        }
+        let mut accepted = *item;
+        accepted.near_rank = sel_count;
+        selected[sel_count] = accepted;
+        sel_count += 1;
+    }
+
+    // Draw selected POIs back-to-front (reverse of nearest-first order).
+    for item in selected[..sel_count].iter().rev() {
         let poi = &frame.pois[item.idx];
         let diamond_sz = clamp(14.5 * (34.0 / item.z_cam.max(16.0)), 9.5, 15.0);
         let d_px = if use_backend_depth {
@@ -624,26 +1189,40 @@ fn draw_pois<B: RenderBackend>(
         let text_alpha = luma::scale_alpha(235, item.fog);
 
         painter.with_abs_depth(d_px, |p| {
-            // Subtle optical ground tether from diamond down to street footprint
-            p.stroke_line(
-                item.sx,
-                item.sy + diamond_sz * 0.48,
-                item.base_sx,
-                item.base_sy,
-                1.0,
-                false,
-                luma::DIM,
-                tether_alpha,
-            );
-            p.draw_icon(
-                Icon::PoiDiamond,
-                item.sx,
-                item.sy,
-                diamond_sz,
-                0.0,
-                luma::BRIGHT,
-                icon_alpha,
-            );
+            if item.near_rank < 2 {
+                // Near/primary POIs get ground tether (when close) + full `Icon::PoiDiamond`.
+                if item.z_cam <= 45.0 {
+                    p.stroke_line(
+                        item.sx,
+                        item.sy + diamond_sz * 0.48,
+                        item.base_sx,
+                        item.base_sy,
+                        1.0,
+                        false,
+                        luma::DIM,
+                        tether_alpha,
+                    );
+                }
+                p.draw_icon(
+                    Icon::PoiDiamond,
+                    item.sx,
+                    item.sy,
+                    diamond_sz,
+                    0.0,
+                    luma::BRIGHT,
+                    icon_alpha,
+                );
+            } else {
+                // Distant 3rd POI uses a crisp compact 4-vertex diamond (`54w` vs `268w` reticle).
+                let r = diamond_sz * 0.36;
+                let diamond = [
+                    (item.sx, item.sy - r),
+                    (item.sx + r, item.sy),
+                    (item.sx, item.sy + r),
+                    (item.sx - r, item.sy),
+                ];
+                p.fill_poly(&diamond, luma::BRIGHT, icon_alpha);
+            }
 
             // Position label cleanly outward from road center so it never overlaps the glowing route!
             let label = poi.name.as_str();
@@ -677,7 +1256,8 @@ fn draw_pois<B: RenderBackend>(
     }
 }
 
-/// Draw the crisp bottom ego heading chevron (`Icon::EgoArrow`) with a soft optical anchor ring.
+/// Draw the crisp bottom ego heading chevron (`Icon::EgoArrow`) with a sleek translucent glow halo
+/// (`54w` halo + `54w` icon = `108w`).
 fn draw_ego_arrow<B: RenderBackend>(
     painter: &mut StereoPainter<'_, B>,
     frame: &NavVectorFrame,
@@ -698,8 +1278,21 @@ fn draw_ego_arrow<B: RenderBackend>(
     } else {
         0.0
     };
+
+    // Soft expanded delta halo matching `Icon::EgoArrow` silhouette at 1.42× scale.
+    let cos_r = libm::cosf(sway_rad);
+    let sin_r = libm::sinf(sway_rad);
+    let halo_scale = (19.0 * 1.42) / 24.0;
+    let raw_halo = [(0.0f32, -8.8f32), (6.8, 7.6), (0.0, 3.8), (-6.8, 7.6)];
+    let mut halo_pts = [(0.0f32, 0.0f32); 4];
+    for (i, &(lx, ly)) in raw_halo.iter().enumerate() {
+        let sx = lx * halo_scale;
+        let sy = ly * halo_scale;
+        halo_pts[i] = (cx + sx * cos_r - sy * sin_r, cy + sx * sin_r + sy * cos_r);
+    }
+
     painter.with_abs_depth(d_px, |p| {
-        p.stroke_circle(cx, cy + 1.5, 13.5, 1.1, luma::SUBTLE, 95);
+        p.fill_poly(&halo_pts, luma::SUBTLE, 96);
         p.draw_icon(Icon::EgoArrow, cx, cy, 19.0, sway_rad, luma::BRIGHT, 255);
     });
 }
@@ -869,7 +1462,7 @@ fn draw_lite_junction_banner<B: RenderBackend>(
         TextAlign::Left,
     );
 
-    // Glowing optical accent hairline underlining the banner
+    // Glowing optical accent hairline underlining the banner (flat caps: crisp & lean).
     let line_half = band_w * 0.38;
     painter.stroke_line(
         VIEWPORT_CX - line_half,
@@ -877,7 +1470,7 @@ fn draw_lite_junction_banner<B: RenderBackend>(
         VIEWPORT_CX + line_half,
         band_rect.bottom(),
         1.4,
-        true,
+        false,
         luma::BRIGHT,
         165,
     );

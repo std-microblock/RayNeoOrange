@@ -27,6 +27,7 @@ enum DrawCmd {
     SetClip(Option<RectF>),
     FillRect {
         r: RectF,
+        radius: f32,
         luma: u8,
         alpha: u8,
         depth: f32,
@@ -76,6 +77,7 @@ enum DrawCmd {
         x1: f32,
         y1: f32,
         stroke_w: f32,
+        round_caps: bool,
         luma: u8,
         alpha: u8,
         depth: f32,
@@ -199,6 +201,95 @@ impl MockBackend {
             }
         }
     }
+    /// Exact estimated Vivante GC265 command-buffer words matching `crates/orange-gpu` &
+    /// `crates/orange-gpu-backend` (`GPU_CMD_WORDS = 8192` per eye on BES2700).
+    fn estimated_gc265_words(&self) -> (usize, usize, usize, usize, usize) {
+        let mut total = 0usize;
+        let mut poly_words = 0usize;
+        let mut line_words = 0usize;
+        let mut icon_words = 0usize;
+        let mut text_and_blit_words = 0usize;
+
+        for cmd in &self.cmds {
+            let w = match cmd {
+                DrawCmd::Clear(_) => 20,
+                DrawCmd::SetEye(..) | DrawCmd::SetDepth(_) | DrawCmd::SetClip(_) => 0,
+                DrawCmd::FillRect { radius, .. } => {
+                    if *radius <= 0.01 {
+                        54
+                    } else {
+                        86
+                    }
+                }
+                DrawCmd::StrokeRect { .. } => 130,
+                DrawCmd::FillLinearGradRect { .. } => 114,
+                DrawCmd::FillCircle { .. } => 74,
+                DrawCmd::StrokeCircle { .. } => 106,
+                DrawCmd::StrokeArc { .. } => 160,
+                DrawCmd::StrokeLine { round_caps, .. } => {
+                    let lw = if *round_caps { 80 } else { 54 };
+                    line_words += lw;
+                    lw
+                }
+                DrawCmd::FillPoly { pts, .. } => {
+                    let v = pts.len().min(84);
+                    let path_words = 3 * v + 2;
+                    let padded = (path_words + 1) & !1;
+                    let pw = 40 + padded;
+                    poly_words += pw;
+                    pw
+                }
+                DrawCmd::StrokePolyline { pts, closed, .. } => {
+                    let mut segs = pts.len().saturating_sub(1);
+                    if *closed && pts.len() >= 3 {
+                        segs += 1;
+                    }
+                    let mut lw = 0usize;
+                    let mut rem = segs;
+                    while rem > 0 {
+                        let batch = rem.min(6);
+                        lw += 42 + 38 * batch;
+                        rem -= batch;
+                    }
+                    line_words += lw;
+                    lw
+                }
+                DrawCmd::DrawIcon { icon, .. } => {
+                    let iw = match icon {
+                        Icon::EgoArrow => 54,
+                        Icon::PoiDiamond => 268,
+                        Icon::NavTurnRight
+                        | Icon::NavTurnLeft
+                        | Icon::NavSlightRight
+                        | Icon::NavSlightLeft => 320,
+                        Icon::NavStraight => 156,
+                        Icon::NavUturn => 348,
+                        Icon::NavArrive => 304,
+                        Icon::NavCompass => 234,
+                        _ => 240,
+                    };
+                    icon_words += iw;
+                    iw
+                }
+                DrawCmd::DrawText { text, .. } => {
+                    let tw = text.chars().filter(|c| !c.is_whitespace()).count() * 46;
+                    text_and_blit_words += tw;
+                    tw
+                }
+                DrawCmd::EdgeFade(l, r, t, b) => {
+                    let sides = usize::from(*l > 0.0)
+                        + usize::from(*r > 0.0)
+                        + usize::from(*t > 0.0)
+                        + usize::from(*b > 0.0);
+                    let ew = sides * 46;
+                    text_and_blit_words += ew;
+                    ew
+                }
+            };
+            total += w;
+        }
+        (total, poly_words, line_words, icon_words, text_and_blit_words)
+    }
 }
 
 impl RenderBackend for MockBackend {
@@ -221,9 +312,10 @@ impl RenderBackend for MockBackend {
 
     fn set_tilt(&mut self, _tilt: Tilt25D) {}
 
-    fn fill_rect(&mut self, r: RectF, _radius: f32, luma: u8, alpha: u8) {
+    fn fill_rect(&mut self, r: RectF, radius: f32, luma: u8, alpha: u8) {
         self.cmds.push(DrawCmd::FillRect {
             r,
+            radius,
             luma,
             alpha,
             depth: self.current_depth,
@@ -311,7 +403,7 @@ impl RenderBackend for MockBackend {
         x1: f32,
         y1: f32,
         stroke_w: f32,
-        _round_caps: bool,
+        round_caps: bool,
         luma: u8,
         alpha: u8,
     ) {
@@ -321,6 +413,7 @@ impl RenderBackend for MockBackend {
             x1,
             y1,
             stroke_w,
+            round_caps,
             luma,
             alpha,
             depth: self.current_depth,
@@ -732,22 +825,29 @@ fn crown_switching_morphs_smoothly_and_lite_stationary_disables_continuous_rende
     assert_eq!(app.mode(), NavDisplayMode::Lite);
     assert!(app.capabilities().continuous_render);
 
-    // Mid-transition check: morph is strictly between 0.0 and 1.0
+    // Mid-transition check: morph is strictly between 0.0 and 1.0, and IMU stays active while morphing
     step_frames(&mut app, &sys, &mut anim, 6, 1.0 / 60.0);
     let mid_morph = app.mode_morph();
     assert!(
         mid_morph > 0.05 && mid_morph < 0.99,
         "expected nonlinear morph mid-flight, got {mid_morph}"
     );
+    assert!(
+        app.capabilities().uses_imu_spatial,
+        "IMU spatial parallax should remain active during 3D -> Lite transition"
+    );
 
     // Let spring settle completely (~1.0 s)
     step_frames(&mut app, &sys, &mut anim, 60, 1.0 / 60.0);
     assert!((app.mode_morph() - 1.0).abs() < 1e-3);
 
-    // Critical battery-saving check: settled static Lite mode disables continuous_render!
+    // Critical battery-saving check: settled static Lite mode disables BOTH continuous_render & IMU!
     let caps = app.capabilities();
     assert!(!caps.imu_pointer);
-    assert!(caps.uses_imu_spatial);
+    assert!(
+        !caps.uses_imu_spatial,
+        "settled Lite mode must disable uses_imu_spatial to gate IMU power"
+    );
     assert!(
         !caps.continuous_render,
         "static stationary Lite mode must set continuous_render = false"
@@ -940,36 +1040,54 @@ fn mock_backend_renders_immersive_3d_shanghai_demo_with_all_elements() {
     }
     backend.assert_all_finite();
 
-    // 1. Extruded 3D shaded building faces & wireframe roof outlines
+    // 1. Extruded 3D shaded building faces & crisp flat-cap architectural rims (ZERO round_caps bloat!)
     let poly_count = backend
         .cmds
         .iter()
         .filter(|c| matches!(c, DrawCmd::FillPoly { .. }))
         .count();
+    let round_cap_lines = backend
+        .cmds
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::StrokeLine { round_caps: true, .. }))
+        .count();
     let polyline_count = backend
         .cmds
         .iter()
-        .filter(|c| matches!(c, DrawCmd::StrokePolyline { closed: true, .. }))
+        .filter(|c| matches!(c, DrawCmd::StrokePolyline { .. }))
         .count();
-    assert!(poly_count >= 10, "expected shaded 3D building faces, got {poly_count}");
-    assert!(
-        polyline_count >= 5,
-        "expected crisp wireframe building roofs, got {polyline_count}"
-    );
+    assert!(poly_count >= 16, "expected shaded 3D buildings + route ribbon + chevrons, got {poly_count}");
+    assert_eq!(round_cap_lines, 0, "Immersive3D must never emit round_caps=true lines");
+    assert_eq!(polyline_count, 0, "Immersive3D must avoid round-cap stroke_polyline bloat");
 
-    // 2. Multi-pass glowing route ribbon (wide glow pass + bright core pass)
-    let wide_glow_segs = backend
+    // 2. Seamless glowing route ribbon (outer translucent strips + bright core strips + 3 chevron triangles)
+    let outer_ribbon_strips = backend
         .cmds
         .iter()
-        .filter(|c| matches!(c, DrawCmd::StrokeLine { stroke_w, .. } if *stroke_w > 5.0))
+        .filter(|c| matches!(c, DrawCmd::FillPoly { pts, luma: 119, .. } if pts.len() >= 4))
         .count();
-    let bright_core_segs = backend
+    let bright_core_strips = backend
         .cmds
         .iter()
-        .filter(|c| matches!(c, DrawCmd::StrokeLine { luma, .. } if *luma >= 220))
+        .filter(|c| matches!(c, DrawCmd::FillPoly { pts, luma: 255, .. } if pts.len() >= 4))
         .count();
-    assert!(wide_glow_segs >= 4, "expected wide route glow segments, got {wide_glow_segs}");
-    assert!(bright_core_segs >= 4, "expected bright route core segments, got {bright_core_segs}");
+    let chevron_tris = backend
+        .cmds
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::FillPoly { pts, luma: 255, .. } if pts.len() == 3))
+        .count();
+    assert!(
+        (1..=3).contains(&outer_ribbon_strips),
+        "expected 1..=3 depth-sorted outer route strips, got {outer_ribbon_strips}"
+    );
+    assert!(
+        (1..=3).contains(&bright_core_strips),
+        "expected 1..=3 depth-sorted bright core strips, got {bright_core_strips}"
+    );
+    assert!(
+        chevron_tris >= 3,
+        "expected >= 3 bright chevron triangles (3 gliding route chevrons + turn beacon), got {chevron_tris}"
+    );
 
     // 3. POI diamonds & Chinese labels (`全家便利店`, `星巴克`)
     let poi_icons = backend
@@ -1216,4 +1334,428 @@ fn extreme_protocol_values_and_idle_state_render_without_panics_or_nans() {
         c,
         DrawCmd::DrawText { text, .. } if text == "导航已结束"
     )));
+    assert!(
+        !app.capabilities().uses_imu_spatial,
+        "Idle Nav state must disable uses_imu_spatial to gate IMU power"
+    );
+}
+
+// ============================================================================
+// 6. P0-1 GC265 Command-Buffer Word Budget Verification (< 5,500w << 8,192w)
+// ============================================================================
+
+#[test]
+fn dense_3d_scene_stays_well_under_gc265_command_buffer_budget() {
+    use core::f32::consts::FRAC_PI_2;
+
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut hits = HitTable::<32>::new();
+
+    // --- A. Built-in Shanghai Demo Scene ---
+    let mut demo_app = NavApp::new();
+    let mut demo_backend = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut demo_backend);
+        demo_app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    demo_backend.assert_all_finite();
+    let (demo_total, demo_poly, demo_line, demo_icon, demo_text) =
+        demo_backend.estimated_gc265_words();
+    eprintln!(
+        "[GC265 Demo] total={demo_total}w (poly={demo_poly}w, line={demo_line}w, icon={demo_icon}w, text+fade={demo_text}w)"
+    );
+    assert!(
+        demo_total < 5_500,
+        "Shanghai demo exceeded GC265 word budget: {demo_total}w >= 5500w (hardware cap 8192w)"
+    );
+    assert!(
+        demo_poly + demo_line < 3_000,
+        "Shanghai demo 3D vector geometry too heavy: {}w",
+        demo_poly + demo_line
+    );
+
+    // --- B. Full Dense 3D Scene (16 buildings + 24 max-protocol route pts + 4 max-protocol POIs + turn header + ETA bar) ---
+    let mut app = NavApp::new();
+    app.on_protocol(
+        &AppPayload::Nav(NavMessage::Summary(NavSummary {
+            maneuver: Maneuver::TurnRight,
+            dist_to_turn_m: 197,
+            remaining_m: 1_420,
+            remaining_min: 4,
+            near_junction: false,
+            mode: NavDisplayMode::Immersive3D,
+            road_name: hs("复兴中路"),
+            eta_text: hs("18:50 到达"),
+        })),
+        &sys,
+        &mut cmds,
+    );
+
+    // 24 dense route waypoints (protocol MAX_ROUTE_POINTS = 24) with straight stem, 90° arc, and cross-street
+    let mut route = Vec::new();
+    for i in 0..10 {
+        let _ = route.push(RoutePoint {
+            x_dm: 0,
+            z_dm: -10 + i * 36,
+        });
+    }
+    for i in 1..=8 {
+        let ang = ((i as f32) / 8.0) * FRAC_PI_2;
+        let x_dm = (60.0 * (1.0 - libm::cosf(ang))) as i16;
+        let z_dm = (324.0 + 60.0 * libm::sinf(ang)) as i16;
+        let _ = route.push(RoutePoint { x_dm, z_dm });
+    }
+    for i in 1..=6 {
+        let _ = route.push(RoutePoint {
+            x_dm: 60 + i * 38,
+            z_dm: 384,
+        });
+    }
+    assert_eq!(route.len(), 24);
+
+    // 16 visible extruded buildings flanking both sides of the canyon + cross-street skyline
+    let mut buildings = Vec::new();
+    let specs: [(i16, i16, u16, u16, u16, i16); 16] = [
+        (-120, 45, 82, 66, 185, 0),
+        (122, 70, 80, 64, 195, 0),
+        (-126, 175, 90, 72, 245, 0),
+        (124, 200, 86, 68, 255, 0),
+        (-230, 210, 84, 70, 260, 0),
+        (-118, 315, 78, 64, 170, 0),
+        (215, 290, 82, 64, 205, -300),
+        (-130, 445, 92, 72, 280, 0),
+        (132, 470, 88, 70, 240, 0),
+        (-235, 430, 84, 72, 295, 0),
+        (-105, 550, 92, 70, 270, 0),
+        (15, 560, 98, 72, 310, 500),
+        (145, 555, 88, 68, 240, 0),
+        (260, 540, 86, 66, 210, 0),
+        (-122, 650, 84, 68, 215, 0),
+        (126, 665, 82, 66, 190, 0),
+    ];
+    for &(cx_dm, cz_dm, w_dm, d_dm, h_dm, yaw_cdeg) in &specs {
+        let _ = buildings.push(BuildingFootprint {
+            cx_dm,
+            cz_dm,
+            w_dm,
+            d_dm,
+            h_dm,
+            yaw_cdeg,
+        });
+    }
+    assert_eq!(buildings.len(), 16);
+
+    // 4 well-separated POIs (protocol MAX_POIS = 4)
+    let mut pois = Vec::new();
+    let _ = pois.push(PoiLabel {
+        x_dm: 74,
+        z_dm: 185,
+        name: hs("全家便利店"),
+    });
+    let _ = pois.push(PoiLabel {
+        x_dm: -82,
+        z_dm: 280,
+        name: hs("星巴克"),
+    });
+    let _ = pois.push(PoiLabel {
+        x_dm: 92,
+        z_dm: 430,
+        name: hs("思南公馆"),
+    });
+    let _ = pois.push(PoiLabel {
+        x_dm: -96,
+        z_dm: 520,
+        name: hs("瑞金医院"),
+    });
+    assert_eq!(pois.len(), 4);
+
+    app.on_protocol(
+        &AppPayload::Nav(NavMessage::VectorFrame(NavVectorFrame {
+            seq: 42,
+            heading_cdeg: 0,
+            speed_cms: 320,
+            route,
+            buildings,
+            pois,
+        })),
+        &sys,
+        &mut cmds,
+    );
+
+    let mut dense_backend = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut dense_backend);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    dense_backend.assert_all_finite();
+
+    let (dense_total, dense_poly, dense_line, dense_icon, dense_text) =
+        dense_backend.estimated_gc265_words();
+    eprintln!(
+        "[GC265 Dense 16B/24R/4P] total={dense_total}w (poly={dense_poly}w, line={dense_line}w, icon={dense_icon}w, text+fade={dense_text}w)"
+    );
+
+    // Zero round-cap stroke lines or stroke_polyline calls anywhere in 3D mode
+    let round_caps_used = dense_backend
+        .cmds
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                DrawCmd::StrokeLine {
+                    round_caps: true,
+                    ..
+                } | DrawCmd::StrokePolyline { .. }
+            )
+        })
+        .count();
+    assert_eq!(
+        round_caps_used, 0,
+        "3D render must eliminate all round_caps=true lines and stroke_polyline calls"
+    );
+
+    // Massive safety margin under hardware `GPU_CMD_WORDS = 8192`
+    assert!(
+        dense_total < 5_500,
+        "Dense 3D scene exceeded GC265 word budget: {dense_total}w >= 5500w (hardware cap 8192w)"
+    );
+    assert!(
+        dense_poly + dense_line < 3_000,
+        "Dense 3D geometry subtotal too heavy: {}w",
+        dense_poly + dense_line
+    );
+
+    // --- C. Sweep across the entire 60s Shanghai Demo cycle (every 5s) ---
+    let mut sweep_app = NavApp::new();
+    let mut max_demo_words = demo_total;
+    for step in 0..12 {
+        step_frames(&mut sweep_app, &sys, &mut anim, 300, 1.0 / 60.0); // +5s
+        let mut b = MockBackend::new();
+        {
+            let mut p = StereoPainter::new(&mut b);
+            sweep_app.render(&mut p, &sys, &mut anim, &mut hits);
+        }
+        b.assert_all_finite();
+        let (tot, ..) = b.estimated_gc265_words();
+        if tot > max_demo_words {
+            max_demo_words = tot;
+        }
+        assert!(
+            tot < 5_500,
+            "Demo frame at t={}s exceeded GC265 budget: {tot}w >= 5500w",
+            (step + 1) * 5
+        );
+    }
+    eprintln!("[GC265 Demo 60s Sweep] max_total={max_demo_words}w (hardware cap 8192w)");
+}
+
+// ============================================================================
+// 7. P0-2 IMU Angular Deadzone, Lite IMU Power Gating & Stationary Zero-Redraw
+// ============================================================================
+
+#[test]
+fn stationary_imu_mems_jitter_and_zero_speed_keep_gpu_and_imu_asleep() {
+    let mut app = NavApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut hits = HitTable::<32>::new();
+
+    // Feed stationary Live stream (`speed_cms = 0`) in Immersive3D mode
+    app.on_protocol(
+        &AppPayload::Nav(NavMessage::Summary(sample_live_summary(
+            180,
+            false,
+            NavDisplayMode::Immersive3D,
+        ))),
+        &sys,
+        &mut cmds,
+    );
+    app.on_protocol(
+        &AppPayload::Nav(NavMessage::VectorFrame(sample_live_frame(1, 0, 0))),
+        &sys,
+        &mut cmds,
+    );
+    cmds.clear();
+
+    // Let springs settle completely
+    step_frames(&mut app, &sys, &mut anim, 60, 1.0 / 60.0);
+    let caps = app.capabilities();
+    assert!(caps.uses_imu_spatial, "3D mode needs IMU spatial parallax");
+    assert!(
+        !caps.continuous_render,
+        "stationary Live 3D mode (speed == 0) must settle continuous_render = false"
+    );
+
+    // Establish initial IMU yaw near ±180° wrap seam
+    app.on_input(
+        AppInput::ImuMotion {
+            yaw_deg: 179.92,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            yaw_rate_dps: 0.0,
+            pitch_rate_dps: 0.0,
+            dt_s: 1.0 / 60.0,
+        },
+        &sys,
+        &mut anim,
+        &mut cmds,
+    );
+
+    let mut dirty = DirtyTracker::new();
+    let mut h0 = StateHasher::new();
+    app.state_hash(&mut h0);
+    dirty.update(h0.finish(), anim.has_active(), app.capabilities().continuous_render);
+    dirty.mark_rendered();
+
+    // Feed continuous stationary MEMS jitter (< 0.25°), including across the ±180° wrap boundary!
+    for &jitter_yaw in &[179.98f32, -179.90, 179.80, -179.95, 179.90, 179.75] {
+        app.on_input(
+            AppInput::ImuMotion {
+                yaw_deg: jitter_yaw,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+                yaw_rate_dps: 0.0,
+                pitch_rate_dps: 0.0,
+                dt_s: 1.0 / 60.0,
+            },
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        step_frames(&mut app, &sys, &mut anim, 1, 1.0 / 60.0);
+        let mut h = StateHasher::new();
+        app.state_hash(&mut h);
+        dirty.update(h.finish(), anim.has_active(), app.capabilities().continuous_render);
+        assert!(
+            !app.capabilities().continuous_render,
+            "MEMS jitter {jitter_yaw} deg must never wake continuous_render"
+        );
+        assert!(
+            !dirty.needs_render(),
+            "MEMS jitter {jitter_yaw} deg must cause zero GPU redraws"
+        );
+    }
+
+    // Real intentional head turn (> 0.25°) wakes spring smoothly, then settles back to sleep!
+    app.on_input(
+        AppInput::ImuMotion {
+            yaw_deg: -170.0, // +10.08° wrapped delta from 179.92°
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            yaw_rate_dps: 0.0,
+            pitch_rate_dps: 0.0,
+            dt_s: 1.0 / 60.0,
+        },
+        &sys,
+        &mut anim,
+        &mut cmds,
+    );
+    assert!(app.capabilities().continuous_render);
+    step_frames(&mut app, &sys, &mut anim, 90, 1.0 / 60.0);
+    assert!(app.head_yaw_deg() > 3.0);
+    assert!(
+        !app.capabilities().continuous_render,
+        "head_yaw_spring must converge and return continuous_render to false"
+    );
+
+    // Subsequent jitter around -170.0° (< 0.25°) must also stay completely asleep!
+    let mut h_settled = StateHasher::new();
+    app.state_hash(&mut h_settled);
+    dirty.update(
+        h_settled.finish(),
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    dirty.mark_rendered();
+
+    for &jitter_yaw in &[-170.12f32, -169.84, -170.20, -169.80] {
+        app.on_input(
+            AppInput::ImuMotion {
+                yaw_deg: jitter_yaw,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+                yaw_rate_dps: 0.0,
+                pitch_rate_dps: 0.0,
+                dt_s: 1.0 / 60.0,
+            },
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        step_frames(&mut app, &sys, &mut anim, 1, 1.0 / 60.0);
+        let mut h = StateHasher::new();
+        app.state_hash(&mut h);
+        dirty.update(h.finish(), anim.has_active(), app.capabilities().continuous_render);
+        assert!(!app.capabilities().continuous_render);
+        assert!(!dirty.needs_render());
+    }
+
+    // Verify stationary route chevrons stay frozen (identical chevron geometry across frames)
+    let mut b1 = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut b1);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    step_frames(&mut app, &sys, &mut anim, 30, 1.0 / 60.0);
+    let mut b2 = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut b2);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    let tris1: StdVec<StdVec<(f32, f32)>> = b1
+        .cmds
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::FillPoly { pts, luma: 255, .. } if pts.len() == 3 => Some(pts.clone()),
+            _ => None,
+        })
+        .collect();
+    let tris2: StdVec<StdVec<(f32, f32)>> = b2
+        .cmds
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::FillPoly { pts, luma: 255, .. } if pts.len() == 3 => Some(pts.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tris1, tris2, "stationary route chevrons must stay completely frozen");
+
+    // Verify moving route chevrons DO glide forward smoothly when speed > 0
+    app.on_protocol(
+        &AppPayload::Nav(NavMessage::VectorFrame(sample_live_frame(2, 350, 0))),
+        &sys,
+        &mut cmds,
+    );
+    step_frames(&mut app, &sys, &mut anim, 2, 1.0 / 60.0);
+    let mut bm1 = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut bm1);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    step_frames(&mut app, &sys, &mut anim, 18, 1.0 / 60.0);
+    let mut bm2 = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut bm2);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    let mtris1: StdVec<StdVec<(f32, f32)>> = bm1
+        .cmds
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::FillPoly { pts, luma: 255, .. } if pts.len() == 3 => Some(pts.clone()),
+            _ => None,
+        })
+        .collect();
+    let mtris2: StdVec<StdVec<(f32, f32)>> = bm2
+        .cmds
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::FillPoly { pts, luma: 255, .. } if pts.len() == 3 => Some(pts.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_ne!(mtris1, mtris2, "moving route chevrons must glide smoothly forward");
 }

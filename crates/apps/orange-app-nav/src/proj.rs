@@ -374,6 +374,11 @@ impl Camera3D {
             return None;
         }
 
+        // Cull tiny distant sub-4px boxes that add visual speckle and burn GPU command words.
+        if (max_sx - min_sx) < 4.0 || (max_sy - min_sy) < 4.0 {
+            return None;
+        }
+
         // Backface culling & directional shading for each of the 4 vertical walls.
         let mut wall_visible = [false; 4];
         let mut wall_shade = [0.0f32; 4];

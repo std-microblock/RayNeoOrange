@@ -60,6 +60,10 @@ const MAX_EXTRAPOLATE_S: f32 = 0.45;
 /// Speed threshold (m/s) above which live navigation is considered actively moving.
 const MOVING_SPEED_EPS_MS: f32 = 0.15;
 
+/// Angular deadzone (degrees) on IMU yaw deltas so stationary MEMS jitter never disturbs
+/// `head_yaw_spring`, wakes `continuous_render`, or triggers GPU redraws.
+const IMU_YAW_DEADZONE_DEG: f32 = 0.25;
+
 /// Active data source feeding [`NavApp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSource {
@@ -292,7 +296,8 @@ impl NavApp {
             head_yaw_deg: self.head_yaw_spring.value(),
             route_pulse_phase: self.route_pulse_phase,
             eye_sign,
-            is_moving: self.source == NavSource::Demo || self.is_live_moving(),
+            is_moving: (self.source == NavSource::Demo && self.frame.speed_cms > 0)
+                || self.is_live_moving(),
         };
 
         render_immersive_3d(painter, &self.summary, &self.frame, sys, &params);
@@ -311,6 +316,10 @@ impl NavApp {
             NavDisplayMode::Lite => NavDisplayMode::Immersive3D,
         };
         self.summary.mode = self.mode;
+        if self.mode == NavDisplayMode::Lite {
+            self.imu_yaw_origin_deg = None;
+            self.head_yaw_spring.set_target(0.0);
+        }
 
         let new_target = mode_to_morph(self.mode);
         self.mode_morph = anim.spring(ANIM_MODE_MORPH, new_target, SpringPreset::Snappy);
@@ -348,8 +357,13 @@ impl OrangeApp for NavApp {
     }
 
     fn capabilities(&self) -> AppCapabilities {
-        let active_3d_motion = self.mode == NavDisplayMode::Immersive3D
-            && (self.source == NavSource::Demo
+        let uses_imu_spatial = self.source != NavSource::Idle
+            && (self.mode == NavDisplayMode::Immersive3D || self.mode_transitioning);
+
+        let demo_moving = self.source == NavSource::Demo && self.frame.speed_cms > 0;
+        let active_3d_motion = self.source != NavSource::Idle
+            && self.mode == NavDisplayMode::Immersive3D
+            && (demo_moving
                 || self.is_live_moving()
                 || !self.head_yaw_spring.is_settled(0.05));
 
@@ -358,7 +372,7 @@ impl OrangeApp for NavApp {
 
         AppCapabilities {
             imu_pointer: false,
-            uses_imu_spatial: true,
+            uses_imu_spatial,
             continuous_render,
             allow_nod_confirm: false,
         }
@@ -418,13 +432,41 @@ impl OrangeApp for NavApp {
                 }
             },
             AppInput::ImuMotion { yaw_deg, dt_s, .. } => {
+                // Ignore IMU motion completely in settled Lite mode or Idle state.
+                if self.source == NavSource::Idle
+                    || (self.mode == NavDisplayMode::Lite && !self.mode_transitioning)
+                {
+                    return;
+                }
                 if yaw_deg.is_finite() {
-                    let origin = *self.imu_yaw_origin_deg.get_or_insert(yaw_deg);
-                    self.last_imu_yaw_deg = yaw_deg;
-                    let rel_yaw = clamp(wrap_deg_180(yaw_deg - origin), -24.0, 24.0);
-                    self.head_yaw_spring.set_target(clamp(rel_yaw * 0.42, -10.0, 10.0));
-                    if dt_s.is_finite() && dt_s > 0.0 {
-                        self.head_yaw_spring.step(dt_s);
+                    if let Some(origin) = self.imu_yaw_origin_deg {
+                        let delta = wrap_deg_180(yaw_deg - self.last_imu_yaw_deg);
+                        if fabsf(delta) >= IMU_YAW_DEADZONE_DEG {
+                            self.last_imu_yaw_deg = yaw_deg;
+                            let raw_rel = wrap_deg_180(yaw_deg - origin);
+                            let rel_yaw = if fabsf(raw_rel) < IMU_YAW_DEADZONE_DEG {
+                                0.0
+                            } else {
+                                clamp(raw_rel, -24.0, 24.0)
+                            };
+                            let next_target = clamp(rel_yaw * 0.42, -10.0, 10.0);
+                            if fabsf(next_target - self.head_yaw_spring.target()) > 1e-4 {
+                                self.head_yaw_spring.set_target(next_target);
+                            }
+                        }
+                        if dt_s.is_finite()
+                            && dt_s > 0.0
+                            && !self.head_yaw_spring.is_settled(0.05)
+                        {
+                            self.head_yaw_spring.step(dt_s);
+                            if self.head_yaw_spring.is_settled(0.05) {
+                                let target = self.head_yaw_spring.target();
+                                self.head_yaw_spring.snap(target);
+                            }
+                        }
+                    } else {
+                        self.imu_yaw_origin_deg = Some(yaw_deg);
+                        self.last_imu_yaw_deg = yaw_deg;
                     }
                 }
             }
@@ -454,6 +496,10 @@ impl OrangeApp for NavApp {
                     if self.mode != summary.mode {
                         self.mode = summary.mode;
                         self.mode_transitioning = true;
+                        if self.mode == NavDisplayMode::Lite {
+                            self.imu_yaw_origin_deg = None;
+                            self.head_yaw_spring.set_target(0.0);
+                        }
                     }
                 }
                 self.summary.mode = self.mode;
@@ -513,8 +559,11 @@ impl OrangeApp for NavApp {
                 self.interp_z_err_m = 0.0;
                 self.interp_heading_err_rad = 0.0;
                 self.lite_junction_preview = false;
+                self.mode_transitioning = false;
                 self.banner_animating = false;
                 self.banner_t = 0.0;
+                self.imu_yaw_origin_deg = None;
+                self.head_yaw_spring.snap(0.0);
                 let _ = cmds.push(ShellCmd::SetLiveNavHint(String::new()));
             }
         }
@@ -559,15 +608,27 @@ impl OrangeApp for NavApp {
         self.banner_animating =
             fabsf(banner_val - banner_target) > 1e-3 || fabsf(banner_val - prev_banner) > 1e-4;
 
-        // 3. Advance subtle head-yaw parallax spring.
-        if dt > 0.0 {
+        // 3. Advance subtle head-yaw parallax spring only while 3D parallax is active.
+        if self.source == NavSource::Idle
+            || (self.mode == NavDisplayMode::Lite && !self.mode_transitioning)
+        {
+            if !self.head_yaw_spring.is_settled(1e-4) || fabsf(self.head_yaw_spring.value()) > 1e-4
+            {
+                self.head_yaw_spring.snap(0.0);
+            }
+        } else if dt > 0.0 && !self.head_yaw_spring.is_settled(0.05) {
             self.head_yaw_spring.step(dt);
+            if self.head_yaw_spring.is_settled(0.05) {
+                let target = self.head_yaw_spring.target();
+                self.head_yaw_spring.snap(target);
+            }
         }
 
         // 4. Advance built-in Shanghai 3D Demo OR smooth 60 fps Live interpolation.
         match self.source {
             NavSource::Demo => {
                 if dt > 0.0
+                    && self.frame.speed_cms > 0
                     && (self.mode == NavDisplayMode::Immersive3D || self.mode_transitioning)
                 {
                     self.demo_elapsed_s += dt;
