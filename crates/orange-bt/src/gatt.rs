@@ -77,7 +77,7 @@ const ATT_OP_READ_BY_GROUP_TYPE_REQ: u8 = 0x10;
 const ATT_OP_READ_BY_GROUP_TYPE_RSP: u8 = 0x11;
 const ATT_OP_WRITE_REQ: u8 = 0x12;
 const ATT_OP_WRITE_RSP: u8 = 0x13;
-const ATT_OP_HANDLE_VALUE_NTF: u8 = 0x1B;
+pub(crate) const ATT_OP_HANDLE_VALUE_NTF: u8 = 0x1B;
 const ATT_OP_HANDLE_VALUE_CFM: u8 = 0x1D;
 const ATT_OP_WRITE_CMD: u8 = 0x52;
 
@@ -940,6 +940,29 @@ fn write_att_error(out: &mut [u8], req_opcode: u8, handle: u16, error_code: u8) 
     5
 }
 
+/// Maximum encoded L2CAP PDU bytes (`4-byte L2CAP header + ATT_MAX_MTU`).
+pub(crate) const MAX_L2CAP_BUF: usize = 4 + ATT_MAX_MTU as usize;
+
+/// Encode an L2CAP payload (`pdu`) with its 4-byte L2CAP header (`len`, `cid`) into `out`.
+pub(crate) fn encode_l2cap_pdu(
+    cid: u16,
+    pdu: &[u8],
+    out: &mut [u8; MAX_L2CAP_BUF],
+) -> Result<usize, BtError> {
+    let total_len = 4 + pdu.len();
+    if pdu.is_empty() || total_len > MAX_L2CAP_BUF {
+        return Err(BtError::InvalidPacket);
+    }
+    let len_le = (pdu.len() as u16).to_le_bytes();
+    let cid_le = cid.to_le_bytes();
+    out[0] = len_le[0];
+    out[1] = len_le[1];
+    out[2] = cid_le[0];
+    out[3] = cid_le[1];
+    out[4..total_len].copy_from_slice(pdu);
+    Ok(total_len)
+}
+
 /// Wrap an L2CAP payload (`pdu`) with its 4-byte L2CAP header (`len`, `cid`) and
 /// transmit it over [`BtTransport`] as one or more HCI ACL (`0x02`) packets sized
 /// to `max_acl_payload`.
@@ -950,20 +973,8 @@ pub async fn send_l2cap_pdu(
     pdu: &[u8],
     max_acl_payload: usize,
 ) -> Result<(), BtError> {
-    const MAX_L2CAP_BUF: usize = 4 + ATT_MAX_MTU as usize;
-    let total_len = 4 + pdu.len();
-    if pdu.is_empty() || total_len > MAX_L2CAP_BUF {
-        return Err(BtError::InvalidPacket);
-    }
-
     let mut l2cap = [0u8; MAX_L2CAP_BUF];
-    let len_le = (pdu.len() as u16).to_le_bytes();
-    let cid_le = cid.to_le_bytes();
-    l2cap[0] = len_le[0];
-    l2cap[1] = len_le[1];
-    l2cap[2] = cid_le[0];
-    l2cap[3] = cid_le[1];
-    l2cap[4..total_len].copy_from_slice(pdu);
+    let total_len = encode_l2cap_pdu(cid, pdu, &mut l2cap)?;
 
     let frag_max = max_acl_payload.clamp(27, MAX_H4_PACKET_SIZE - 5);
     let mut offset = 0usize;

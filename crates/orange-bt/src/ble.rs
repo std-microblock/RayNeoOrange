@@ -14,14 +14,18 @@
 //!    `0x2009` Scan Response, `0x200A` Adv Enable) — gracefully degrades to
 //!    [`BtState::ControllerReady`] with `ble_advertising = false` against Renode's offline HCI stub.
 
-use embassy_time::Duration;
+use embassy_futures::select::select;
+use embassy_time::{Duration, Instant, Timer};
 use heapless::Deque;
 use orange_hal::log_println;
 
 use crate::gatt::{
-    self, ATT_MAX_MTU, GattServer, L2CAP_CID_ATT, L2CAP_CID_SMP, L2capReassembler,
+    self, ATT_MAX_MTU, ATT_MIN_MTU, ATT_OP_HANDLE_VALUE_NTF, GattServer, HANDLE_RNLINK_NOTIFY_VAL,
+    L2CAP_CID_ATT, L2CAP_CID_SMP, L2capReassembler, MAX_L2CAP_BUF,
 };
-use crate::hci::{BtError, BtTransport, H4Packet, H4PacketType, MAX_H4_PACKET_SIZE};
+use crate::hci::{
+    BtError, BtTransport, H4Packet, H4PacketType, MAX_H4_PACKET_SIZE, count_completed_acl_packets,
+};
 use crate::link_service::{BleAppEvent, DiagProvider, LinkService, MAX_LINK_REPLY_BYTES};
 use crate::radio::{self, RadioMode};
 use crate::rnlink;
@@ -73,6 +77,7 @@ pub const VIRTUAL_MAC_DISPLAY: [u8; 6] = [0x02, 0x00, 0x00, 0x4E, 0x52, 0x01];
 pub const VIRTUAL_MAC_LE: [u8; 6] = [0x01, 0x52, 0x4E, 0x00, 0x00, 0x02];
 
 const CMD_TIMEOUT: Duration = Duration::from_millis(1_000);
+const ACL_CREDIT_TIMEOUT: Duration = Duration::from_millis(1_000);
 const DEFAULT_ACL_DATA_LEN: usize = 251;
 
 /// Lifecycle state of the Bluetooth controller.
@@ -133,6 +138,7 @@ pub struct BtController {
     acl_data_len: usize,
     acl_max_pkts: u16,
     acl_in_flight: u16,
+    conn_disconnect_seq: u32,
     l2cap: L2capReassembler,
     gatt: GattServer,
     link: LinkService,
@@ -153,6 +159,7 @@ impl BtController {
             acl_data_len: DEFAULT_ACL_DATA_LEN,
             acl_max_pkts: 8,
             acl_in_flight: 0,
+            conn_disconnect_seq: 0,
             l2cap: L2capReassembler::new(),
             gatt: GattServer::new(DEFAULT_DEVICE_NAME, VIRTUAL_MAC_DISPLAY),
             link: LinkService::new(DEFAULT_DEVICE_NAME, VIRTUAL_MAC_DISPLAY),
@@ -280,6 +287,9 @@ impl BtController {
             .await?;
 
         self.state = BtState::ControllerReady;
+        self.acl_in_flight = 0;
+        let _ = self.transport.take_acl_completed();
+        self.conn_disconnect_seq = self.transport.disconnect_event_seq();
 
         // 7. Configure and enable BLE advertising (gracefully tolerate offline stub 0x01)
         let ble_advertising = self.start_advertising(DEFAULT_DEVICE_NAME).await?;
@@ -495,36 +505,61 @@ impl BtController {
         Some(self.process_inbound(pkt))
     }
 
-    /// Drive one step of the full BLE Peripheral stack (HCI events, L2CAP reassembly,
-    /// ATT/GATT server responses, OpenRayneo guest authentication, `0xF3` diagnostics,
-    /// `0x09` read-only OTA preflight, and auto re-advertising after disconnect).
+    /// Cancel-safely await the next raw inbound H4 packet from the controller RX queue.
     ///
-    /// Returns `Some(BleAppEvent)` when a connection lifecycle change, guest registration,
-    /// diagnostic query, trial-end request, or application RNLink message occurs; returns
-    /// `None` for purely internal protocol traffic (ATT discovery, MTU exchange, ACL fragments).
-    pub async fn poll_ble_step(
-        &mut self,
-        responder: &mut impl DiagProvider,
-    ) -> Option<BleAppEvent> {
-        if let Some(ev) = self.pending_events.pop_front() {
-            return Some(ev);
-        }
+    /// This method ONLY awaits `self.transport.recv_h4().await` — it performs zero
+    /// HCI/mailbox TX and does not mutate controller state. Callers can safely race
+    /// `bt.wait_rx_packet()` inside `embassy_futures::select` against outbound
+    /// glasses->phone notification channels without risking mid-packet TX corruption.
+    ///
+    /// Pass the returned [`H4Packet`] directly into [`Self::handle_rx_packet`] (run to
+    /// completion outside `select`), then drain any additional queued events via
+    /// [`Self::pop_pending_event`].
+    pub async fn wait_rx_packet(&mut self) -> H4Packet {
+        self.transport.recv_h4().await
+    }
 
-        let ev = self.poll_event().await;
-        match ev {
+    /// Pop the next queued [`BleAppEvent`] without waiting for another H4 packet.
+    ///
+    /// Callers using the cancel-safe [`Self::wait_rx_packet`] / [`Self::handle_rx_packet`]
+    /// split should drain `pop_pending_event()` after each `handle_rx_packet` call so
+    /// multiple RNLink frames coalesced in a single ATT write are delivered immediately.
+    #[inline]
+    pub fn pop_pending_event(&mut self) -> Option<BleAppEvent> {
+        self.pending_events.pop_front()
+    }
+
+    /// Process an already-received [`H4Packet`] to completion without cancellation.
+    ///
+    /// Drives connection/disconnection lifecycle (including auto re-advertising on
+    /// disconnect), LE connection parameter negotiation, L2CAP reassembly, ATT/GATT
+    /// server responses, `0x10` OpenRayneo guest authentication, `0x09` OTA preflight,
+    /// `0xF3` diagnostics & Fast Rust OTA, and `0x0F`/`0x15`/`0xF0`/`0xF1` application
+    /// message passthrough, returning the next ready [`BleAppEvent`] (if any).
+    pub async fn handle_rx_packet<D: DiagProvider>(
+        &mut self,
+        pkt: H4Packet,
+        diag: &mut D,
+    ) -> Option<BleAppEvent> {
+        self.sync_acl_credits();
+
+        match self.process_inbound(pkt) {
             BtEvent::Connected { handle } => {
                 self.l2cap.reset();
                 self.gatt.reset_connection();
                 self.link.reset_session();
                 self.acl_in_flight = 0;
+                let _ = self.transport.take_acl_completed();
+                self.conn_disconnect_seq = self.transport.disconnect_event_seq();
                 log_println!("[BT] LE connected | handle=0x{:04X}", handle);
-                Some(BleAppEvent::Connected { handle })
+                self.enqueue_or_pop_event(BleAppEvent::Connected { handle })
             }
             BtEvent::Disconnected { handle, reason } => {
                 self.l2cap.reset();
                 self.gatt.reset_connection();
                 self.link.reset_session();
                 self.acl_in_flight = 0;
+                let _ = self.transport.take_acl_completed();
                 log_println!(
                     "[BT] LE disconnected | handle=0x{:04X} reason=0x{:02X}",
                     handle,
@@ -539,9 +574,9 @@ impl BtController {
                         log_println!("[BT] BLE re-advertising resumed");
                     }
                 }
-                Some(BleAppEvent::Disconnected { handle, reason })
+                self.enqueue_or_pop_event(BleAppEvent::Disconnected { handle, reason })
             }
-            BtEvent::AclData(pkt) => self.handle_acl_packet(&pkt, responder).await,
+            BtEvent::AclData(pkt) => self.handle_acl_packet(&pkt, diag).await,
             BtEvent::HciEvent(pkt) => {
                 let bytes = pkt.as_slice();
                 // Reply to LE Remote Connection Parameter Request (subevent 0x06) with 0x2020 so
@@ -566,8 +601,41 @@ impl BtController {
                         int_max
                     );
                 }
-                None
+                self.pending_events.pop_front()
             }
+        }
+    }
+
+    /// Drive one step of the full BLE Peripheral stack (HCI events, L2CAP reassembly,
+    /// ATT/GATT server responses, OpenRayneo guest authentication, `0xF3` diagnostics,
+    /// `0x09` read-only OTA preflight, and auto re-advertising after disconnect).
+    ///
+    /// Returns `Some(BleAppEvent)` when a connection lifecycle change, guest registration,
+    /// diagnostic query, trial-end request, or application RNLink message occurs; returns
+    /// `None` for purely internal protocol traffic (ATT discovery, MTU exchange, ACL fragments).
+    ///
+    /// Note: For racing inbound BLE packets against an outbound glasses->phone notification
+    /// channel inside `embassy_futures::select`, use the cancel-safe split
+    /// [`Self::wait_rx_packet`] -> [`Self::handle_rx_packet`] -> [`Self::pop_pending_event`].
+    pub async fn poll_ble_step(
+        &mut self,
+        responder: &mut impl DiagProvider,
+    ) -> Option<BleAppEvent> {
+        if let Some(ev) = self.pop_pending_event() {
+            return Some(ev);
+        }
+
+        let pkt = self.wait_rx_packet().await;
+        self.handle_rx_packet(pkt, responder).await
+    }
+
+    #[inline]
+    fn enqueue_or_pop_event(&mut self, new_ev: BleAppEvent) -> Option<BleAppEvent> {
+        if let Some(prev) = self.pending_events.pop_front() {
+            let _ = self.pending_events.push_back(new_ev);
+            Some(prev)
+        } else {
+            Some(new_ev)
         }
     }
 
@@ -576,7 +644,9 @@ impl BtController {
         pkt: &H4Packet,
         responder: &mut impl DiagProvider,
     ) -> Option<BleAppEvent> {
-        let pdu = self.l2cap.push_acl(pkt.as_slice())?;
+        let Some(pdu) = self.l2cap.push_acl(pkt.as_slice()) else {
+            return self.pending_events.pop_front();
+        };
 
         match pdu.cid {
             L2CAP_CID_ATT => {
@@ -588,14 +658,13 @@ impl BtController {
                 };
 
                 if action.response_len > 0 {
-                    let _ = gatt::send_l2cap_pdu(
-                        &mut self.transport,
-                        pdu.conn_handle,
-                        L2CAP_CID_ATT,
-                        &att_resp[..action.response_len],
-                        self.acl_data_len,
-                    )
-                    .await;
+                    let _ = self
+                        .send_l2cap_pdu(
+                            pdu.conn_handle,
+                            L2CAP_CID_ATT,
+                            &att_resp[..action.response_len],
+                        )
+                        .await;
                 }
                 if action.mtu_updated {
                     log_println!("[BT] ATT MTU -> {}", self.gatt.mtu());
@@ -612,18 +681,13 @@ impl BtController {
                 // Reject new pairing requests cleanly ("Pairing Not Supported", reason 0x05).
                 let is_pairing_req = self.l2cap.payload(pdu).first().copied() == Some(0x01);
                 if is_pairing_req {
-                    let _ = gatt::send_l2cap_pdu(
-                        &mut self.transport,
-                        pdu.conn_handle,
-                        L2CAP_CID_SMP,
-                        &[0x05, 0x05],
-                        self.acl_data_len,
-                    )
-                    .await;
+                    let _ = self
+                        .send_l2cap_pdu(pdu.conn_handle, L2CAP_CID_SMP, &[0x05, 0x05])
+                        .await;
                 }
-                None
+                self.pending_events.pop_front()
             }
-            _ => None,
+            _ => self.pending_events.pop_front(),
         }
     }
 
@@ -673,21 +737,134 @@ impl BtController {
         }
     }
 
+    #[inline]
+    fn sync_acl_credits(&mut self) {
+        let completed = self.transport.take_acl_completed();
+        if completed > 0 {
+            self.acl_in_flight = self.acl_in_flight.saturating_sub(completed);
+        }
+    }
+
+    #[inline]
+    fn is_active_link_disconnected(&self, conn_handle: u16) -> bool {
+        self.conn_handle == Some(conn_handle)
+            && self.transport.disconnect_event_seq() != self.conn_disconnect_seq
+    }
+
+    async fn wait_for_acl_credit(&mut self, conn_handle: u16) -> Result<(), BtError> {
+        let limit = self.acl_max_pkts.max(1);
+        if self.is_active_link_disconnected(conn_handle) {
+            return Err(BtError::InvalidPacket);
+        }
+        self.sync_acl_credits();
+        if self.acl_in_flight < limit {
+            return Ok(());
+        }
+
+        let deadline = Instant::now() + ACL_CREDIT_TIMEOUT;
+        loop {
+            if self.is_active_link_disconnected(conn_handle) {
+                return Err(BtError::InvalidPacket);
+            }
+            self.sync_acl_credits();
+            if self.acl_in_flight < limit {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                log_println!(
+                    "[BT] ACL credit timeout (in_flight={} max={})",
+                    self.acl_in_flight,
+                    limit
+                );
+                return Err(BtError::TxTimeout);
+            }
+            // Reset signal BEFORE re-checking atomic counters to close the ISR wakeup race.
+            self.transport.reset_acl_credit_signal();
+            if self.is_active_link_disconnected(conn_handle) {
+                return Err(BtError::InvalidPacket);
+            }
+            self.sync_acl_credits();
+            if self.acl_in_flight < limit {
+                return Ok(());
+            }
+            let remaining = deadline - now;
+            let _ = select(
+                self.transport.wait_acl_credit_signal(),
+                Timer::after(remaining),
+            )
+            .await;
+        }
+    }
+
+    async fn send_acl_fragment(
+        &mut self,
+        conn_handle: u16,
+        pb_flag: u8,
+        payload: &[u8],
+    ) -> Result<(), BtError> {
+        self.wait_for_acl_credit(conn_handle).await?;
+        self.transport
+            .send_acl(conn_handle, pb_flag, payload)
+            .await?;
+        self.acl_in_flight = self.acl_in_flight.saturating_add(1);
+        self.sync_acl_credits();
+        Ok(())
+    }
+
+    async fn send_l2cap_pdu(
+        &mut self,
+        conn_handle: u16,
+        cid: u16,
+        pdu: &[u8],
+    ) -> Result<(), BtError> {
+        let mut l2cap = [0u8; MAX_L2CAP_BUF];
+        let total_len = gatt::encode_l2cap_pdu(cid, pdu, &mut l2cap)?;
+
+        let frag_max = self.acl_data_len.clamp(27, MAX_H4_PACKET_SIZE - 5);
+        let mut offset = 0usize;
+        let mut first = true;
+        while offset < total_len {
+            let end = (offset + frag_max).min(total_len);
+            let pb_flag = if first { 0 } else { 1 };
+            self.send_acl_fragment(conn_handle, pb_flag, &l2cap[offset..end])
+                .await?;
+            offset = end;
+            first = false;
+        }
+        Ok(())
+    }
+
     /// Transmit raw bytes as ATT Handle Value Notification(s) (`0x1B` on handle `0x0014`),
-    /// chunked to `MTU - 3` bytes and fragmented across HCI ACL packets.
+    /// chunked to `MTU - 3` bytes, fragmented across HCI ACL packets, and paced by
+    /// controller ACL buffer credits (`acl_in_flight` / `acl_max_pkts`).
     pub async fn send_notify(
         &mut self,
         conn_handle: u16,
         payload: &[u8],
     ) -> Result<(), BtError> {
-        gatt::send_notify(
-            &mut self.transport,
-            conn_handle,
-            self.gatt.mtu(),
-            self.acl_data_len,
-            payload,
-        )
-        .await
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let effective_mtu = self.gatt.mtu().clamp(ATT_MIN_MTU, ATT_MAX_MTU) as usize;
+        let max_chunk = effective_mtu.saturating_sub(3).max(20);
+        let handle_le = HANDLE_RNLINK_NOTIFY_VAL.to_le_bytes();
+
+        let mut att_buf = [0u8; ATT_MAX_MTU as usize];
+        att_buf[0] = ATT_OP_HANDLE_VALUE_NTF;
+        att_buf[1] = handle_le[0];
+        att_buf[2] = handle_le[1];
+
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            let end = (offset + max_chunk).min(payload.len());
+            let chunk = &payload[offset..end];
+            att_buf[3..3 + chunk.len()].copy_from_slice(chunk);
+            self.send_l2cap_pdu(conn_handle, L2CAP_CID_ATT, &att_buf[..3 + chunk.len()])
+                .await?;
+            offset = end;
+        }
+        Ok(())
     }
 
     /// Encode and send an RNLink data frame over the active BLE notification channel.
@@ -740,16 +917,38 @@ impl BtController {
         self.gatt.mtu()
     }
 
-    /// Returns `true` when the peer has enabled RNLink GATT notifications (`0x0015`).
+    /// Returns `true` when an LE link is active and the peer has enabled RNLink GATT
+    /// notifications (`0x0015` CCCD bit 0).
     #[inline]
-    pub const fn is_notify_enabled(&self) -> bool {
-        self.gatt.notifications_enabled()
+    pub const fn is_notifications_enabled(&self) -> bool {
+        self.conn_handle.is_some() && self.gatt.notifications_enabled()
     }
 
-    /// Returns `true` after the peer completes OpenRayneo guest authentication.
+    /// Alias for [`Self::is_notifications_enabled`] kept for backwards compatibility.
+    #[inline]
+    pub const fn is_notify_enabled(&self) -> bool {
+        self.is_notifications_enabled()
+    }
+
+    /// Returns `true` when an LE link is active and the peer has completed OpenRayneo
+    /// guest authentication (`0x10` cmd 17 -> 24 -> 25).
     #[inline]
     pub const fn is_registered(&self) -> bool {
-        self.link.is_registered()
+        self.conn_handle.is_some() && self.link.is_registered()
+    }
+
+    /// Number of Host-to-Controller HCI ACL packets currently in flight awaiting
+    /// `Number_Of_Completed_Packets` (`0x13`).
+    #[inline]
+    pub fn acl_in_flight(&self) -> u16 {
+        self.acl_in_flight
+            .saturating_sub(self.transport.pending_acl_completed())
+    }
+
+    /// Maximum concurrent Host-to-Controller HCI ACL packets supported by the controller.
+    #[inline]
+    pub const fn acl_max_pkts(&self) -> u16 {
+        self.acl_max_pkts
     }
 
     /// Device identity MAC in MSB-first display order (factory NOR or `02:00:00:4E:52:01`).
@@ -812,15 +1011,8 @@ impl BtController {
                         return BtEvent::Disconnected { handle, reason };
                     }
                 } else if evt_code == EVT_NUMBER_OF_COMPLETED_PACKETS && bytes.len() >= 4 {
-                    let num_handles = bytes[3] as usize;
-                    for i in 0..num_handles {
-                        let base = 4 + i * 4;
-                        if base + 4 > bytes.len() {
-                            break;
-                        }
-                        let completed = u16::from_le_bytes([bytes[base + 2], bytes[base + 3]]);
-                        self.acl_in_flight = self.acl_in_flight.saturating_sub(completed);
-                    }
+                    let completed = count_completed_acl_packets(bytes).min(u16::MAX as u32) as u16;
+                    self.acl_in_flight = self.acl_in_flight.saturating_sub(completed);
                 }
                 BtEvent::HciEvent(pkt)
             }

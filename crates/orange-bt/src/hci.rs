@@ -80,6 +80,9 @@ const DEFAULT_TX_TIMEOUT: Duration = Duration::from_millis(500);
 static TX_DONE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static AUX_TX_DONE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static RX_CHANNEL: Channel<CriticalSectionRawMutex, H4Packet, RX_QUEUE_DEPTH> = Channel::new();
+static ACL_COMPLETED_PKTS: AtomicU32 = AtomicU32::new(0);
+static ACL_CREDIT_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static DISCONNECT_EVENT_SEQ: AtomicU32 = AtomicU32::new(0);
 
 // Diagnostic counters
 static STAT_TX_PACKETS: AtomicU32 = AtomicU32::new(0);
@@ -247,6 +250,9 @@ impl BtTransport {
         while RX_CHANNEL.try_receive().is_ok() {}
         TX_DONE_SIGNAL.reset();
         AUX_TX_DONE_SIGNAL.reset();
+        ACL_COMPLETED_PKTS.store(0, Ordering::Release);
+        ACL_CREDIT_SIGNAL.reset();
+        DISCONNECT_EVENT_SEQ.store(0, Ordering::Release);
 
         // Enable NVIC interrupt lines for BT mailbox
         nvic_enable(irq::BT_TX_DONE, 0x60);
@@ -277,6 +283,9 @@ impl BtTransport {
         while RX_CHANNEL.try_receive().is_ok() {}
         TX_DONE_SIGNAL.reset();
         AUX_TX_DONE_SIGNAL.reset();
+        ACL_COMPLETED_PKTS.store(0, Ordering::Release);
+        ACL_CREDIT_SIGNAL.reset();
+        DISCONNECT_EVENT_SEQ.store(0, Ordering::Release);
     }
 
     /// Transmit a raw H4 packet over TX channel 0 and await `BT_TX_DONE`.
@@ -439,6 +448,66 @@ impl BtTransport {
             rx_dropped: STAT_RX_DROPPED.load(Ordering::Relaxed),
         }
     }
+
+    /// Atomically take and clear the completed ACL packet count accumulated by the RX ISR
+    /// from `EVT_NUMBER_OF_COMPLETED_PACKETS` (`0x13`) events.
+    #[inline]
+    pub(crate) fn take_acl_completed(&self) -> u16 {
+        ACL_COMPLETED_PKTS
+            .swap(0, Ordering::AcqRel)
+            .min(u16::MAX as u32) as u16
+    }
+
+    /// Non-destructively read pending completed ACL packet credits accumulated in the RX ISR.
+    #[inline]
+    pub(crate) fn pending_acl_completed(&self) -> u16 {
+        ACL_COMPLETED_PKTS
+            .load(Ordering::Acquire)
+            .min(u16::MAX as u32) as u16
+    }
+
+    /// Reset the ACL credit wake signal before re-checking [`Self::take_acl_completed`].
+    #[inline]
+    pub(crate) fn reset_acl_credit_signal(&self) {
+        ACL_CREDIT_SIGNAL.reset();
+    }
+
+    /// Wait until the RX ISR reports returned ACL buffer credits (`0x13`) or a disconnect (`0x05`).
+    #[inline]
+    pub(crate) async fn wait_acl_credit_signal(&self) {
+        ACL_CREDIT_SIGNAL.wait().await;
+    }
+
+    /// Monotonic counter incremented by the RX ISR whenever a successful HCI Disconnection
+    /// Complete event (`0x04 0x05 ... status=0x00`) is enqueued.
+    #[inline]
+    pub(crate) fn disconnect_event_seq(&self) -> u32 {
+        DISCONNECT_EVENT_SEQ.load(Ordering::Acquire)
+    }
+}
+
+/// Returns `true` if `bytes` is an HCI `Number_Of_Completed_Packets` event (`0x04 0x13 ...`).
+#[inline]
+pub(crate) fn is_num_completed_packets_event(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[0] == H4PacketType::Event as u8 && bytes[1] == 0x13
+}
+
+/// Sum `Num_Completed_Packets` across all handles in an HCI `0x13` event.
+pub(crate) fn count_completed_acl_packets(bytes: &[u8]) -> u32 {
+    if !is_num_completed_packets_event(bytes) {
+        return 0;
+    }
+    let num_handles = bytes[3] as usize;
+    let mut total = 0u32;
+    for i in 0..num_handles {
+        let base = 4 + i * 4;
+        if base + 4 > bytes.len() {
+            break;
+        }
+        let completed = u16::from_le_bytes([bytes[base + 2], bytes[base + 3]]) as u32;
+        total = total.saturating_add(completed);
+    }
+    total
 }
 
 /// Check whether an inbound RX buffer pointer lies within BT SRAM or BT Exchange RAM.
@@ -472,10 +541,27 @@ unsafe fn drain_rx_descriptors() {
             for i in 0..copy_len {
                 pkt.data[i] = unsafe { read8(data_ptr.wrapping_add(i as u32)) };
             }
-            if RX_CHANNEL.try_send(pkt).is_ok() {
+            if is_num_completed_packets_event(pkt.as_slice()) {
+                let completed = count_completed_acl_packets(pkt.as_slice());
+                if completed > 0 {
+                    ACL_COMPLETED_PKTS.fetch_add(completed, Ordering::Release);
+                    ACL_CREDIT_SIGNAL.signal(());
+                }
                 STAT_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
             } else {
-                STAT_RX_DROPPED.fetch_add(1, Ordering::Relaxed);
+                let is_disconnect = pkt.len >= 7
+                    && pkt.data[0] == H4PacketType::Event as u8
+                    && pkt.data[1] == 0x05
+                    && pkt.data[3] == 0x00;
+                if RX_CHANNEL.try_send(pkt).is_ok() {
+                    STAT_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    STAT_RX_DROPPED.fetch_add(1, Ordering::Relaxed);
+                }
+                if is_disconnect {
+                    DISCONNECT_EVENT_SEQ.fetch_add(1, Ordering::Release);
+                    ACL_CREDIT_SIGNAL.signal(());
+                }
             }
         } else if length > 0 {
             STAT_RX_DROPPED.fetch_add(1, Ordering::Relaxed);
