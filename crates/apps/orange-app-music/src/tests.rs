@@ -1,0 +1,1134 @@
+use std::string::String as StdString;
+use std::vec::Vec as StdVec;
+
+use heapless::{String as HString, Vec as HVec};
+use orange_anim::{DefaultAnimBank, anim_id};
+use orange_app_sdk::{AppId, AppInput, OrangeApp, ShellCmd, ShellCmdQueue, SystemSnapshot};
+use orange_icons::Icon;
+use orange_protocol::AppPayload;
+use orange_protocol::music::{
+    LyricSyllable, MusicControl, MusicLyricLine, MusicMessage, MusicMeta,
+};
+use orange_protocol::nav::NavMessage;
+use orange_ui::{
+    DirtyTracker, HitTable, RectF, RenderBackend, StateHasher, StereoPainter, TextAlign, Tilt25D,
+    depth, luma,
+};
+
+use crate::{
+    ACTIVE_LINE_SIZE_PX, ADJACENT_LINE_SIZE_PX, DEMO_TRACK_COUNT, LYRIC_CENTER_Y, MAX_LYRIC_LINES,
+    MusicApp, SWEEP_FEATHER_PX, compute_line_sweep_progress, format_live_music_hint, format_mm_ss,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+enum MockCmd {
+    Clear(u8),
+    SetDepth(f32),
+    SetClip(Option<RectF>),
+    FillRect {
+        r: RectF,
+        luma: u8,
+        alpha: u8,
+    },
+    StrokeRect {
+        r: RectF,
+        luma: u8,
+        alpha: u8,
+    },
+    FillCircle {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        luma: u8,
+        alpha: u8,
+        depth: f32,
+    },
+    StrokeCircle {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        stroke_w: f32,
+        luma: u8,
+        alpha: u8,
+        depth: f32,
+    },
+    StrokeLine {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stroke_w: f32,
+        luma: u8,
+        alpha: u8,
+        depth: f32,
+    },
+    DrawIcon {
+        icon: Icon,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        rot_rad: f32,
+        luma: u8,
+        alpha: u8,
+        depth: f32,
+    },
+    DrawText {
+        text: StdString,
+        x: f32,
+        y: f32,
+        size_px: u8,
+        luma: u8,
+        alpha: u8,
+        align: TextAlign,
+        depth: f32,
+    },
+    DrawTextSweep {
+        text: StdString,
+        x: f32,
+        y: f32,
+        size_px: u8,
+        progress_01: f32,
+        feather_px: f32,
+        bright_luma: u8,
+        dim_luma: u8,
+        alpha: u8,
+        align: TextAlign,
+        depth: f32,
+    },
+    RadialDim {
+        cx: f32,
+        cy: f32,
+        outer_r: f32,
+        inner_factor: f32,
+        alpha: u8,
+        depth: f32,
+    },
+    EdgeFade(f32, f32, f32, f32),
+}
+
+#[derive(Default)]
+struct MockBackend {
+    cmds: StdVec<MockCmd>,
+    current_depth: f32,
+}
+
+impl MockBackend {
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl RenderBackend for MockBackend {
+    fn clear(&mut self, luma_v: u8) {
+        self.cmds.push(MockCmd::Clear(luma_v));
+    }
+
+    fn set_eye(&mut self, _eye_sign: f32, _parallax_scale: f32) {}
+
+    fn set_depth(&mut self, depth_px: f32) {
+        self.current_depth = depth_px;
+        self.cmds.push(MockCmd::SetDepth(depth_px));
+    }
+
+    fn set_clip(&mut self, clip: Option<RectF>) {
+        self.cmds.push(MockCmd::SetClip(clip));
+    }
+
+    fn set_tilt(&mut self, _tilt: Tilt25D) {}
+
+    fn fill_rect(&mut self, r: RectF, _radius: f32, luma_v: u8, alpha: u8) {
+        self.cmds.push(MockCmd::FillRect {
+            r,
+            luma: luma_v,
+            alpha,
+        });
+    }
+
+    fn stroke_rect(&mut self, r: RectF, _radius: f32, _stroke_w: f32, luma_v: u8, alpha: u8) {
+        self.cmds.push(MockCmd::StrokeRect {
+            r,
+            luma: luma_v,
+            alpha,
+        });
+    }
+
+    fn fill_linear_grad_rect(
+        &mut self,
+        _r: RectF,
+        _radius: f32,
+        _p0: (f32, f32),
+        _p1: (f32, f32),
+        _luma0: u8,
+        _luma1: u8,
+        _alpha0: u8,
+        _alpha1: u8,
+    ) {
+    }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, luma_v: u8, alpha: u8) {
+        self.cmds.push(MockCmd::FillCircle {
+            cx,
+            cy,
+            r,
+            luma: luma_v,
+            alpha,
+            depth: self.current_depth,
+        });
+    }
+
+    fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, stroke_w: f32, luma_v: u8, alpha: u8) {
+        self.cmds.push(MockCmd::StrokeCircle {
+            cx,
+            cy,
+            r,
+            stroke_w,
+            luma: luma_v,
+            alpha,
+            depth: self.current_depth,
+        });
+    }
+
+    fn stroke_arc(
+        &mut self,
+        _cx: f32,
+        _cy: f32,
+        _r: f32,
+        _start_rad: f32,
+        _sweep_rad: f32,
+        _stroke_w: f32,
+        _luma: u8,
+        _alpha: u8,
+    ) {
+    }
+
+    fn stroke_line(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stroke_w: f32,
+        _round_caps: bool,
+        luma_v: u8,
+        alpha: u8,
+    ) {
+        self.cmds.push(MockCmd::StrokeLine {
+            x0,
+            y0,
+            x1,
+            y1,
+            stroke_w,
+            luma: luma_v,
+            alpha,
+            depth: self.current_depth,
+        });
+    }
+
+    fn fill_poly(&mut self, _pts: &[(f32, f32)], _luma: u8, _alpha: u8) {}
+
+    fn stroke_polyline(
+        &mut self,
+        _pts: &[(f32, f32)],
+        _stroke_w: f32,
+        _closed: bool,
+        _luma: u8,
+        _alpha: u8,
+    ) {
+    }
+
+    fn draw_icon(
+        &mut self,
+        icon: Icon,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        rot_rad: f32,
+        luma_v: u8,
+        alpha: u8,
+    ) {
+        self.cmds.push(MockCmd::DrawIcon {
+            icon,
+            cx,
+            cy,
+            size,
+            rot_rad,
+            luma: luma_v,
+            alpha,
+            depth: self.current_depth,
+        });
+    }
+
+    fn draw_text(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        size_px: u8,
+        luma_v: u8,
+        alpha: u8,
+        align: TextAlign,
+    ) {
+        self.cmds.push(MockCmd::DrawText {
+            text: StdString::from(text),
+            x,
+            y,
+            size_px,
+            luma: luma_v,
+            alpha,
+            align,
+            depth: self.current_depth,
+        });
+    }
+
+    fn draw_text_sweep(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        size_px: u8,
+        progress_01: f32,
+        feather_px: f32,
+        bright_luma: u8,
+        dim_luma: u8,
+        alpha: u8,
+        align: TextAlign,
+    ) {
+        self.cmds.push(MockCmd::DrawTextSweep {
+            text: StdString::from(text),
+            x,
+            y,
+            size_px,
+            progress_01,
+            feather_px,
+            bright_luma,
+            dim_luma,
+            alpha,
+            align,
+            depth: self.current_depth,
+        });
+    }
+
+    fn measure_text(&self, text: &str, size_px: u8) -> (f32, f32) {
+        let count = text.chars().count() as f32;
+        (count * f32::from(size_px) * 0.75, f32::from(size_px))
+    }
+
+    fn apply_radial_dim(&mut self, cx: f32, cy: f32, outer_r: f32, inner_factor: f32, alpha: u8) {
+        self.cmds.push(MockCmd::RadialDim {
+            cx,
+            cy,
+            outer_r,
+            inner_factor,
+            alpha,
+            depth: self.current_depth,
+        });
+    }
+
+    fn apply_edge_fade(&mut self, left: f32, right: f32, top: f32, bottom: f32) {
+        self.cmds.push(MockCmd::EdgeFade(left, right, top, bottom));
+    }
+}
+
+fn hs<const N: usize>(s: &str) -> HString<N> {
+    let mut out = HString::new();
+    out.push_str(s).expect("string fits capacity");
+    out
+}
+
+fn approx(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+fn make_line(index: u16, start_ms: u32, dur_ms: u16, text: &str) -> MusicLyricLine {
+    MusicLyricLine {
+        line_index: index,
+        start_ms,
+        dur_ms,
+        text: hs(text),
+        syllables: HVec::new(),
+    }
+}
+
+fn render_once(
+    app: &mut MusicApp,
+    sys: &SystemSnapshot,
+    anim: &mut DefaultAnimBank,
+    dt_s: f32,
+) -> (MockBackend, HitTable<32>) {
+    anim.begin_frame(dt_s);
+    let mut mock = MockBackend::new();
+    let mut hits = HitTable::<32>::new();
+    {
+        let mut painter = StereoPainter::new(&mut mock);
+        app.render(&mut painter, sys, anim, &mut hits);
+    }
+    anim.end_frame();
+    (mock, hits)
+}
+
+#[test]
+fn compute_line_sweep_progress_syllable_accurate_and_linear_fallback() {
+    // 6-character Chinese line with inter-syllable gaps and varying durations.
+    let mut syllables = HVec::new();
+    syllables
+        .push(LyricSyllable {
+            char_start: 0,
+            char_len: 1,
+            offset_ms: 0,
+            dur_ms: 300,
+        })
+        .unwrap();
+    syllables
+        .push(LyricSyllable {
+            char_start: 1,
+            char_len: 1,
+            offset_ms: 320,
+            dur_ms: 300,
+        })
+        .unwrap();
+    syllables
+        .push(LyricSyllable {
+            char_start: 2,
+            char_len: 2, // multi-char syllable ("的小")
+            offset_ms: 650,
+            dur_ms: 400,
+        })
+        .unwrap();
+    syllables
+        .push(LyricSyllable {
+            char_start: 4,
+            char_len: 2, // multi-char syllable ("黄花")
+            offset_ms: 1100,
+            dur_ms: 600,
+        })
+        .unwrap();
+
+    let line = MusicLyricLine {
+        line_index: 0,
+        start_ms: 10_000,
+        dur_ms: 2_000,
+        text: hs("故事的小黄花"),
+        syllables,
+    };
+
+    // Before line starts
+    assert!(approx(compute_line_sweep_progress(&line, 9_500), 0.0, 1e-5));
+    assert!(approx(
+        compute_line_sweep_progress(&line, 10_000),
+        0.0,
+        1e-5
+    ));
+
+    // Halfway through char 0 [0..300ms] => 0.5 / 6
+    assert!(approx(
+        compute_line_sweep_progress(&line, 10_150),
+        0.5 / 6.0,
+        1e-5
+    ));
+
+    // Inter-syllable rest [300..320ms] => holds cleanly at 1.0 / 6
+    assert!(approx(
+        compute_line_sweep_progress(&line, 10_310),
+        1.0 / 6.0,
+        1e-5
+    ));
+
+    // Halfway through char 1 [320..620ms] => 1.5 / 6 = 0.25
+    assert!(approx(
+        compute_line_sweep_progress(&line, 10_470),
+        1.5 / 6.0,
+        1e-5
+    ));
+
+    // Halfway through 2-char syllable [2..4] at 650 + 200 = 850ms => 3.0 / 6 = 0.5
+    assert!(approx(
+        compute_line_sweep_progress(&line, 10_850),
+        0.5,
+        1e-5
+    ));
+
+    // Three-quarters through final 2-char syllable [4..6] at 1100 + 450 = 1550ms => 5.5 / 6
+    assert!(approx(
+        compute_line_sweep_progress(&line, 11_550),
+        5.5 / 6.0,
+        1e-5
+    ));
+
+    // Completed at end of final syllable & beyond
+    assert!(approx(
+        compute_line_sweep_progress(&line, 11_700),
+        1.0,
+        1e-5
+    ));
+    assert!(approx(
+        compute_line_sweep_progress(&line, 13_000),
+        1.0,
+        1e-5
+    ));
+
+    // Empty syllables => linear fallback over dur_ms
+    let linear_line = make_line(1, 20_000, 4_000, "线性歌词测试");
+    assert!(approx(
+        compute_line_sweep_progress(&linear_line, 19_999),
+        0.0,
+        1e-5
+    ));
+    assert!(approx(
+        compute_line_sweep_progress(&linear_line, 21_000),
+        0.25,
+        1e-5
+    ));
+    assert!(approx(
+        compute_line_sweep_progress(&linear_line, 22_000),
+        0.50,
+        1e-5
+    ));
+    assert!(approx(
+        compute_line_sweep_progress(&linear_line, 24_000),
+        1.0,
+        1e-5
+    ));
+    assert!(approx(
+        compute_line_sweep_progress(&linear_line, 29_000),
+        1.0,
+        1e-5
+    ));
+
+    // Edge cases: empty text and zero dur_ms
+    let empty_line = make_line(2, 5_000, 1_000, "");
+    assert!(approx(
+        compute_line_sweep_progress(&empty_line, 5_500),
+        0.0,
+        1e-5
+    ));
+    let zero_dur = make_line(3, 5_000, 0, "瞬时");
+    assert!(approx(
+        compute_line_sweep_progress(&zero_dur, 5_001),
+        1.0,
+        1e-5
+    ));
+}
+
+#[test]
+fn spring_scroll_glides_smoothly_without_hard_jump_on_line_transition() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+
+    // Pause so we control exact timestamps deterministically.
+    let mut cmds = ShellCmdQueue::new();
+    app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+    assert!(!app.playing());
+
+    // First render snaps initial line positions cleanly at line 0 ("故事的小黄花").
+    app.set_position_ms(29_000);
+    assert_eq!(app.active_line_index(), Some(0));
+    let (frame0, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+
+    let line0_initial = frame0
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawTextSweep {
+                text,
+                y,
+                size_px,
+                depth: d,
+                ..
+            } if text == "故事的小黄花" => Some((*y, *size_px, *d)),
+            _ => None,
+        })
+        .expect("active line 0 rendered via draw_text_sweep");
+    assert!(approx(line0_initial.0, LYRIC_CENTER_Y, 0.1));
+    assert_eq!(line0_initial.1, ACTIVE_LINE_SIZE_PX as u8);
+    assert!(approx(line0_initial.2, depth::ELEVATED, 1e-4));
+
+    let line1_initial = frame0
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawText {
+                text,
+                y,
+                size_px,
+                depth: d,
+                ..
+            } if text == "从出生那年就飘着" => Some((*y, *size_px, *d)),
+            _ => None,
+        })
+        .expect("adjacent line 1 rendered below center");
+    assert!(approx(line1_initial.0, LYRIC_CENTER_Y + 29.0, 0.1));
+    assert_eq!(line1_initial.1, ADJACENT_LINE_SIZE_PX as u8);
+    assert!(approx(line1_initial.2, depth::SURFACE, 1e-4));
+
+    // Settle initial pause pulse so only line transition triggers animation.
+    for _ in 0..120 {
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    assert!(!anim.has_active());
+
+    // Cross into line 1's timestamp (31_600 ms): active_line transitions 0 -> 1.
+    app.set_position_ms(31_650);
+    assert_eq!(app.active_line_index(), Some(1));
+
+    // Frame immediately after transition: MUST NOT hard-jump!
+    let (frame_t0, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    assert!(
+        anim.has_active(),
+        "line transition must activate AnimBank springs"
+    );
+
+    let line1_y_t0 = frame_t0
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawTextSweep { text, y, .. } if text == "从出生那年就飘着" => {
+                Some(*y)
+            }
+            _ => None,
+        })
+        .expect("line 1 now active");
+    assert!(
+        line1_y_t0 > LYRIC_CENTER_Y + 20.0,
+        "line 1 must start smoothly near +29px rather than hard-jumping to center, got {line1_y_t0}"
+    );
+
+    // Step 10 frames (~166 ms): verify line 1 glides smoothly upward, scales up, and rises in depth.
+    let mut prev_y = line1_y_t0;
+    let mut mid_scale = 0.0f32;
+    let mut mid_depth = 0.0f32;
+    for _ in 0..10 {
+        let (frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+        let (cur_y, cur_d) = frame
+            .cmds
+            .iter()
+            .find_map(|c| match c {
+                MockCmd::DrawTextSweep {
+                    text, y, depth: d, ..
+                } if text == "从出生那年就飘着" => Some((*y, *d)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(cur_y <= prev_y, "line 1 should glide monotonically upward");
+        prev_y = cur_y;
+        mid_depth = cur_d;
+        mid_scale = anim.get(anim_id!("lyric_scale", 1u16)).unwrap();
+    }
+    assert!(
+        prev_y < line1_y_t0 && prev_y > LYRIC_CENTER_Y + 2.0,
+        "mid-transition line 1 should be partway between 139 and 110, got {prev_y}"
+    );
+    assert!(
+        mid_scale > ADJACENT_LINE_SIZE_PX && mid_scale < ACTIVE_LINE_SIZE_PX,
+        "mid-transition scale should smoothly expand 14 -> 18, got {mid_scale}"
+    );
+    assert!(
+        mid_depth > depth::SURFACE && mid_depth < depth::ELEVATED,
+        "mid-transition depth should float smoothly SURFACE -> ELEVATED, got {mid_depth}"
+    );
+
+    // Let springs settle completely (~1.5s of frames).
+    let mut final_frame = MockBackend::new();
+    for _ in 0..90 {
+        let (frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+        final_frame = frame;
+    }
+    assert!(!anim.has_active(), "lyric springs must settle cleanly");
+
+    let settled_line1 = final_frame
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawTextSweep {
+                text,
+                y,
+                size_px,
+                depth: d,
+                ..
+            } if text == "从出生那年就飘着" => Some((*y, *size_px, *d)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(approx(settled_line1.0, LYRIC_CENTER_Y, 0.1));
+    assert_eq!(settled_line1.1, ACTIVE_LINE_SIZE_PX as u8);
+    assert!(approx(settled_line1.2, depth::ELEVATED, 1e-3));
+
+    let settled_line0 = final_frame
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawText {
+                text,
+                y,
+                size_px,
+                depth: d,
+                ..
+            } if text == "故事的小黄花" => Some((*y, *size_px, *d)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(approx(settled_line0.0, LYRIC_CENTER_Y - 29.0, 0.1));
+    assert_eq!(settled_line0.1, ADJACENT_LINE_SIZE_PX as u8);
+    assert!(approx(settled_line0.2, depth::SURFACE, 1e-3));
+}
+
+#[test]
+fn protocol_meta_lyric_line_ring_eviction_and_clear_lyrics() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    assert_eq!(app.id(), AppId::Music);
+    assert!(!app.live_mode());
+    assert_eq!(app.title(), "晴天");
+
+    // Non-music payloads must be ignored cleanly.
+    app.on_protocol(&AppPayload::Nav(NavMessage::Stop), &sys, &mut cmds);
+    assert!(!app.live_mode());
+    assert!(cmds.is_empty());
+
+    // Live MusicMeta switches out of demo mode, clears demo lyrics, and emits live hint.
+    let meta = MusicMeta {
+        playing: true,
+        volume_pct: 64,
+        duration_ms: 223_000,
+        position_ms: 15_000,
+        title: hs("稻香"),
+        artist: hs("周杰伦"),
+    };
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::Meta(meta)),
+        &sys,
+        &mut cmds,
+    );
+    assert!(app.live_mode());
+    assert_eq!(app.title(), "稻香");
+    assert_eq!(app.artist(), "周杰伦");
+    assert_eq!(app.volume_pct(), 64);
+    assert_eq!(app.duration_ms(), 223_000);
+    assert_eq!(app.position_ms(), 15_000);
+    assert!(
+        app.lines().is_empty(),
+        "demo lyrics cleared on live takeover"
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ShellCmd::SetLiveMusicHint(h) if h.as_str() == "♪ 稻香 - 周杰伦"
+    )));
+
+    // Insert lines out of order and update duplicate line_index in place.
+    cmds.clear();
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::LyricLine(make_line(
+            2,
+            18_000,
+            2_500,
+            "笑一个吧功成名就不是目的",
+        ))),
+        &sys,
+        &mut cmds,
+    );
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::LyricLine(make_line(
+            0,
+            12_000,
+            2_500,
+            "对这个世界如果你有太多的抱怨",
+        ))),
+        &sys,
+        &mut cmds,
+    );
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::LyricLine(make_line(
+            1,
+            15_000,
+            2_500,
+            "跌倒了就不敢继续往前走",
+        ))),
+        &sys,
+        &mut cmds,
+    );
+    // Replace line 1 in place with updated text.
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::LyricLine(make_line(
+            1,
+            14_800,
+            2_800,
+            "跌倒了就不敢继续往前走（更新）",
+        ))),
+        &sys,
+        &mut cmds,
+    );
+    assert_eq!(app.lines().len(), 3);
+    assert_eq!(app.lines()[0].line_index, 0);
+    assert_eq!(app.lines()[1].line_index, 1);
+    assert_eq!(
+        app.lines()[1].text.as_str(),
+        "跌倒了就不敢继续往前走（更新）"
+    );
+    assert_eq!(app.lines()[2].line_index, 2);
+    assert_eq!(app.active_line_index(), Some(1));
+
+    // Stream 20 total lines (indices 0..20) => capped cleanly at MAX_LYRIC_LINES (16), retaining 4..20.
+    for idx in 3u16..20 {
+        app.on_protocol(
+            &AppPayload::Music(MusicMessage::LyricLine(make_line(
+                idx,
+                12_000 + u32::from(idx) * 3_000,
+                2_500,
+                "滑动窗口测试行",
+            ))),
+            &sys,
+            &mut cmds,
+        );
+    }
+    assert_eq!(app.lines().len(), MAX_LYRIC_LINES);
+    assert_eq!(app.lines().first().unwrap().line_index, 4);
+    assert_eq!(app.lines().last().unwrap().line_index, 19);
+
+    // ClearLyrics wipes the ring and renders a clean empty placeholder without panicking.
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::ClearLyrics),
+        &sys,
+        &mut cmds,
+    );
+    assert!(app.lines().is_empty());
+    assert!(app.active_line().is_none());
+
+    let (empty_frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    assert!(empty_frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText { text, .. } if text == "等待歌词同步…"
+    )));
+}
+
+#[test]
+fn inputs_temple_tap_crown_press_and_crown_rotate() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    // Capabilities strictly disable IMU pointer & nod confirm.
+    let caps = app.capabilities();
+    assert!(!caps.imu_pointer);
+    assert!(!caps.uses_imu_spatial);
+    assert!(!caps.allow_nod_confirm);
+    assert!(caps.continuous_render);
+
+    // TempleTap => Pause + SendMusicControl(TogglePlay) + central Pause pulse.
+    app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+    assert!(!app.playing());
+    assert!(!app.capabilities().continuous_render);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, ShellCmd::SendMusicControl(MusicControl::TogglePlay)))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ShellCmd::SetLiveMusicHint(h) if h.as_str() == "♪ 晴天 - 周杰伦"
+    )));
+
+    let (pulse_frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    assert!(pulse_frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::RadialDim { depth: d, .. } if approx(*d, depth::HOVER, 1e-4)
+    )));
+    assert!(pulse_frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawIcon {
+            icon: Icon::Pause,
+            depth: d,
+            ..
+        } if approx(*d, depth::HOVER, 1e-4)
+    )));
+
+    // CrownPress => Play + SendMusicControl(TogglePlay) + central Play pulse.
+    cmds.clear();
+    app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
+    assert!(app.playing());
+    assert!(app.capabilities().continuous_render);
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        cmds[0],
+        ShellCmd::SendMusicControl(MusicControl::TogglePlay)
+    ));
+
+    // CrownRotate(+1) => Next + demo switches 晴天 -> 富士山下 + updated live hint.
+    cmds.clear();
+    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, ShellCmd::SendMusicControl(MusicControl::Next)))
+    );
+    assert_eq!(app.title(), "富士山下");
+    assert_eq!(app.artist(), "陈奕迅");
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ShellCmd::SetLiveMusicHint(h) if h.as_str() == "♪ 富士山下 - 陈奕迅"
+    )));
+
+    // CrownRotate(-1) => Prev + demo switches 富士山下 -> 晴天.
+    cmds.clear();
+    app.on_input(AppInput::CrownRotate(-1), &sys, &mut anim, &mut cmds);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, ShellCmd::SendMusicControl(MusicControl::Prev)))
+    );
+    assert_eq!(app.title(), "晴天");
+    assert_eq!(app.artist(), "周杰伦");
+
+    // CrownRotate(0) => no-op.
+    cmds.clear();
+    app.on_input(AppInput::CrownRotate(0), &sys, &mut anim, &mut cmds);
+    assert!(cmds.is_empty());
+
+    // In live mode, CrownRotate(+1) sends Next without clobbering the live track title.
+    let meta = MusicMeta {
+        playing: true,
+        volume_pct: 80,
+        duration_ms: 210_000,
+        position_ms: 10_000,
+        title: hs("七里香"),
+        artist: hs("周杰伦"),
+    };
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::Meta(meta)),
+        &sys,
+        &mut cmds,
+    );
+    cmds.clear();
+    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, ShellCmd::SendMusicControl(MusicControl::Next)))
+    );
+    assert_eq!(app.title(), "七里香");
+}
+
+#[test]
+fn paused_state_disables_continuous_render_and_sleeps_dirty_tracker() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut dirty = DirtyTracker::new();
+
+    // Pause playback.
+    app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+    assert!(!app.capabilities().continuous_render);
+
+    // Run until pause pulse & note tilt settle completely.
+    for _ in 0..120 {
+        cmds.clear();
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    assert!(!anim.has_active());
+
+    let mut h1 = StateHasher::new();
+    app.state_hash(&mut h1);
+    let hash1 = h1.finish();
+
+    dirty.update(
+        hash1,
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    dirty.mark_rendered();
+
+    // Advance additional idle ticks while paused -> hash stays identical and DirtyTracker sleeps!
+    for _ in 0..10 {
+        cmds.clear();
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        let mut h = StateHasher::new();
+        app.state_hash(&mut h);
+        let hash = h.finish();
+        assert_eq!(hash, hash1);
+        dirty.update(
+            hash,
+            anim.has_active(),
+            app.capabilities().continuous_render,
+        );
+        assert!(
+            !dirty.needs_render(),
+            "paused & settled QQ Music must perform ZERO redraws"
+        );
+    }
+}
+
+#[test]
+fn mock_backend_renders_decardified_layout_sweep_and_edge_fade() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+
+    // Position halfway into syllable 1 of "故事的小黄花" (start_ms=28_500, syl1=[320..660]).
+    app.set_position_ms(28_500 + 490);
+    let expected_sweep = compute_line_sweep_progress(app.active_line().unwrap(), app.position_ms());
+    assert!(expected_sweep > 0.2 && expected_sweep < 0.3);
+
+    let (mock, hits) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+
+    // Zero pointer hit targets (no IMU pointer!).
+    assert!(hits.is_empty());
+
+    // Strictly de-cardified: zero boxed card rectangles!
+    assert!(
+        !mock
+            .cmds
+            .iter()
+            .any(|c| matches!(c, MockCmd::StrokeRect { .. }))
+    );
+    assert!(
+        !mock
+            .cmds
+            .iter()
+            .any(|c| matches!(c, MockCmd::FillRect { .. }))
+    );
+
+    // Active line drawn via draw_text_sweep with expected progress, feather=24, BRIGHT/DIM, ELEVATED.
+    assert!(mock.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawTextSweep {
+            text,
+            size_px: 18,
+            progress_01,
+            feather_px,
+            bright_luma: luma::BRIGHT,
+            dim_luma: luma::DIM,
+            align: TextAlign::Center,
+            depth: d,
+            ..
+        } if text == "故事的小黄花"
+            && approx(*progress_01, expected_sweep, 1e-4)
+            && approx(*feather_px, SWEEP_FEATHER_PX, 1e-4)
+            && approx(*d, depth::ELEVATED, 1e-4)
+    )));
+
+    // Waveguide edge fade applied with exact margins (24, 24, 36, 28).
+    assert!(mock.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::EdgeFade(l, r, t, b)
+            if approx(*l, 24.0, 1e-4)
+            && approx(*r, 24.0, 1e-4)
+            && approx(*t, 36.0, 1e-4)
+            && approx(*b, 28.0, 1e-4)
+    )));
+
+    // Header: Icon::MusicNote + "晴天 · 周杰伦".
+    assert!(mock.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawIcon {
+            icon: Icon::MusicNote,
+            ..
+        }
+    )));
+    assert!(mock.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText { text, .. } if text == "晴天 · 周杰伦"
+    )));
+
+    // Bottom: progress hairline + playhead dot + timestamps + Play/SkipPrev/SkipNext icons.
+    assert!(
+        mock.cmds
+            .iter()
+            .any(|c| matches!(c, MockCmd::StrokeLine { .. }))
+    );
+    assert!(
+        mock.cmds
+            .iter()
+            .any(|c| matches!(c, MockCmd::FillCircle { .. }))
+    );
+    assert!(mock.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText { text, align: TextAlign::Left, .. } if text == "00:28"
+    )));
+    assert!(mock.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText { text, align: TextAlign::Right, .. } if text == "04:29"
+    )));
+    assert!(mock.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawIcon {
+            icon: Icon::Play,
+            ..
+        }
+    )));
+    assert!(mock.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawIcon {
+            icon: Icon::SkipPrev,
+            ..
+        }
+    )));
+    assert!(mock.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawIcon {
+            icon: Icon::SkipNext,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn demo_tracks_integrity_and_auto_cycle() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    for idx in 0..DEMO_TRACK_COUNT {
+        assert_eq!(app.demo_track_idx(), idx);
+        assert!(!app.title().is_empty());
+        assert!(!app.artist().is_empty());
+        assert!(app.lines().len() >= 6);
+
+        let mut prev_start = 0u32;
+        for (i, line) in app.lines().iter().enumerate() {
+            assert_eq!(line.line_index as usize, i);
+            assert!(line.start_ms >= prev_start);
+            prev_start = line.start_ms;
+            let char_count = line.text.chars().count();
+            assert!(!line.syllables.is_empty());
+            for s in &line.syllables {
+                assert!(usize::from(s.char_start) + usize::from(s.char_len) <= char_count);
+            }
+        }
+
+        // Advance to just before demo track end and tick past it -> cycles cleanly to next demo track!
+        let last = app.lines().last().unwrap();
+        let end_ms = last.start_ms + u32::from(last.dur_ms) + 1_900;
+        app.set_position_ms(end_ms);
+        cmds.clear();
+        app.tick(0.2, &sys, &mut anim, &mut cmds);
+        assert_eq!(app.demo_track_idx(), (idx + 1) % DEMO_TRACK_COUNT);
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, ShellCmd::SetLiveMusicHint(_)))
+        );
+    }
+}
+
+#[test]
+fn formatting_helpers_mm_ss_and_hint_utf8_safe() {
+    assert_eq!(format_mm_ss(0).as_str(), "00:00");
+    assert_eq!(format_mm_ss(48_320).as_str(), "00:48");
+    assert_eq!(format_mm_ss(269_000).as_str(), "04:29");
+    assert_eq!(format_mm_ss(3_661_000).as_str(), "61:01");
+
+    assert_eq!(
+        format_live_music_hint("晴天", "周杰伦").as_str(),
+        "♪ 晴天 - 周杰伦"
+    );
+    assert_eq!(format_live_music_hint("晴天", "").as_str(), "♪ 晴天");
+    assert_eq!(format_live_music_hint("", "周杰伦").as_str(), "");
+
+    // Long CJK metadata must truncate safely on UTF-8 char boundaries without panicking.
+    let long_title = "这是一首名字非常非常非常长用来验证截断边界的中文测试歌曲";
+    let long_artist = "一位名字也很长的华语流行歌手";
+    let hint = format_live_music_hint(long_title, long_artist);
+    assert!(hint.len() <= 64);
+    assert!(hint.starts_with("♪ "));
+}
