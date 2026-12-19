@@ -4,7 +4,8 @@
 //!
 //! Pure, de-cardified monochrome green waveguide media experience:
 //! - **Zero IMU pointer**: effortless physical controls (`TempleTap` / `CrownPress` toggle
-//!   Play/Pause with a central vector icon pulse; `CrownRotate(+/-)` skips Next/Prev track).
+//!   Play/Pause with a central vector icon pulse and tactile bottom icon bounce;
+//!   `CrownRotate(+/-)` skips Next/Prev track with a directional `±70 px` spring slide & fade).
 //! - **Spring-scrolled lyrics**: per-line `AnimBank` springs (`lyric_y`, `lyric_scale`,
 //!   `lyric_alpha`, `lyric_depth`) glide lines smoothly upward without hard jumps while
 //!   elevating the active line in binocular stereo depth (`depth::SURFACE -> depth::ELEVATED`).
@@ -18,7 +19,8 @@ use core::fmt::Write;
 
 use heapless::{String, Vec};
 use orange_anim::{
-    AnimId, DefaultAnimBank, SpringPreset, anim_id, clamp, clamp01, inv_lerp, lerp, smoothstep,
+    AnimId, DefaultAnimBank, EaseKind, SpringPreset, anim_id, clamp, clamp01, inv_lerp, lerp,
+    smoothstep,
 };
 use orange_app_sdk::{
     AppCapabilities, AppId, AppInput, OrangeApp, ShellCmd, ShellCmdQueue, SystemSnapshot,
@@ -28,7 +30,7 @@ use orange_protocol::AppPayload;
 use orange_protocol::music::{MusicControl, MusicLyricLine, MusicMessage, MusicMeta};
 use orange_ui::{
     HitTable, RectF, RenderBackend, StateHasher, StereoPainter, TextAlign, VIEWPORT_CX, VIEWPORT_W,
-    depth, draw_progress_line, luma,
+    VisualProps, depth, draw_progress_line, luma,
 };
 
 mod demo;
@@ -90,6 +92,22 @@ const BLE_POS_SLEW_SNAP_EPS_MS: f32 = 0.5;
 /// Retained animation identifiers for non-lyric micro-motion.
 const ID_PULSE: AnimId = anim_id!("music_pulse");
 const ID_NOTE_TILT: AnimId = anim_id!("music_note_tilt");
+const ID_TRACK_SLIDE_X: AnimId = anim_id!("music_track_slide_x");
+const ID_TRACK_FADE: AnimId = anim_id!("music_track_fade");
+const ID_PLAY_ICON_SCALE: AnimId = anim_id!("music_play_icon_scale");
+
+/// Directional horizontal slide offset (px) for track-switch transitions (`+70` Next, `-70` Prev).
+pub const TRACK_SLIDE_OFFSET_PX: f32 = 70.0;
+
+/// Initial normalized opacity for smooth `EaseOutCubic` track-switch fade-in (`0.25 -> 1.0`).
+pub const TRACK_FADE_START: f32 = 0.25;
+
+/// Duration (seconds) of the smooth `EaseOutCubic` track-switch fade-in (`0.24 s`).
+pub const TRACK_FADE_DURATION_S: f32 = 0.24;
+
+/// Velocity impulse applied to `ID_PLAY_ICON_SCALE` (`SpringPreset::Bouncy`, `k=240, c=16`)
+/// on `TogglePlay` so the bottom Play/Pause icon pops `1.0 -> ~1.24 -> 1.0`.
+const PLAY_ICON_BOUNCE_IMPULSE: f32 = 6.95;
 
 /// Compute exact normalized horizontal sweep progress (`0.0..=1.0`) for `line` at `pos_ms`.
 ///
@@ -263,6 +281,17 @@ pub struct MusicApp {
     pulse_icon: Icon,
     pulse_active: bool,
     pulse_revision: u32,
+    /// Pending directional horizontal slide start (`+70.0` Next, `-70.0` Prev) queued by
+    /// `on_protocol` (`apply_meta`) until an `AnimBank` is available in `tick` / `render`.
+    pending_track_slide: Option<f32>,
+    /// Last manual skip direction (`+1` Next, `-1` Prev, `0` default Next) in live mode.
+    pending_skip_dir: i8,
+    /// Whether `ID_TRACK_SLIDE_X` & `ID_TRACK_FADE` have been initialized in `AnimBank`.
+    track_transition_active: bool,
+    /// Monotonic revision bumped on every track-switch transition for `StateHasher`.
+    track_transition_revision: u32,
+    /// Whether `ID_PLAY_ICON_SCALE` has been initialized by a `TogglePlay` bounce impulse.
+    play_icon_bounce_active: bool,
     /// Monotonic revision bumped on lyric buffer or track mutations for `StateHasher`.
     lyrics_revision: u32,
     /// Subtle continuous rhythmic sway phase for the header `Icon::MusicNote` while playing.
@@ -296,6 +325,11 @@ impl MusicApp {
             pulse_icon: Icon::Play,
             pulse_active: false,
             pulse_revision: 0,
+            pending_track_slide: None,
+            pending_skip_dir: 0,
+            track_transition_active: false,
+            track_transition_revision: 0,
+            play_icon_bounce_active: false,
             lyrics_revision: 0,
             note_phase_rad: 0.0,
         };
@@ -387,17 +421,19 @@ impl MusicApp {
         self.playing && (!self.live_mode || self.position_ms_f < self.duration_ms as f32)
     }
 
-    /// Load a built-in demo track by modulo index and reset lyric scroll cleanly.
+    /// Load a built-in demo track by modulo index in-place and reset lyric scroll cleanly.
     fn load_demo_track(&mut self, index: usize) {
         let idx = index % DEMO_TRACK_COUNT;
-        let track = demo::build_demo_track(idx);
+        let timing = demo::populate_demo_track(
+            idx,
+            &mut self.title,
+            &mut self.artist,
+            &mut self.lines,
+        );
         self.demo_track_idx = idx;
-        self.title = track.title;
-        self.artist = track.artist;
-        self.duration_ms = track.duration_ms;
-        self.position_ms_f = track.initial_pos_ms as f32;
+        self.duration_ms = timing.duration_ms;
+        self.position_ms_f = timing.initial_pos_ms as f32;
         self.pos_slew_error_ms = 0.0;
-        self.lines = track.lines;
         self.scroll_needs_snap = true;
         self.hint_dirty = true;
         self.lyrics_revision = self.lyrics_revision.wrapping_add(1);
@@ -419,11 +455,21 @@ impl MusicApp {
     /// Apply an inbound [`MusicMeta`] packet from the Companion App.
     fn apply_meta(&mut self, meta: &MusicMeta, cmds: &mut ShellCmdQueue) {
         let first_live = !self.live_mode;
-        let track_changed = first_live || self.title != meta.title || self.artist != meta.artist;
+        let title_changed = self.title != meta.title;
+        let track_changed = first_live || title_changed || self.artist != meta.artist;
         self.enter_live_mode_if_needed();
 
         if track_changed {
             self.hint_dirty = true;
+        }
+        if title_changed {
+            let start_x = if self.pending_skip_dir < 0 {
+                -TRACK_SLIDE_OFFSET_PX
+            } else {
+                TRACK_SLIDE_OFFSET_PX
+            };
+            self.pending_skip_dir = 0;
+            self.queue_track_transition(start_x);
         }
 
         self.playing = meta.playing;
@@ -503,6 +549,53 @@ impl MusicApp {
         let _ = anim.spring(ID_PULSE, 0.0, SpringPreset::Slow);
     }
 
+    /// Trigger a brief tactile spring bounce (`1.0 -> ~1.24 -> 1.0`) on the bottom Play/Pause icon.
+    fn trigger_play_icon_bounce(&mut self, anim: &mut DefaultAnimBank) {
+        self.play_icon_bounce_active = true;
+        anim.snap(ID_PLAY_ICON_SCALE, 1.0);
+        let _ = anim.spring(ID_PLAY_ICON_SCALE, 1.0, SpringPreset::Bouncy);
+        anim.impulse(ID_PLAY_ICON_SCALE, PLAY_ICON_BOUNCE_IMPULSE);
+    }
+
+    /// Queue a directional track-switch slide & fade when `AnimBank` is unavailable (e.g. `on_protocol`).
+    fn queue_track_transition(&mut self, start_x: f32) {
+        self.pending_track_slide = Some(start_x);
+        self.track_transition_revision = self.track_transition_revision.wrapping_add(1);
+    }
+
+    /// Immediately launch the directional track-switch slide (`±70 px -> 0`) and `EaseOutCubic`
+    /// opacity fade (`0.25 -> 1.0`, `0.24 s`), bumping `track_transition_revision` for `StateHasher`.
+    fn trigger_track_transition(&mut self, start_x: f32, anim: &mut DefaultAnimBank) {
+        self.track_transition_revision = self.track_transition_revision.wrapping_add(1);
+        self.start_track_transition(start_x, anim);
+    }
+
+    /// Prime `ID_TRACK_SLIDE_X` and `ID_TRACK_FADE` in `AnimBank` without mutating `state_hash` fields.
+    fn start_track_transition(&mut self, start_x: f32, anim: &mut DefaultAnimBank) {
+        self.pending_track_slide = None;
+        self.track_transition_active = true;
+        anim.snap(ID_TRACK_SLIDE_X, start_x);
+        let _ = anim.spring(ID_TRACK_SLIDE_X, 0.0, SpringPreset::Snappy);
+        anim.remove(ID_TRACK_FADE);
+        let _ = anim.tween(
+            ID_TRACK_FADE,
+            TRACK_FADE_START,
+            1.0,
+            TRACK_FADE_DURATION_S,
+            EaseKind::EaseOutCubic,
+        );
+    }
+
+    /// Sample the current track-switch horizontal slide offset (px) and opacity multiplier (`0..=1`).
+    fn sample_track_transition(&self, anim: &mut DefaultAnimBank) -> (f32, f32) {
+        if !self.track_transition_active {
+            return (0.0, 1.0);
+        }
+        let slide_x = anim.spring(ID_TRACK_SLIDE_X, 0.0, SpringPreset::Snappy);
+        let fade = anim.tween(ID_TRACK_FADE, 1.0, 1.0, 0.0, EaseKind::EaseOutCubic);
+        (slide_x, clamp01(fade))
+    }
+
     /// Emit `ShellCmd::SetLiveMusicHint` whenever the active track metadata changed.
     fn emit_live_hint_if_dirty(&mut self, cmds: &mut ShellCmdQueue) {
         if !self.hint_dirty {
@@ -519,32 +612,40 @@ impl MusicApp {
         &mut self,
         painter: &mut StereoPainter<'_, B>,
         anim: &mut DefaultAnimBank,
+        track_slide_x: f32,
+        track_fade: f32,
     ) {
+        let track_props = VisualProps::IDENTITY
+            .with_offset(track_slide_x, 0.0)
+            .with_opacity(track_fade);
+
         if self.lines.is_empty() {
-            painter.with_abs_depth(depth::SURFACE, |painter| {
-                painter.draw_icon(
-                    Icon::MusicNote,
-                    VIEWPORT_CX,
-                    LYRIC_CENTER_Y - 18.0,
-                    16.0,
-                    0.0,
-                    luma::SUBTLE,
-                    150,
-                );
-                let msg = if self.playing {
-                    "等待歌词同步…"
-                } else {
-                    "暂无歌词"
-                };
-                painter.draw_text(
-                    msg,
-                    VIEWPORT_CX,
-                    LYRIC_CENTER_Y + 6.0,
-                    14,
-                    luma::DIM,
-                    160,
-                    TextAlign::Center,
-                );
+            painter.with_layer(track_props, |painter| {
+                painter.with_abs_depth(depth::SURFACE, |painter| {
+                    painter.draw_icon(
+                        Icon::MusicNote,
+                        VIEWPORT_CX,
+                        LYRIC_CENTER_Y - 18.0,
+                        16.0,
+                        0.0,
+                        luma::SUBTLE,
+                        150,
+                    );
+                    let msg = if self.playing {
+                        "等待歌词同步…"
+                    } else {
+                        "暂无歌词"
+                    };
+                    painter.draw_text(
+                        msg,
+                        VIEWPORT_CX,
+                        LYRIC_CENTER_Y + 6.0,
+                        14,
+                        luma::DIM,
+                        160,
+                        TextAlign::Center,
+                    );
+                });
             });
             return;
         }
@@ -554,109 +655,111 @@ impl MusicApp {
         let snap_now = self.scroll_needs_snap;
 
         painter.with_clip(LYRIC_CLIP_RECT, |painter| {
-            for (i, line) in self.lines.iter().enumerate() {
-                let rel = (i as isize) - (active_slot as isize);
-                if !(-3..=3).contains(&rel) {
-                    continue;
-                }
-
-                let target_y = lyric_target_y(rel);
-                let target_scale = lyric_target_scale(rel);
-                let target_alpha = lyric_target_alpha(rel);
-                let target_depth = lyric_target_depth(rel);
-
-                let key = line.line_index;
-                let id_y = anim_id!("lyric_y", key);
-                let id_scale = anim_id!("lyric_scale", key);
-                let id_alpha = anim_id!("lyric_alpha", key);
-                let id_depth = anim_id!("lyric_depth", key);
-
-                let (cur_y, cur_scale, cur_alpha, cur_depth) = if snap_now {
-                    anim.snap(id_y, target_y);
-                    anim.snap(id_scale, target_scale);
-                    anim.snap(id_alpha, target_alpha);
-                    anim.snap(id_depth, target_depth);
-                    (target_y, target_scale, target_alpha, target_depth)
-                } else {
-                    let enter_y = if rel > 0 {
-                        target_y + 26.0
-                    } else if rel < 0 {
-                        target_y - 26.0
-                    } else {
-                        target_y + 29.0
-                    };
-                    (
-                        anim.spring_from(id_y, enter_y, target_y, SpringPreset::Gentle),
-                        anim.spring_from(
-                            id_scale,
-                            OUTER_LINE_SIZE_PX,
-                            target_scale,
-                            SpringPreset::Gentle,
-                        ),
-                        anim.spring_from(id_alpha, 0.0, target_alpha, SpringPreset::Gentle),
-                        anim.spring_from(
-                            id_depth,
-                            depth::CHROME,
-                            target_depth,
-                            SpringPreset::Gentle,
-                        ),
-                    )
-                };
-
-                if line.text.is_empty() {
-                    continue;
-                }
-
-                // Soft optical vertical envelope so gliding lines melt seamlessly into pure black.
-                let top_env = smoothstep(LYRIC_CLIP_RECT.y, LYRIC_CLIP_RECT.y + 24.0, cur_y);
-                let bot_env = smoothstep(
-                    LYRIC_CLIP_RECT.bottom(),
-                    LYRIC_CLIP_RECT.bottom() - 24.0,
-                    cur_y,
-                );
-                let eff_alpha = clamp01(cur_alpha) * top_env * bot_env;
-                let alpha_u8 = luma::scale_alpha(255, eff_alpha);
-                if alpha_u8 == 0 {
-                    continue;
-                }
-
-                let size_px = clamp(libm::roundf(cur_scale), 11.0, 22.0) as u8;
-
-                painter.with_abs_depth(cur_depth, |painter| {
-                    if i == active_slot {
-                        let sweep_01 = compute_line_sweep_progress(line, pos_ms);
-                        painter.draw_text_sweep(
-                            line.text.as_str(),
-                            VIEWPORT_CX,
-                            cur_y,
-                            size_px,
-                            sweep_01,
-                            SWEEP_FEATHER_PX,
-                            luma::BRIGHT,
-                            luma::DIM,
-                            alpha_u8,
-                            TextAlign::Center,
-                        );
-                    } else {
-                        let focus = inv_lerp(ADJACENT_LINE_SIZE_PX, ACTIVE_LINE_SIZE_PX, cur_scale);
-                        let line_luma = if i < active_slot {
-                            // Outgoing active line gently dims from BRIGHT -> DIM as it recedes.
-                            luma::lerp_luma(luma::DIM, luma::BRIGHT, focus)
-                        } else {
-                            luma::lerp_luma(luma::DIM, luma::TEXT, focus)
-                        };
-                        painter.draw_text(
-                            line.text.as_str(),
-                            VIEWPORT_CX,
-                            cur_y,
-                            size_px,
-                            line_luma,
-                            alpha_u8,
-                            TextAlign::Center,
-                        );
+            painter.with_layer(track_props, |painter| {
+                for (i, line) in self.lines.iter().enumerate() {
+                    let rel = (i as isize) - (active_slot as isize);
+                    if !(-3..=3).contains(&rel) {
+                        continue;
                     }
-                });
-            }
+
+                    let target_y = lyric_target_y(rel);
+                    let target_scale = lyric_target_scale(rel);
+                    let target_alpha = lyric_target_alpha(rel);
+                    let target_depth = lyric_target_depth(rel);
+
+                    let key = line.line_index;
+                    let id_y = anim_id!("lyric_y", key);
+                    let id_scale = anim_id!("lyric_scale", key);
+                    let id_alpha = anim_id!("lyric_alpha", key);
+                    let id_depth = anim_id!("lyric_depth", key);
+
+                    let (cur_y, cur_scale, cur_alpha, cur_depth) = if snap_now {
+                        anim.snap(id_y, target_y);
+                        anim.snap(id_scale, target_scale);
+                        anim.snap(id_alpha, target_alpha);
+                        anim.snap(id_depth, target_depth);
+                        (target_y, target_scale, target_alpha, target_depth)
+                    } else {
+                        let enter_y = if rel > 0 {
+                            target_y + 26.0
+                        } else if rel < 0 {
+                            target_y - 26.0
+                        } else {
+                            target_y + 29.0
+                        };
+                        (
+                            anim.spring_from(id_y, enter_y, target_y, SpringPreset::Gentle),
+                            anim.spring_from(
+                                id_scale,
+                                OUTER_LINE_SIZE_PX,
+                                target_scale,
+                                SpringPreset::Gentle,
+                            ),
+                            anim.spring_from(id_alpha, 0.0, target_alpha, SpringPreset::Gentle),
+                            anim.spring_from(
+                                id_depth,
+                                depth::CHROME,
+                                target_depth,
+                                SpringPreset::Gentle,
+                            ),
+                        )
+                    };
+
+                    if line.text.is_empty() {
+                        continue;
+                    }
+
+                    // Soft optical vertical envelope so gliding lines melt seamlessly into pure black.
+                    let top_env = smoothstep(LYRIC_CLIP_RECT.y, LYRIC_CLIP_RECT.y + 24.0, cur_y);
+                    let bot_env = smoothstep(
+                        LYRIC_CLIP_RECT.bottom(),
+                        LYRIC_CLIP_RECT.bottom() - 24.0,
+                        cur_y,
+                    );
+                    let eff_alpha = clamp01(cur_alpha) * top_env * bot_env;
+                    let alpha_u8 = luma::scale_alpha(255, eff_alpha);
+                    if alpha_u8 == 0 {
+                        continue;
+                    }
+
+                    let size_px = clamp(libm::roundf(cur_scale), 11.0, 22.0) as u8;
+
+                    painter.with_abs_depth(cur_depth, |painter| {
+                        if i == active_slot {
+                            let sweep_01 = compute_line_sweep_progress(line, pos_ms);
+                            painter.draw_text_sweep(
+                                line.text.as_str(),
+                                VIEWPORT_CX,
+                                cur_y,
+                                size_px,
+                                sweep_01,
+                                SWEEP_FEATHER_PX,
+                                luma::BRIGHT,
+                                luma::DIM,
+                                alpha_u8,
+                                TextAlign::Center,
+                            );
+                        } else {
+                            let focus = inv_lerp(ADJACENT_LINE_SIZE_PX, ACTIVE_LINE_SIZE_PX, cur_scale);
+                            let line_luma = if i < active_slot {
+                                // Outgoing active line gently dims from BRIGHT -> DIM as it recedes.
+                                luma::lerp_luma(luma::DIM, luma::BRIGHT, focus)
+                            } else {
+                                luma::lerp_luma(luma::DIM, luma::TEXT, focus)
+                            };
+                            painter.draw_text(
+                                line.text.as_str(),
+                                VIEWPORT_CX,
+                                cur_y,
+                                size_px,
+                                line_luma,
+                                alpha_u8,
+                                TextAlign::Center,
+                            );
+                        }
+                    });
+                }
+            });
         });
 
         self.scroll_needs_snap = false;
@@ -667,6 +770,8 @@ impl MusicApp {
         &self,
         painter: &mut StereoPainter<'_, B>,
         anim: &mut DefaultAnimBank,
+        track_slide_x: f32,
+        track_fade: f32,
     ) {
         let mut header: String<120> = String::new();
         if !self.title.is_empty() && !self.artist.is_empty() {
@@ -696,30 +801,41 @@ impl MusicApp {
         let icon_alpha: u8 = if self.playing { 210 } else { 140 };
         let text_alpha: u8 = if self.playing { 225 } else { 165 };
 
-        painter.with_abs_depth(depth::SURFACE, |painter| {
-            painter.draw_icon(
-                Icon::MusicNote,
-                start_x + icon_sz * 0.5,
-                HEADER_Y,
-                icon_sz,
-                note_tilt,
-                luma::TEXT,
-                icon_alpha,
-            );
-            painter.draw_text(
-                header.as_str(),
-                start_x + icon_sz + gap,
-                HEADER_Y,
-                size_px,
-                luma::TEXT,
-                text_alpha,
-                TextAlign::Left,
-            );
+        let track_props = VisualProps::IDENTITY
+            .with_offset(track_slide_x, 0.0)
+            .with_opacity(track_fade);
+
+        painter.with_layer(track_props, |painter| {
+            painter.with_abs_depth(depth::SURFACE, |painter| {
+                painter.draw_icon(
+                    Icon::MusicNote,
+                    start_x + icon_sz * 0.5,
+                    HEADER_Y,
+                    icon_sz,
+                    note_tilt,
+                    luma::TEXT,
+                    icon_alpha,
+                );
+                painter.draw_text(
+                    header.as_str(),
+                    start_x + icon_sz + gap,
+                    HEADER_Y,
+                    size_px,
+                    luma::TEXT,
+                    text_alpha,
+                    TextAlign::Left,
+                );
+            });
         });
     }
 
     /// Render the ultra-thin glowing progress hairline, timestamps, and minimal playback state icons.
-    fn render_footer<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>, pulse_val: f32) {
+    fn render_footer<B: RenderBackend>(
+        &self,
+        painter: &mut StereoPainter<'_, B>,
+        pulse_val: f32,
+        play_icon_scale: f32,
+    ) {
         let pos_ms = self.position_ms();
         let progress_01 = if self.duration_ms > 0 {
             clamp01(self.position_ms_f / (self.duration_ms as f32))
@@ -804,7 +920,7 @@ impl MusicApp {
                 state_icon,
                 VIEWPORT_CX,
                 FOOTER_Y,
-                12.0,
+                12.0 * play_icon_scale,
                 0.0,
                 state_luma,
                 state_alpha,
@@ -894,6 +1010,7 @@ impl OrangeApp for MusicApp {
                     Icon::Pause
                 };
                 self.trigger_pulse(icon, anim);
+                self.trigger_play_icon_bounce(anim);
                 let _ = cmds.push(ShellCmd::SendMusicControl(MusicControl::TogglePlay));
                 self.emit_live_hint_if_dirty(cmds);
             }
@@ -902,6 +1019,9 @@ impl OrangeApp for MusicApp {
                 self.trigger_pulse(Icon::SkipNext, anim);
                 if !self.live_mode {
                     self.load_demo_track(self.demo_track_idx + 1);
+                    self.trigger_track_transition(TRACK_SLIDE_OFFSET_PX, anim);
+                } else {
+                    self.pending_skip_dir = 1;
                 }
                 self.emit_live_hint_if_dirty(cmds);
             }
@@ -911,6 +1031,9 @@ impl OrangeApp for MusicApp {
                 if !self.live_mode {
                     let prev_idx = (self.demo_track_idx + DEMO_TRACK_COUNT - 1) % DEMO_TRACK_COUNT;
                     self.load_demo_track(prev_idx);
+                    self.trigger_track_transition(-TRACK_SLIDE_OFFSET_PX, anim);
+                } else {
+                    self.pending_skip_dir = -1;
                 }
                 self.emit_live_hint_if_dirty(cmds);
             }
@@ -953,10 +1076,13 @@ impl OrangeApp for MusicApp {
         &mut self,
         dt_s: f32,
         _sys: &SystemSnapshot,
-        _anim: &mut DefaultAnimBank,
+        anim: &mut DefaultAnimBank,
         cmds: &mut ShellCmdQueue,
     ) {
         self.emit_live_hint_if_dirty(cmds);
+        if let Some(start_x) = self.pending_track_slide.take() {
+            self.start_track_transition(start_x, anim);
+        }
 
         if !dt_s.is_finite() || dt_s <= 0.0 {
             return;
@@ -994,6 +1120,7 @@ impl OrangeApp for MusicApp {
                     .saturating_add(2_000);
                 if self.position_ms() >= demo_end_ms {
                     self.load_demo_track(self.demo_track_idx + 1);
+                    self.trigger_track_transition(TRACK_SLIDE_OFFSET_PX, anim);
                     self.emit_live_hint_if_dirty(cmds);
                     return;
                 }
@@ -1021,6 +1148,7 @@ impl OrangeApp for MusicApp {
         hasher.write_u32(self.active_slot.map_or(u32::MAX, |s| s as u32));
         hasher.write_u32(self.lyrics_revision);
         hasher.write_u32(self.pulse_revision);
+        hasher.write_u32(self.track_transition_revision);
     }
 
     fn render<B: RenderBackend>(
@@ -1030,8 +1158,14 @@ impl OrangeApp for MusicApp {
         anim: &mut DefaultAnimBank,
         _hits: &mut HitTable<32>,
     ) {
+        // Flush any track-switch transition queued via `on_protocol` (`apply_meta`).
+        if let Some(start_x) = self.pending_track_slide.take() {
+            self.start_track_transition(start_x, anim);
+        }
+        let (track_slide_x, track_fade) = self.sample_track_transition(anim);
+
         // 1. Clipped spring-scrolled lyric column with active char-by-char sweep.
-        self.render_lyrics(painter, anim);
+        self.render_lyrics(painter, anim, track_slide_x, track_fade);
 
         // 2. Soft waveguide border fade so distant lyric lines dissolve seamlessly into black air.
         painter.apply_edge_fade(
@@ -1042,7 +1176,7 @@ impl OrangeApp for MusicApp {
         );
 
         // 3. Minimal de-cardified top track header (zero borders).
-        self.render_header(painter, anim);
+        self.render_header(painter, anim, track_slide_x, track_fade);
 
         // 4. Sample brief central action pulse spring (if active).
         let pulse_val = if self.pulse_active {
@@ -1057,10 +1191,18 @@ impl OrangeApp for MusicApp {
             0.0
         };
 
-        // 5. Ultra-thin progress hairline, timestamps, and minimal playback status icons.
-        self.render_footer(painter, pulse_val);
+        // 5. Sample tactile bottom Play/Pause scale bounce spring (1.0 -> ~1.24 -> 1.0).
+        let play_icon_scale = if self.play_icon_bounce_active {
+            let s = anim.spring(ID_PLAY_ICON_SCALE, 1.0, SpringPreset::Bouncy);
+            clamp(s, 0.85, 1.35)
+        } else {
+            1.0
+        };
 
-        // 6. Central brief Play/Pause/Skip vector icon pulse overlay (no box).
+        // 6. Ultra-thin progress hairline, timestamps, and minimal playback status icons.
+        self.render_footer(painter, pulse_val, play_icon_scale);
+
+        // 7. Central brief Play/Pause/Skip vector icon pulse overlay (no box).
         if pulse_val > 0.015 {
             self.render_action_pulse(painter, pulse_val);
         }

@@ -4,7 +4,7 @@
 //! PC desktop simulator and on standalone glasses before live phone Companion data arrives.
 
 use heapless::{String, Vec};
-use orange_protocol::music::{LyricSyllable, MAX_LYRIC_SYLLABLES, MusicLyricLine};
+use orange_protocol::music::{LyricSyllable, MusicLyricLine};
 
 use crate::MAX_LYRIC_LINES;
 
@@ -21,12 +21,11 @@ struct DemoLineSpec {
     syllables: &'static [SylSpec],
 }
 
-pub(crate) struct DemoTrackData {
-    pub title: String<64>,
-    pub artist: String<48>,
+/// Lightweight scalar metadata returned when populating a built-in demo track in-place.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DemoTrackTiming {
     pub duration_ms: u32,
     pub initial_pos_ms: u32,
-    pub lines: Vec<MusicLyricLine, MAX_LYRIC_LINES>,
 }
 
 const TRACK_QINGTIAN_LINES: &[DemoLineSpec] = &[
@@ -271,60 +270,73 @@ const TRACK_FUJI_LINES: &[DemoLineSpec] = &[
     },
 ];
 
-fn build_lines(specs: &[DemoLineSpec]) -> Vec<MusicLyricLine, MAX_LYRIC_LINES> {
-    let mut out: Vec<MusicLyricLine, MAX_LYRIC_LINES> = Vec::new();
+/// Populate `out` in-place with synchronized demo lyric lines, avoiding any multi-KiB
+/// by-value `Vec<MusicLyricLine, MAX_LYRIC_LINES>` stack allocation on Cortex-M55.
+fn populate_demo_lines(
+    specs: &[DemoLineSpec],
+    out: &mut Vec<MusicLyricLine, MAX_LYRIC_LINES>,
+) {
+    out.clear();
     for (idx, spec) in specs.iter().enumerate() {
-        let mut text: String<96> = String::new();
-        let _ = text.push_str(spec.text);
-
-        let mut syllables: Vec<LyricSyllable, MAX_LYRIC_SYLLABLES> = Vec::new();
-        for (char_idx, &(offset_ms, dur_ms)) in spec.syllables.iter().enumerate() {
-            let _ = syllables.push(LyricSyllable {
-                char_start: char_idx as u8,
-                char_len: 1,
-                offset_ms,
-                dur_ms,
-            });
+        if out
+            .push(MusicLyricLine {
+                line_index: idx as u16,
+                start_ms: spec.start_ms,
+                dur_ms: spec.dur_ms,
+                text: String::new(),
+                syllables: Vec::new(),
+            })
+            .is_err()
+        {
+            break;
         }
-
-        let _ = out.push(MusicLyricLine {
-            line_index: idx as u16,
-            start_ms: spec.start_ms,
-            dur_ms: spec.dur_ms,
-            text,
-            syllables,
-        });
+        if let Some(slot) = out.last_mut() {
+            let _ = slot.text.push_str(spec.text);
+            for (char_idx, &(offset_ms, dur_ms)) in spec.syllables.iter().enumerate() {
+                if slot
+                    .syllables
+                    .push(LyricSyllable {
+                        char_start: char_idx as u8,
+                        char_len: 1,
+                        offset_ms,
+                        dur_ms,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
     }
-    out
 }
 
-/// Build one of the built-in Chinese demo tracks by modulo index (`0` = 晴天, `1` = 富士山下).
-pub(crate) fn build_demo_track(index: usize) -> DemoTrackData {
+/// Populate one of the built-in Chinese demo tracks by modulo index (`0` = 晴天, `1` = 富士山下)
+/// directly into the caller's title, artist, and lyric line buffers (zero multi-KiB stack copy).
+pub(crate) fn populate_demo_track(
+    index: usize,
+    title: &mut String<64>,
+    artist: &mut String<48>,
+    lines: &mut Vec<MusicLyricLine, MAX_LYRIC_LINES>,
+) -> DemoTrackTiming {
+    title.clear();
+    artist.clear();
     match index % DEMO_TRACK_COUNT {
         0 => {
-            let mut title = String::new();
             let _ = title.push_str("晴天");
-            let mut artist = String::new();
             let _ = artist.push_str("周杰伦");
-            DemoTrackData {
-                title,
-                artist,
+            populate_demo_lines(TRACK_QINGTIAN_LINES, lines);
+            DemoTrackTiming {
                 duration_ms: 269_000,
                 initial_pos_ms: 28_500,
-                lines: build_lines(TRACK_QINGTIAN_LINES),
             }
         }
         _ => {
-            let mut title = String::new();
             let _ = title.push_str("富士山下");
-            let mut artist = String::new();
             let _ = artist.push_str("陈奕迅");
-            DemoTrackData {
-                title,
-                artist,
+            populate_demo_lines(TRACK_FUJI_LINES, lines);
+            DemoTrackTiming {
                 duration_ms: 259_000,
                 initial_pos_ms: 19_200,
-                lines: build_lines(TRACK_FUJI_LINES),
             }
         }
     }

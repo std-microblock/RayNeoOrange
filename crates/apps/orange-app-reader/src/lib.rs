@@ -9,17 +9,19 @@
 //!    - Locks the wearer's comfortable neutral pitch (`zero_pitch_deg`) on enter or `TempleTap`.
 //!    - Comfortable deadzone (`[-6.0°, +3.0°]` relative to neutral) keeps text rock-steady with
 //!      zero jitter so the GPU/display pipeline can sleep.
-//!    - Pitching down past `-6.5°` engages a smooth nonlinear convex downward scroll; lifting
-//!      back into the deadzone smoothly brakes to a stop via exponential damping.
+//!    - Pitching down past `-6.0°` (full at `-20.0°`) engages a smooth nonlinear convex downward
+//!      scroll; pitching up past `+3.0°` (full at `+15.0°`) gently rewinds; lifting back into the
+//!      deadzone smoothly brakes to a stop via exponential damping.
+//!    - Curves and thresholds are synced 1:1 with `orange_imu::gestures::ReaderHeadControl`.
 //!    - Displays a minimal right-margin vertical pitch-zone indicator that softly fades away
 //!      inside the deadzone.
 //!
 //! 2. [`ReaderMode::AutoRollSpeed`] (**自动滚动 + Roll 偏头调速**):
 //!    - Continuous subpixel upward text scroll at `base_speed_px_s`.
 //!    - Level head (`|roll_deg| <= 4.0°`): `1.0×` base speed.
-//!    - Tilting right (`roll_deg > 4.0°`): smoothly accelerates up to `2.6×`.
+//!    - Tilting right (`roll_deg > 4.0°` up to `+20.0°`): smoothly accelerates up to `2.6×`.
 //!    - Tilting left (`roll_deg < -4.0°`): smoothly slows to a `0.0×` pause (`-14°..-17°`),
-//!      and gently rewinds (`-0.35×`) past `-17°` to re-read missed sentences.
+//!      and gently rewinds (`-0.35×` by `-24.0°`) past `-17°` to re-read missed sentences.
 //!    - Displays a delicate bottom-center hairline speed arc showing the live multiplier,
 //!      subtly dimming when the wearer's head is level.
 //!
@@ -27,13 +29,15 @@
 //! - `CrownPress`: Toggle between [`ReaderMode::PitchFollow`] and [`ReaderMode::AutoRollSpeed`].
 //! - `TempleTap`: Pause/resume in `AutoRollSpeed`, or recalibrate neutral pitch in `PitchFollow`.
 //! - `CrownRotate(steps)`: Fine manual scrolling + adjusts base reading speed in `AutoRollSpeed`.
+//! - [`ReaderApp::cycle_font_size`] (also wired to `AppInput::NodConfirm`): Cycles comfortable
+//!   body typography (`16 -> 18 -> 14 -> 16 px`) while preserving normalized reading scroll ratio.
 
 use core::f32::consts::FRAC_PI_2;
 use core::fmt::Write as _;
 
 use heapless::{String, Vec};
 use orange_anim::{
-    AnimId, DefaultAnimBank, EaseKind, Spring1D, SpringPreset, anim_id, clamp, clamp01, smoothstep,
+    AnimId, DefaultAnimBank, EaseKind, Spring1D, SpringPreset, anim_id, clamp, clamp01,
 };
 use orange_app_sdk::{
     AppCapabilities, AppId, AppInput, OrangeApp, ShellCmd, ShellCmdQueue, SystemSnapshot,
@@ -46,12 +50,14 @@ use orange_ui::{
     VIEWPORT_H, depth, draw_progress_line, luma,
 };
 
+pub mod head_control;
 mod sample;
 pub mod wrap;
 
 #[cfg(test)]
 mod tests;
 
+pub use head_control::{ReaderControlConfig, ReaderHeadControl};
 pub use sample::{DEFAULT_CHAPTER, DEFAULT_TITLE, SAMPLE_PASSAGE};
 pub use wrap::{LineSpan, MAX_LINES};
 
@@ -64,10 +70,14 @@ pub const CONTENT_X: f32 = 80.0;
 pub const CONTENT_W: f32 = 380.0;
 /// Optical sweet-spot horizontal reading column right edge (`460.0 px`).
 pub const CONTENT_RIGHT: f32 = CONTENT_X + CONTENT_W;
-/// Generous waveguide body line height (`22.0 px`).
+/// Generous waveguide body line height at default `16 px` (`22.0 px`).
 pub const LINE_HEIGHT: f32 = 22.0;
-/// Body text nominal font size (`16 px`).
+/// Compact body font size preset (`14 px`).
+pub const FONT_SIZE_SMALL_PX: u8 = 14;
+/// Default body text nominal font size (`16 px`).
 pub const BODY_FONT_PX: u8 = 16;
+/// Large body font size preset (`18 px`).
+pub const FONT_SIZE_LARGE_PX: u8 = 18;
 /// Minimal single-line top header font size (`12 px`).
 pub const HEADER_FONT_PX: u8 = 12;
 /// Delicate bottom multiplier / HUD font size (`11 px`).
@@ -77,9 +87,19 @@ pub const HUD_FONT_PX: u8 = 11;
 const HEADER_Y: f32 = 14.0;
 /// 1px progress hairline Y coordinate beneath the top header (`25.0 px`).
 const HEADER_HAIRLINE_Y: f32 = 25.0;
+/// Ultra-thin bottom reading progress hairline left X coordinate (`40.0 px`).
+pub const BOTTOM_PROGRESS_X0: f32 = 40.0;
+/// Ultra-thin bottom reading progress hairline right X coordinate (`500.0 px`).
+pub const BOTTOM_PROGRESS_X1: f32 = 500.0;
+/// Ultra-thin bottom reading progress hairline Y coordinate (`214.0 px`).
+pub const BOTTOM_PROGRESS_Y: f32 = 214.0;
+/// Ultra-thin bottom reading progress hairline stroke thickness (`1.5 px`).
+pub const BOTTOM_PROGRESS_STROKE_W: f32 = 1.5;
+/// Faint base track alpha (`40 / 255`) for the bottom progress hairline when HUD is awake.
+pub const BOTTOM_PROGRESS_TRACK_ALPHA: u8 = 40;
 /// Center Y of line 0 when `scroll_y == 0.0` (cleanly beneath top `38px` fade).
 const CONTENT_FIRST_LINE_Y: f32 = 48.0;
-/// Number of comfortably legible lines spanning the sweet spot (`y = 48..180`).
+/// Number of comfortably legible lines spanning the sweet spot (`y = 48..180`) at `16 px`.
 const VISIBLE_LINES: usize = 7;
 
 /// Top waveguide edge fade height (`38.0 px`).
@@ -87,24 +107,25 @@ pub const EDGE_FADE_TOP: f32 = 38.0;
 /// Bottom waveguide edge fade height (`32.0 px`).
 pub const EDGE_FADE_BOTTOM: f32 = 32.0;
 
-// --- PitchFollow tuning constants ---
+// --- PitchFollow tuning constants (synced 1:1 with `orange-imu::gestures::ReaderHeadControl`) ---
 
 /// Lower comfortable deadzone bound relative to neutral pitch (`-6.0°`).
-pub const PITCH_DEADZONE_MIN_DEG: f32 = -6.0;
+pub const PITCH_DEADZONE_MIN_DEG: f32 = ReaderControlConfig::DEFAULT.pitch_down_deadzone_deg;
 /// Upper comfortable deadzone bound relative to neutral pitch (`+3.0°`).
-pub const PITCH_DEADZONE_MAX_DEG: f32 = 3.0;
-/// Downward pitch threshold where smooth downward scroll begins (`-6.5°`).
-pub const PITCH_SCROLL_START_DEG: f32 = -6.5;
-/// Downward pitch angle reaching full scroll speed (`-22.0°`).
-pub const PITCH_SCROLL_FULL_DEG: f32 = -22.0;
-/// Upward pitch threshold where gentle backward rewind begins (`+3.5°`).
-pub const PITCH_REWIND_START_DEG: f32 = 3.5;
-/// Upward pitch angle reaching full gentle rewind speed (`+14.0°`).
-pub const PITCH_REWIND_FULL_DEG: f32 = 14.0;
-/// Maximum downward scroll velocity in `PitchFollow` (`135.0 px/s`).
+pub const PITCH_DEADZONE_MAX_DEG: f32 = ReaderControlConfig::DEFAULT.pitch_up_deadzone_deg;
+/// Downward pitch threshold where smooth downward scroll begins (`-6.0°`, synced 1:1 with `orange-imu`).
+pub const PITCH_SCROLL_START_DEG: f32 = ReaderControlConfig::DEFAULT.pitch_down_deadzone_deg;
+/// Downward pitch angle reaching full scroll speed (`-20.0°`, synced 1:1 with `orange-imu`).
+pub const PITCH_SCROLL_FULL_DEG: f32 = ReaderControlConfig::DEFAULT.pitch_down_full_deg;
+/// Upward pitch threshold where gentle backward rewind begins (`+3.0°`, synced 1:1 with `orange-imu`).
+pub const PITCH_REWIND_START_DEG: f32 = ReaderControlConfig::DEFAULT.pitch_up_deadzone_deg;
+/// Upward pitch angle reaching full gentle rewind speed (`+15.0°`, synced 1:1 with `orange-imu`).
+pub const PITCH_REWIND_FULL_DEG: f32 = ReaderControlConfig::DEFAULT.pitch_up_full_deg;
+/// Maximum downward scroll velocity in `PitchFollow` (`135.0 px/s`, `1.0x` normalized).
 pub const PITCH_DOWN_MAX_SPEED_PX_S: f32 = 135.0;
-/// Maximum upward rewind velocity in `PitchFollow` (`52.0 px/s`).
-pub const PITCH_UP_MAX_SPEED_PX_S: f32 = 52.0;
+/// Maximum upward rewind velocity in `PitchFollow` (`74.25 px/s`, `0.55x` of down max, synced 1:1 with `orange-imu`).
+pub const PITCH_UP_MAX_SPEED_PX_S: f32 =
+    PITCH_DOWN_MAX_SPEED_PX_S * ReaderControlConfig::DEFAULT.max_up_velocity;
 /// Exponential acceleration time constant in `PitchFollow` (`80 ms`).
 const PITCH_ACCEL_TAU_S: f32 = 0.08;
 /// Exponential braking time constant when returning to deadzone (`100 ms`).
@@ -112,22 +133,22 @@ const PITCH_BRAKE_TAU_S: f32 = 0.10;
 /// Velocity snap-to-zero threshold while braking (strictly below `0.05` continuous-render threshold).
 const VELOCITY_STOP_EPS: f32 = 0.04;
 
-// --- AutoRollSpeed tuning constants ---
+// --- AutoRollSpeed tuning constants (synced 1:1 with `orange-imu::gestures::ReaderHeadControl`) ---
 
 /// Level head roll deadzone (`|roll_deg| <= 4.0°` -> exact `1.0×`).
-pub const ROLL_LEVEL_DEADZONE_DEG: f32 = 4.0;
-/// Right head roll angle reaching maximum `2.6×` multiplier (`+22.0°`).
-pub const ROLL_FAST_FULL_DEG: f32 = 22.0;
-/// Left head roll angle entering the `0.0×` pause band (`-14.0°`).
-pub const ROLL_PAUSE_START_DEG: f32 = -14.0;
-/// Left head roll angle exiting pause into gentle `-0.35×` rewind (`-17.0°`).
-pub const ROLL_REWIND_START_DEG: f32 = -17.0;
-/// Left head roll angle reaching full `-0.35×` rewind (`-25.0°`).
-pub const ROLL_REWIND_FULL_DEG: f32 = -25.0;
+pub const ROLL_LEVEL_DEADZONE_DEG: f32 = ReaderControlConfig::DEFAULT.roll_deadzone_deg;
+/// Right head roll angle reaching maximum `2.6×` multiplier (`+20.0°`, synced 1:1 with `orange-imu`).
+pub const ROLL_FAST_FULL_DEG: f32 = ReaderControlConfig::DEFAULT.roll_right_full_deg;
+/// Left head roll angle entering the `0.0×` pause band (`-14.0°`, synced 1:1 with `orange-imu`).
+pub const ROLL_PAUSE_START_DEG: f32 = ReaderControlConfig::DEFAULT.roll_left_pause_deg;
+/// Left head roll angle exiting pause into gentle `-0.35×` rewind (`-17.0°`, synced 1:1 with `orange-imu`).
+pub const ROLL_REWIND_START_DEG: f32 = ReaderControlConfig::DEFAULT.roll_left_reverse_start_deg;
+/// Left head roll angle reaching full `-0.35×` rewind (`-24.0°`, synced 1:1 with `orange-imu`).
+pub const ROLL_REWIND_FULL_DEG: f32 = ReaderControlConfig::DEFAULT.roll_left_reverse_full_deg;
 /// Maximum rightward acceleration multiplier (`2.6×`).
-pub const ROLL_MAX_SPEED_MULT: f32 = 2.6;
+pub const ROLL_MAX_SPEED_MULT: f32 = ReaderControlConfig::DEFAULT.max_roll_multiplier;
 /// Maximum leftward rewind multiplier (`-0.35×`).
-pub const ROLL_REWIND_MULT: f32 = -0.35;
+pub const ROLL_REWIND_MULT: f32 = -ReaderControlConfig::DEFAULT.max_reverse_multiplier;
 /// Exponential roll multiplier smoothing time constant (`80 ms`).
 const ROLL_FILTER_TAU_S: f32 = 0.08;
 /// Exponential scroll velocity ramp-up time constant in `AutoRollSpeed` (`80 ms`).
@@ -178,6 +199,8 @@ const MAX_DT_S: f32 = 0.10;
 const RECAL_FLASH_DURATION_S: f32 = 0.9;
 /// Duration of brief subtle mode-switch highlight (`1.2 s`).
 const MODE_FLASH_DURATION_S: f32 = 1.2;
+/// Duration of brief subtle font-size cycle highlight (`1.0 s`).
+const FONT_FLASH_DURATION_S: f32 = 1.0;
 /// Default assumed CJK character width at `BODY_FONT_PX` before backend measurement.
 const DEFAULT_CJK_WIDTH: f32 = BODY_FONT_PX as f32;
 
@@ -215,57 +238,26 @@ impl ReaderMode {
 /// Compute target vertical scroll velocity (`px/s`, `+` = scroll down the page) from
 /// relative head pitch `rel_pitch_deg = pitch_deg - zero_pitch_deg`.
 ///
-/// - `[-6.0°, +3.0°]` deadzone (with `0.5°` engagement guard): exact `0.0`.
-/// - `< -6.5°`: smooth nonlinear convex downward scroll curve up to `120.0 px/s`.
-/// - `> +3.5°`: gentle convex upward rewind up to `-52.0 px/s`.
+/// Synced 1:1 with `orange_imu::gestures::ReaderHeadControl::pitch_scroll_velocity`:
+/// - `[-6.0°, +3.0°]` comfortable deadzone: exact `0.0`.
+/// - `< -6.0°`: smooth quadratic convex downward scroll curve up to `135.0 px/s` at `-20.0°`.
+/// - `> +3.0°`: gentler quadratic convex upward rewind up to `-74.25 px/s` (`-0.55×`) at `+15.0°`.
 #[inline]
 pub fn pitch_target_velocity(rel_pitch_deg: f32) -> f32 {
-    if !rel_pitch_deg.is_finite() {
-        return 0.0;
-    }
-    if rel_pitch_deg < PITCH_SCROLL_START_DEG {
-        let span = PITCH_SCROLL_START_DEG - PITCH_SCROLL_FULL_DEG; // 15.5 deg
-        let t = clamp01((PITCH_SCROLL_START_DEG - rel_pitch_deg) / span);
-        // Smooth strictly-convex curve: gentle near -6.5°, progressively faster further down.
-        28.0 * t + (PITCH_DOWN_MAX_SPEED_PX_S - 28.0) * (t * t)
-    } else if rel_pitch_deg > PITCH_REWIND_START_DEG {
-        let span = PITCH_REWIND_FULL_DEG - PITCH_REWIND_START_DEG; // 10.5 deg
-        let t = clamp01((rel_pitch_deg - PITCH_REWIND_START_DEG) / span);
-        -(10.0 * t + (PITCH_UP_MAX_SPEED_PX_S - 10.0) * (t * t))
-    } else {
-        0.0
-    }
+    ReaderHeadControl::new().pitch_scroll_velocity(rel_pitch_deg) * PITCH_DOWN_MAX_SPEED_PX_S
 }
 
 /// Compute target reading speed multiplier in [`ReaderMode::AutoRollSpeed`] from head `roll_deg`.
 ///
+/// Synced 1:1 with `orange_imu::gestures::ReaderHeadControl::roll_speed_multiplier`:
 /// - `|roll_deg| <= 4.0°`: exact `1.0×`.
-/// - `roll_deg > 4.0°`: smoothly accelerates up to `2.6×` (reached at `+22.0°`).
+/// - `roll_deg > 4.0°`: smoothly accelerates up to `2.6×` (reached at `+20.0°`).
 /// - `-14.0° <= roll_deg < -4.0°`: smoothly slows from `1.0×` down to `0.0×`.
 /// - `-17.0° <= roll_deg < -14.0°`: exact `0.0×` pause plateau.
-/// - `roll_deg < -17.0°`: smoothly ramps into gentle `-0.35×` rewind (reached at `-25.0°`).
+/// - `roll_deg < -17.0°`: smoothly ramps into gentle `-0.35×` rewind (reached at `-24.0°`).
 #[inline]
 pub fn roll_target_multiplier(roll_deg: f32) -> f32 {
-    if !roll_deg.is_finite() {
-        return 1.0;
-    }
-    if libm::fabsf(roll_deg) <= ROLL_LEVEL_DEADZONE_DEG {
-        1.0
-    } else if roll_deg > ROLL_LEVEL_DEADZONE_DEG {
-        let s = smoothstep(ROLL_LEVEL_DEADZONE_DEG, ROLL_FAST_FULL_DEG, roll_deg);
-        1.0 + (ROLL_MAX_SPEED_MULT - 1.0) * s
-    } else if roll_deg >= ROLL_PAUSE_START_DEG {
-        let span = (-ROLL_PAUSE_START_DEG) - ROLL_LEVEL_DEADZONE_DEG; // 10.0 deg
-        let t = clamp01(((-roll_deg) - ROLL_LEVEL_DEADZONE_DEG) / span);
-        let s = t * t * (3.0 - 2.0 * t);
-        1.0 - s
-    } else if roll_deg >= ROLL_REWIND_START_DEG {
-        0.0
-    } else {
-        let span = (-ROLL_REWIND_FULL_DEG) - (-ROLL_REWIND_START_DEG); // 8.0 deg
-        let t = clamp01(((-roll_deg) - (-ROLL_REWIND_START_DEG)) / span);
-        ROLL_REWIND_MULT * (0.4 * t + 0.6 * t * t)
-    }
+    ReaderHeadControl::new().roll_speed_multiplier(roll_deg)
 }
 
 /// Offline & BLE-streamed Chinese book reader application (`AppId::Reader`).
@@ -281,6 +273,7 @@ pub struct ReaderApp {
     text_buf: [u8; TEXT_BUF_CAP],
     text_len: usize,
     lines: Vec<LineSpan, MAX_LINES>,
+    font_size_px: u8,
     layout_dirty: bool,
     last_cjk_width: f32,
     text_revision: u32,
@@ -295,8 +288,8 @@ pub struct ReaderApp {
     roll_multiplier: f32,
     last_roll_target_mult: f32,
 
-    // --- 3DoF head-motion tracking ---
-    zero_pitch_deg: f32,
+    // --- 3DoF head-motion tracking (synced 1:1 with `orange-imu::gestures::ReaderHeadControl`) ---
+    head_control: ReaderHeadControl,
     last_pitch_deg: f32,
     last_roll_deg: f32,
     has_imu_sample: bool,
@@ -306,6 +299,7 @@ pub struct ReaderApp {
     // --- Subtle UI feedback, HUD auto-fade & BLE sync throttling ---
     recal_flash_s: f32,
     mode_flash_s: f32,
+    font_flash_s: f32,
     hud_idle_s: f32,
     hud_dimmed: bool,
     last_reported_permille: u16,
@@ -334,6 +328,7 @@ impl ReaderApp {
             text_buf: [0u8; TEXT_BUF_CAP],
             text_len: 0,
             lines: Vec::new(),
+            font_size_px: BODY_FONT_PX,
             layout_dirty: true,
             last_cjk_width: DEFAULT_CJK_WIDTH,
             text_revision: 1,
@@ -347,7 +342,7 @@ impl ReaderApp {
             roll_multiplier: 1.0,
             last_roll_target_mult: 1.0,
 
-            zero_pitch_deg: 0.0,
+            head_control: ReaderHeadControl::new(),
             last_pitch_deg: 0.0,
             last_roll_deg: 0.0,
             has_imu_sample: false,
@@ -356,6 +351,7 @@ impl ReaderApp {
 
             recal_flash_s: 0.0,
             mode_flash_s: 0.0,
+            font_flash_s: 0.0,
             hud_idle_s: 0.0,
             hud_dimmed: false,
             last_reported_permille: 0,
@@ -409,7 +405,7 @@ impl ReaderApp {
         match mode {
             ReaderMode::AutoRollSpeed => {
                 self.paused = false;
-                let target_mult = roll_target_multiplier(self.last_roll_deg);
+                let target_mult = self.head_control.roll_speed_multiplier(self.last_roll_deg);
                 self.roll_multiplier = target_mult;
                 self.last_roll_target_mult = target_mult;
                 // Ramp smoothly from 0.0 instead of snapping velocity instantaneously.
@@ -419,7 +415,7 @@ impl ReaderApp {
                 self.paused = false;
                 self.scroll_velocity = 0.0;
                 if self.has_imu_sample {
-                    self.zero_pitch_deg = self.last_pitch_deg;
+                    self.head_control.calibrate_zero(self.last_pitch_deg);
                     self.needs_pitch_calibration = false;
                 } else {
                     self.needs_pitch_calibration = true;
@@ -561,7 +557,7 @@ impl ReaderApp {
         }
 
         if self.mode == ReaderMode::AutoRollSpeed && !self.paused {
-            let target_mult = roll_target_multiplier(self.last_roll_deg);
+            let target_mult = self.head_control.roll_speed_multiplier(self.last_roll_deg);
             if target_mult > 0.005 && can_scroll_down {
                 return true;
             }
@@ -573,10 +569,69 @@ impl ReaderApp {
         false
     }
 
+    /// Active waveguide body font size in pixels (`14`, `16`, or `18`).
+    #[inline]
+    pub const fn font_size_px(&self) -> u8 {
+        self.font_size_px
+    }
+
+    /// Active line height in pixels corresponding to [`Self::font_size_px`].
+    #[inline]
+    pub const fn line_height(&self) -> f32 {
+        match self.font_size_px {
+            FONT_SIZE_SMALL_PX => 20.0,
+            FONT_SIZE_LARGE_PX => 25.0,
+            _ => LINE_HEIGHT,
+        }
+    }
+
+    /// Number of comfortably legible lines spanning the sweet spot for the active font size.
+    #[inline]
+    const fn visible_lines(&self) -> usize {
+        match self.font_size_px {
+            FONT_SIZE_SMALL_PX => 8,
+            FONT_SIZE_LARGE_PX => 6,
+            _ => VISIBLE_LINES,
+        }
+    }
+
+    /// Cycle comfortable body font size (`16 -> 18 -> 14 -> 16 px`), re-wrapping the active
+    /// text buffer while preserving the normalized reading scroll ratio (`scroll_y / max_scroll_y`).
+    pub fn cycle_font_size(&mut self) {
+        let old_max = self.max_scroll_y();
+        let scroll_ratio = if old_max > 0.0 {
+            clamp01(self.scroll_y / old_max)
+        } else {
+            0.0
+        };
+
+        self.font_size_px = match self.font_size_px {
+            BODY_FONT_PX => FONT_SIZE_LARGE_PX,
+            FONT_SIZE_LARGE_PX => FONT_SIZE_SMALL_PX,
+            _ => BODY_FONT_PX,
+        };
+
+        // Cancel any in-flight crown spring delta scaled for the prior line height.
+        self.crown_scroll_spring.snap(0.0);
+        self.rewrap_estimated();
+        let new_max = self.max_scroll_y();
+        self.scroll_y = clamp(scroll_ratio * new_max, 0.0, new_max);
+        self.layout_dirty = true;
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.font_flash_s = FONT_FLASH_DURATION_S;
+        self.wake_hud();
+    }
+
+    /// Read-only access to the synced [`ReaderHeadControl`] instance.
+    #[inline]
+    pub const fn head_control(&self) -> &ReaderHeadControl {
+        &self.head_control
+    }
+
     #[inline]
     pub fn max_scroll_y(&self) -> f32 {
-        let scrollable_lines = self.lines.len().saturating_sub(VISIBLE_LINES);
-        (scrollable_lines as f32) * LINE_HEIGHT
+        let scrollable_lines = self.lines.len().saturating_sub(self.visible_lines());
+        (scrollable_lines as f32) * self.line_height()
     }
 
     #[inline]
@@ -586,12 +641,12 @@ impl ReaderApp {
 
     #[inline]
     pub const fn zero_pitch_deg(&self) -> f32 {
-        self.zero_pitch_deg
+        self.head_control.zero_pitch_deg()
     }
 
     #[inline]
     pub const fn relative_pitch_deg(&self) -> f32 {
-        self.last_pitch_deg - self.zero_pitch_deg
+        self.head_control.relative_pitch_deg(self.last_pitch_deg)
     }
 
     #[inline]
@@ -609,7 +664,7 @@ impl ReaderApp {
         if self.paused {
             0.0
         } else {
-            roll_target_multiplier(self.last_roll_deg)
+            self.head_control.roll_speed_multiplier(self.last_roll_deg)
         }
     }
 
@@ -629,7 +684,7 @@ impl ReaderApp {
     /// Recalibrate neutral head pitch to the latest observed IMU pitch (or the next IMU sample).
     pub fn recalibrate_pitch(&mut self) {
         if self.has_imu_sample {
-            self.zero_pitch_deg = self.last_pitch_deg;
+            self.head_control.calibrate_zero(self.last_pitch_deg);
             self.needs_pitch_calibration = false;
         } else {
             self.needs_pitch_calibration = true;
@@ -711,16 +766,17 @@ impl ReaderApp {
         let mut lines = Vec::new();
         {
             let text = self.text();
-            wrap::wrap_lines_estimated(text, CONTENT_W, BODY_FONT_PX, &mut lines);
+            wrap::wrap_lines_estimated(text, CONTENT_W, self.font_size_px, &mut lines);
         }
         self.lines = lines;
         self.scroll_y = clamp(self.scroll_y, 0.0, self.max_scroll_y());
     }
 
     fn rewrap_with_backend<B: RenderBackend>(&mut self, backend: &B) {
+        let lh = self.line_height();
         // Capture current top-line byte anchor before re-wrapping so reading position never jumps.
         let anchor: Option<(u16, f32)> = if self.scroll_y > 0.0 && !self.lines.is_empty() {
-            let line_f = (self.scroll_y / LINE_HEIGHT).max(0.0);
+            let line_f = (self.scroll_y / lh).max(0.0);
             let idx = (libm::floorf(line_f) as usize).min(self.lines.len() - 1);
             let frac = clamp01(line_f - (idx as f32));
             Some((self.lines[idx].start, frac))
@@ -731,7 +787,7 @@ impl ReaderApp {
         let mut lines = Vec::new();
         {
             let text = self.text();
-            wrap::wrap_lines_with_backend(backend, text, CONTENT_W, BODY_FONT_PX, &mut lines);
+            wrap::wrap_lines_with_backend(backend, text, CONTENT_W, self.font_size_px, &mut lines);
         }
         self.lines = lines;
 
@@ -744,7 +800,7 @@ impl ReaderApp {
                     break;
                 }
             }
-            self.scroll_y = clamp(((new_idx as f32) + frac) * LINE_HEIGHT, 0.0, self.max_scroll_y());
+            self.scroll_y = clamp(((new_idx as f32) + frac) * lh, 0.0, self.max_scroll_y());
         } else {
             self.scroll_y = 0.0;
         }
@@ -791,7 +847,7 @@ impl ReaderApp {
         self.text_buf.copy_within(bytes_to_drop..self.text_len, 0);
         self.text_len -= bytes_to_drop;
         self.buf_start_offset = self.buf_start_offset.saturating_add(bytes_to_drop as u32);
-        self.scroll_y = (self.scroll_y - (dropped_lines as f32) * LINE_HEIGHT).max(0.0);
+        self.scroll_y = (self.scroll_y - (dropped_lines as f32) * self.line_height()).max(0.0);
         self.rewrap_estimated();
     }
 
@@ -803,7 +859,7 @@ impl ReaderApp {
         }
 
         // Guard against hitting `MAX_LINES` on dialogue-heavy chapters with many short lines.
-        let top_line = (libm::floorf((self.scroll_y / LINE_HEIGHT).max(0.0)) as usize)
+        let top_line = (libm::floorf((self.scroll_y / self.line_height()).max(0.0)) as usize)
             .min(self.lines.len());
         if self.lines.len() >= MAX_LINES.saturating_sub(16) && top_line >= 16 {
             let drop_idx = top_line.saturating_sub(8);
@@ -955,6 +1011,7 @@ impl ReaderApp {
     fn step_physics(&mut self, dt: f32, hud_dt: f32, cmds: &mut ShellCmdQueue) {
         self.recal_flash_s = (self.recal_flash_s - dt).max(0.0);
         self.mode_flash_s = (self.mode_flash_s - dt).max(0.0);
+        self.font_flash_s = (self.font_flash_s - dt).max(0.0);
         self.progress_cooldown_s = (self.progress_cooldown_s - dt).max(0.0);
 
         if !self.hud_dimmed && hud_dt > 0.0 {
@@ -976,8 +1033,10 @@ impl ReaderApp {
         let max_y = self.max_scroll_y();
         match self.mode {
             ReaderMode::PitchFollow => {
-                let rel_pitch = self.relative_pitch_deg();
-                let target_vel = pitch_target_velocity(rel_pitch);
+                let target_vel = self
+                    .head_control
+                    .pitch_scroll_velocity(self.last_pitch_deg)
+                    * PITCH_DOWN_MAX_SPEED_PX_S;
                 let blocked_down = target_vel > 0.0 && self.scroll_y >= max_y - BOUNDARY_CLAMP_EPS;
                 let blocked_up = target_vel < 0.0 && self.scroll_y <= BOUNDARY_CLAMP_EPS;
                 if blocked_down {
@@ -1009,7 +1068,7 @@ impl ReaderApp {
                         self.roll_multiplier = 0.0;
                     }
                 } else {
-                    let target_mult = roll_target_multiplier(self.last_roll_deg);
+                    let target_mult = self.head_control.roll_speed_multiplier(self.last_roll_deg);
                     let alpha = 1.0 - libm::expf(-dt / ROLL_FILTER_TAU_S);
                     self.roll_multiplier += (target_mult - self.roll_multiplier) * alpha;
                     if libm::fabsf(self.roll_multiplier - target_mult) < 0.002 {
@@ -1098,7 +1157,8 @@ impl ReaderApp {
             && self.requested_offset != Some(buf_end)
         {
             let remaining_px = (self.max_scroll_y() - self.scroll_y).max(0.0);
-            if remaining_px <= PREFETCH_THRESHOLD_PX
+            let prefetch_px = (4.0 * self.line_height()).max(PREFETCH_THRESHOLD_PX);
+            if remaining_px <= prefetch_px
                 && cmds
                     .push(ShellCmd::RequestReaderChunk {
                         book_id: self.book_id,
@@ -1138,11 +1198,12 @@ impl ReaderApp {
                 }
 
                 let text = self.text();
-                let top_cull_y = HEADER_HAIRLINE_Y - LINE_HEIGHT;
-                let bot_cull_y = VIEWPORT_H + LINE_HEIGHT;
+                let lh = self.line_height();
+                let top_cull_y = HEADER_HAIRLINE_Y - lh;
+                let bot_cull_y = VIEWPORT_H + lh;
 
                 for (idx, span) in self.lines.iter().enumerate() {
-                    let y = CONTENT_FIRST_LINE_Y + (idx as f32) * LINE_HEIGHT - self.scroll_y;
+                    let y = CONTENT_FIRST_LINE_Y + (idx as f32) * lh - self.scroll_y;
                     if y < top_cull_y {
                         continue;
                     }
@@ -1155,7 +1216,7 @@ impl ReaderApp {
                             line,
                             CONTENT_X,
                             y,
-                            BODY_FONT_PX,
+                            self.font_size_px,
                             luma::TEXT,
                             255,
                             TextAlign::Left,
@@ -1243,29 +1304,39 @@ impl ReaderApp {
                 if w > 1.0 { w } else { 26.0 }
             };
 
-            let (mode_icon, mode_text) = match self.mode {
-                ReaderMode::PitchFollow => (
-                    Icon::HeadDown,
-                    if self.recal_flash_s > 0.0 {
-                        "已校平"
-                    } else {
-                        self.mode.label()
-                    },
-                ),
-                ReaderMode::AutoRollSpeed => {
-                    if self.paused {
-                        (Icon::Pause, "暂停")
-                    } else {
-                        (Icon::Play, self.mode.label())
+            let (mode_icon, mode_text) = if self.font_flash_s > 0.0 {
+                let sz_label = match self.font_size_px {
+                    FONT_SIZE_SMALL_PX => "14px",
+                    FONT_SIZE_LARGE_PX => "18px",
+                    _ => "16px",
+                };
+                (Icon::AppReader, sz_label)
+            } else {
+                match self.mode {
+                    ReaderMode::PitchFollow => (
+                        Icon::HeadDown,
+                        if self.recal_flash_s > 0.0 {
+                            "已校平"
+                        } else {
+                            self.mode.label()
+                        },
+                    ),
+                    ReaderMode::AutoRollSpeed => {
+                        if self.paused {
+                            (Icon::Pause, "暂停")
+                        } else {
+                            (Icon::Play, self.mode.label())
+                        }
                     }
                 }
             };
 
-            let mode_boost_target = if self.mode_flash_s > 0.0 || self.recal_flash_s > 0.0 {
-                1.0
-            } else {
-                0.0
-            };
+            let mode_boost_target =
+                if self.mode_flash_s > 0.0 || self.recal_flash_s > 0.0 || self.font_flash_s > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                };
             let mode_boost =
                 anim.spring(anim_id!("reader_mode_boost"), mode_boost_target, SpringPreset::Gentle);
             let mode_luma = luma::lerp_luma(luma::DIM, luma::BRIGHT, mode_boost);
@@ -1327,8 +1398,8 @@ impl ReaderApp {
         const BAR_X: f32 = 486.0;
         const BAR_TOP: f32 = 66.0;
         const BAR_BOT: f32 = 158.0;
-        const PITCH_MAX_UP: f32 = 12.0;
-        const PITCH_MAX_DOWN: f32 = -22.0;
+        const PITCH_MAX_UP: f32 = PITCH_REWIND_FULL_DEG;
+        const PITCH_MAX_DOWN: f32 = PITCH_SCROLL_FULL_DEG;
 
         let map_pitch_y = |deg: f32| -> f32 {
             let t = clamp01((PITCH_MAX_UP - deg) / (PITCH_MAX_UP - PITCH_MAX_DOWN));
@@ -1344,7 +1415,7 @@ impl ReaderApp {
         );
 
         let neutral_y = map_pitch_y(0.0);
-        let down_thresh_y = map_pitch_y(PITCH_SCROLL_START_DEG);
+        let down_thresh_y = map_pitch_y(PITCH_DEADZONE_MIN_DEG);
         let up_thresh_y = map_pitch_y(PITCH_DEADZONE_MAX_DEG);
 
         painter.with_abs_depth(depth::CHROME, |p| {
@@ -1377,8 +1448,8 @@ impl ReaderApp {
                 tick_a,
             );
 
-            // Lower engagement threshold tick (-6.5°): highlights when scrolling downward
-            let engaged_down = rel_pitch < PITCH_SCROLL_START_DEG;
+            // Lower engagement threshold tick (-6.0°): highlights when scrolling downward
+            let engaged_down = rel_pitch < PITCH_DEADZONE_MIN_DEG;
             let thresh_luma = if engaged_down {
                 luma::BRIGHT
             } else {
@@ -1476,7 +1547,7 @@ impl ReaderApp {
 
         const ARC_CX: f32 = VIEWPORT_CX;
         const ARC_R: f32 = 160.0;
-        const ARC_CY: f32 = 359.0; // Apex at y = 359 - 160 = 199.0
+        const ARC_CY: f32 = 356.0; // Apex at y = 356 - 160 = 196.0 (clears y = 214 bottom hairline)
         const HALF_SPAN: f32 = 0.34; // ±19.5° shallow optical smile arc
 
         painter.with_abs_depth(depth::CHROME, |p| {
@@ -1553,12 +1624,55 @@ impl ReaderApp {
             p.draw_text(
                 mult_str.as_str(),
                 ARC_CX,
-                211.0,
+                206.5,
                 HUD_FONT_PX,
                 text_luma,
                 luma::scale_alpha(hud_alpha, vis),
                 TextAlign::Center,
             );
+        });
+    }
+
+    /// Ultra-thin bottom reading progress hairline (`1.5 px`, `x = 40..500`, `y = 214.0`):
+    /// faint `alpha = 40` track with a glowing `luma::BRIGHT` progress fill smoothly modulated
+    /// by the reading HUD's auto-fade opacity (`190 -> 60`).
+    fn render_bottom_progress_hairline<B: RenderBackend>(
+        &self,
+        painter: &mut StereoPainter<'_, B>,
+        hud_alpha: u8,
+    ) {
+        if hud_alpha == 0 {
+            return;
+        }
+        let hud_norm = clamp01(f32::from(hud_alpha) / f32::from(HUD_ALPHA_AWAKE));
+        let track_alpha = luma::scale_alpha(BOTTOM_PROGRESS_TRACK_ALPHA, hud_norm);
+        let prog = self.progress_01();
+
+        painter.with_abs_depth(depth::CHROME, |p| {
+            p.stroke_line(
+                BOTTOM_PROGRESS_X0,
+                BOTTOM_PROGRESS_Y,
+                BOTTOM_PROGRESS_X1,
+                BOTTOM_PROGRESS_Y,
+                BOTTOM_PROGRESS_STROKE_W,
+                true,
+                luma::SUBTLE,
+                track_alpha,
+            );
+            if prog > 0.002 {
+                let fill_x1 =
+                    BOTTOM_PROGRESS_X0 + (BOTTOM_PROGRESS_X1 - BOTTOM_PROGRESS_X0) * prog;
+                p.stroke_line(
+                    BOTTOM_PROGRESS_X0,
+                    BOTTOM_PROGRESS_Y,
+                    fill_x1,
+                    BOTTOM_PROGRESS_Y,
+                    BOTTOM_PROGRESS_STROKE_W,
+                    true,
+                    luma::BRIGHT,
+                    hud_alpha,
+                );
+            }
         });
     }
 }
@@ -1588,7 +1702,7 @@ impl OrangeApp for ReaderApp {
         self.recal_flash_s = 0.0;
         self.wake_hud();
         if self.mode == ReaderMode::AutoRollSpeed {
-            let target_mult = roll_target_multiplier(self.last_roll_deg);
+            let target_mult = self.head_control.roll_speed_multiplier(self.last_roll_deg);
             self.roll_multiplier = target_mult;
             self.last_roll_target_mult = target_mult;
         }
@@ -1617,7 +1731,8 @@ impl OrangeApp for ReaderApp {
                     if self.paused {
                         self.scroll_velocity = 0.0;
                     } else {
-                        let target_mult = roll_target_multiplier(self.last_roll_deg);
+                        let target_mult =
+                            self.head_control.roll_speed_multiplier(self.last_roll_deg);
                         self.roll_multiplier = target_mult;
                         self.last_roll_target_mult = target_mult;
                         // Ramp smoothly from 0.0 instead of snapping velocity instantaneously.
@@ -1634,9 +1749,10 @@ impl OrangeApp for ReaderApp {
                 }
                 self.wake_hud();
                 let s = steps as f32;
+                let lh = self.line_height();
                 match self.mode {
                     ReaderMode::PitchFollow => {
-                        self.add_crown_scroll_delta(s * LINE_HEIGHT);
+                        self.add_crown_scroll_delta(s * lh);
                     }
                     ReaderMode::AutoRollSpeed => {
                         self.base_speed_px_s = clamp(
@@ -1644,11 +1760,7 @@ impl OrangeApp for ReaderApp {
                             MIN_BASE_SPEED_PX_S,
                             MAX_BASE_SPEED_PX_S,
                         );
-                        let step_px = if self.paused {
-                            LINE_HEIGHT
-                        } else {
-                            LINE_HEIGHT * 0.5
-                        };
+                        let step_px = if self.paused { lh } else { lh * 0.5 };
                         self.add_crown_scroll_delta(s * step_px);
                     }
                 }
@@ -1669,7 +1781,8 @@ impl OrangeApp for ReaderApp {
                 self.has_imu_sample = true;
 
                 if self.mode == ReaderMode::AutoRollSpeed && !self.paused {
-                    let new_target_mult = roll_target_multiplier(self.last_roll_deg);
+                    let new_target_mult =
+                        self.head_control.roll_speed_multiplier(self.last_roll_deg);
                     if libm::fabsf(new_target_mult - self.last_roll_target_mult) > 0.05 {
                         self.last_roll_target_mult = new_target_mult;
                         self.wake_hud();
@@ -1677,7 +1790,7 @@ impl OrangeApp for ReaderApp {
                 }
 
                 if self.needs_pitch_calibration {
-                    self.zero_pitch_deg = self.last_pitch_deg;
+                    self.head_control.calibrate_zero(self.last_pitch_deg);
                     self.needs_pitch_calibration = false;
                 }
 
@@ -1688,7 +1801,10 @@ impl OrangeApp for ReaderApp {
                     self.imu_credit_s = clamp(self.imu_credit_s + hud_dt, 0.0, MAX_HUD_DT_S);
                 }
             }
-            AppInput::NodConfirm | AppInput::PointerClick(_) => {}
+            AppInput::NodConfirm => {
+                self.cycle_font_size();
+            }
+            AppInput::PointerClick(_) => {}
         }
     }
 
@@ -1738,6 +1854,7 @@ impl OrangeApp for ReaderApp {
         hasher.write_u32(self.total_bytes);
         hasher.write_u32(self.buf_start_offset);
         hasher.write_u32(self.text_revision);
+        hasher.write_u8(self.font_size_px);
         hasher.write_u16(self.lines.len() as u16);
         hasher.write_str(self.title.as_str());
         hasher.write_str(self.chapter.as_str());
@@ -1747,6 +1864,7 @@ impl OrangeApp for ReaderApp {
         hasher.write_f32_quantized(self.base_speed_px_s, 0.5);
         hasher.write_bool(self.recal_flash_s > 0.0);
         hasher.write_bool(self.mode_flash_s > 0.0);
+        hasher.write_bool(self.font_flash_s > 0.0);
         hasher.write_bool(self.hud_dimmed);
 
         match self.mode {
@@ -1777,11 +1895,11 @@ impl OrangeApp for ReaderApp {
         _hits: &mut HitTable<32>,
     ) {
         // Lazily refine pre-wrapped line table using the active RenderBackend's font metrics.
-        let measured_cjk = painter.measure_text("汉", BODY_FONT_PX).0;
+        let measured_cjk = painter.measure_text("汉", self.font_size_px).0;
         let effective_cjk = if measured_cjk.is_finite() && measured_cjk > 1.0 {
             measured_cjk
         } else {
-            DEFAULT_CJK_WIDTH
+            f32::from(self.font_size_px)
         };
         if self.layout_dirty || libm::fabsf(effective_cjk - self.last_cjk_width) > 0.25 {
             self.rewrap_with_backend(painter.backend());
@@ -1803,6 +1921,9 @@ impl OrangeApp for ReaderApp {
             ReaderMode::PitchFollow => self.render_pitch_indicator(painter, anim),
             ReaderMode::AutoRollSpeed => self.render_roll_speed_arc(painter, anim, hud_alpha),
         }
+
+        // 4. Ultra-thin bottom reading progress hairline (`y = 214`, `x = 40..500`, `1.5 px`).
+        self.render_bottom_progress_hairline(painter, hud_alpha);
     }
 }
 

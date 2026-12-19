@@ -16,8 +16,10 @@ use orange_ui::{
 };
 
 use crate::{
-    ACTIVE_LINE_SIZE_PX, ADJACENT_LINE_SIZE_PX, DEMO_TRACK_COUNT, LYRIC_CENTER_Y, MAX_LYRIC_LINES,
-    MusicApp, SWEEP_FEATHER_PX, compute_line_sweep_progress, format_live_music_hint, format_mm_ss,
+    ACTIVE_LINE_SIZE_PX, ADJACENT_LINE_SIZE_PX, DEMO_TRACK_COUNT, ID_PLAY_ICON_SCALE,
+    ID_TRACK_FADE, ID_TRACK_SLIDE_X, LYRIC_CENTER_Y, MAX_LYRIC_LINES, MusicApp, SWEEP_FEATHER_PX,
+    TRACK_FADE_START, TRACK_SLIDE_OFFSET_PX, compute_line_sweep_progress, format_live_music_hint,
+    format_mm_ss,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1327,4 +1329,306 @@ fn apply_meta_slews_ble_jitter_smoothly_and_snaps_large_seeks() {
         &mut cmds,
     );
     assert_eq!(app.position_ms(), 90_000);
+}
+
+#[test]
+fn track_switch_slide_and_fade_converge_across_crown_autocycle_and_meta_with_paused_zero_redraw() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut dirty = DirtyTracker::new();
+
+    // Capabilities remain strictly non-IMU.
+    assert!(!app.capabilities().imu_pointer);
+    assert!(!app.capabilities().uses_imu_spatial);
+
+    // Pause first so we can verify directional slide + fade AND paused zero-redraw convergence!
+    app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+    assert!(!app.playing());
+    for _ in 0..120 {
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    assert!(!anim.has_active());
+
+    // 1. CrownRotate(+1) -> Next track slides from +70px -> 0px and fades 0.25 -> 1.0!
+    cmds.clear();
+    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    assert_eq!(app.title(), "富士山下");
+    assert!(approx(
+        anim.get(ID_TRACK_SLIDE_X).unwrap(),
+        TRACK_SLIDE_OFFSET_PX,
+        1e-4
+    ));
+    assert!(approx(
+        anim.get(ID_TRACK_FADE).unwrap(),
+        TRACK_FADE_START,
+        1e-4
+    ));
+    assert!(anim.has_active());
+
+    // First frame after Next skip: header & active lyric line are shifted right (> VIEWPORT_CX + 40)
+    // and dimmed by EaseOutCubic fade, while LYRIC_CLIP_RECT remains fixed at x = 16.0.
+    let (frame_next, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    let active_x_next = frame_next
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawTextSweep { x, alpha, .. } => Some((*x, *alpha)),
+            _ => None,
+        })
+        .expect("active lyric rendered during Next slide");
+    assert!(
+        active_x_next.0 > orange_ui::VIEWPORT_CX + 40.0,
+        "Next skip must slide lyrics in from +X, got x={}",
+        active_x_next.0
+    );
+    assert!(
+        active_x_next.1 < 140,
+        "Next skip must apply subtle fade-in opacity, got alpha={}",
+        active_x_next.1
+    );
+    assert!(frame_next.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::SetClip(Some(r)) if approx(r.x, 16.0, 1e-3)
+    )));
+    let header_next = frame_next
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawText { text, alpha, .. } if text == "富士山下 · 陈奕迅" => Some(*alpha),
+            _ => None,
+        })
+        .expect("header rendered during Next slide");
+    assert!(header_next < 100);
+
+    // After 0.24s (15 frames at 60 Hz), EaseOutCubic opacity fade reaches full 1.0.
+    for _ in 0..15 {
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    assert!(approx(anim.get(ID_TRACK_FADE).unwrap(), 1.0, 1e-4));
+
+    // Settle completely -> slide_x == 0.0, anim.has_active() == false, paused DirtyTracker sleeps!
+    for _ in 0..90 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    assert!(approx(anim.get(ID_TRACK_SLIDE_X).unwrap(), 0.0, 1e-4));
+    assert!(!anim.has_active(), "track slide & fade must settle cleanly");
+
+    let mut h0 = StateHasher::new();
+    app.state_hash(&mut h0);
+    dirty.update(
+        h0.finish(),
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    dirty.mark_rendered();
+    for _ in 0..10 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        let mut h = StateHasher::new();
+        app.state_hash(&mut h);
+        dirty.update(
+            h.finish(),
+            anim.has_active(),
+            app.capabilities().continuous_render,
+        );
+        assert!(
+            !dirty.needs_render(),
+            "paused track after slide transition must sleep with ZERO redraws"
+        );
+    }
+
+    // 2. CrownRotate(-1) -> Prev track slides from -70px -> 0px!
+    cmds.clear();
+    app.on_input(AppInput::CrownRotate(-1), &sys, &mut anim, &mut cmds);
+    assert_eq!(app.title(), "晴天");
+    assert!(approx(
+        anim.get(ID_TRACK_SLIDE_X).unwrap(),
+        -TRACK_SLIDE_OFFSET_PX,
+        1e-4
+    ));
+    let (frame_prev, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    let active_x_prev = frame_prev
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawTextSweep { x, .. } => Some(*x),
+            _ => None,
+        })
+        .expect("active lyric rendered during Prev slide");
+    assert!(
+        active_x_prev < orange_ui::VIEWPORT_CX - 40.0,
+        "Prev skip must slide lyrics in from -X, got x={active_x_prev}"
+    );
+    for _ in 0..100 {
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    assert!(!anim.has_active());
+
+    // 3. Demo auto-cycle in tick() triggers +70px slide & fade!
+    app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds); // resume
+    for _ in 0..100 {
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    let last = app.lines().last().unwrap();
+    let near_end = last.start_ms + u32::from(last.dur_ms) + 1_950;
+    app.set_position_ms(near_end);
+    app.tick(0.15, &sys, &mut anim, &mut cmds);
+    assert_eq!(app.title(), "富士山下");
+    assert!(approx(
+        anim.get(ID_TRACK_SLIDE_X).unwrap(),
+        TRACK_SLIDE_OFFSET_PX,
+        1e-4
+    ));
+    assert!(approx(
+        anim.get(ID_TRACK_FADE).unwrap(),
+        TRACK_FADE_START,
+        1e-4
+    ));
+
+    // 4. Inbound apply_meta with a different song title queues +70px (or -70px after Prev) slide,
+    //    and same-title apply_meta updates do NOT retrigger a spurious slide!
+    for _ in 0..100 {
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    let live_meta = MusicMeta {
+        playing: false,
+        volume_pct: 70,
+        duration_ms: 210_000,
+        position_ms: 12_000,
+        title: hs("七里香"),
+        artist: hs("周杰伦"),
+    };
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::Meta(live_meta.clone())),
+        &sys,
+        &mut cmds,
+    );
+    let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    assert!(
+        anim.get(ID_TRACK_SLIDE_X).unwrap() > 40.0,
+        "new live song title must trigger directional +X slide"
+    );
+    for _ in 0..100 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    assert!(!anim.has_active());
+
+    // Same-title position heartbeat must NOT trigger a slide!
+    let mut same_title_meta = live_meta;
+    same_title_meta.position_ms = 12_200;
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::Meta(same_title_meta)),
+        &sys,
+        &mut cmds,
+    );
+    let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    assert!(approx(anim.get(ID_TRACK_SLIDE_X).unwrap(), 0.0, 1e-4));
+    assert!(!anim.has_active());
+
+    // Live-mode CrownRotate(-1) followed by inbound new title slides in from -70px!
+    app.on_input(AppInput::CrownRotate(-1), &sys, &mut anim, &mut cmds);
+    let prev_live_meta = MusicMeta {
+        playing: false,
+        volume_pct: 70,
+        duration_ms: 230_000,
+        position_ms: 0,
+        title: hs("夜曲"),
+        artist: hs("周杰伦"),
+    };
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::Meta(prev_live_meta)),
+        &sys,
+        &mut cmds,
+    );
+    let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    assert!(
+        anim.get(ID_TRACK_SLIDE_X).unwrap() < -40.0,
+        "live Prev + new title must slide in from -X"
+    );
+    for _ in 0..100 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    assert!(!anim.has_active());
+    assert!(!app.capabilities().continuous_render);
+}
+
+#[test]
+fn toggle_play_icon_bouncy_scale_impulse_and_paused_zero_redraw() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut dirty = DirtyTracker::new();
+
+    // TogglePlay via TempleTap -> pauses and launches Bouncy scale impulse on bottom icon.
+    app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+    assert!(!app.playing());
+    assert!(anim.has_active());
+
+    // Sample first 0.35s (21 frames at 60 Hz): verify peak hits ~1.24x (~14.9px) and settles near 1.0x.
+    let mut max_scale = 1.0f32;
+    let mut max_footer_icon_sz = 12.0f32;
+    for _ in 0..21 {
+        let (frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+        let s = anim.get(ID_PLAY_ICON_SCALE).unwrap();
+        if s > max_scale {
+            max_scale = s;
+        }
+        if let Some(sz) = frame.cmds.iter().find_map(|c| match c {
+            MockCmd::DrawIcon {
+                icon: Icon::Pause,
+                size,
+                depth: d,
+                ..
+            } if approx(*d, depth::CHROME, 1e-4) => Some(*size),
+            _ => None,
+        }) && sz > max_footer_icon_sz
+        {
+            max_footer_icon_sz = sz;
+        }
+    }
+    assert!(
+        (1.20..=1.28).contains(&max_scale),
+        "expected Bouncy peak around 1.24x, got {max_scale}"
+    );
+    assert!(
+        max_footer_icon_sz > 14.3 && max_footer_icon_sz < 15.5,
+        "expected bottom pause icon to pop near 14.9px, got {max_footer_icon_sz}"
+    );
+    let scale_at_350ms = anim.get(ID_PLAY_ICON_SCALE).unwrap();
+    assert!(
+        (scale_at_350ms - 1.0).abs() < 0.04,
+        "expected bounce to visually settle near 1.0 within 0.35s, got {scale_at_350ms}"
+    );
+
+    // Let AnimBank settle completely -> paused zero-redraw sleep holds!
+    for _ in 0..90 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    assert!(approx(anim.get(ID_PLAY_ICON_SCALE).unwrap(), 1.0, 1e-4));
+    assert!(!anim.has_active());
+    assert!(!app.capabilities().continuous_render);
+
+    let mut h0 = StateHasher::new();
+    app.state_hash(&mut h0);
+    dirty.update(
+        h0.finish(),
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    dirty.mark_rendered();
+    app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    let mut h1 = StateHasher::new();
+    app.state_hash(&mut h1);
+    dirty.update(
+        h1.finish(),
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    assert!(!dirty.needs_render());
 }

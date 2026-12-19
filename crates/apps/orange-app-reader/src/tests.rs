@@ -15,10 +15,12 @@ use orange_ui::{
 };
 
 use crate::{
-    BODY_FONT_PX, CONTENT_X, EDGE_FADE_BOTTOM, EDGE_FADE_TOP, HUD_ALPHA_AWAKE, HUD_ALPHA_FADED,
-    HUD_FADE_DELAY_S, LINE_HEIGHT, MAX_BASE_SPEED_PX_S, MIN_BASE_SPEED_PX_S, ROLL_MAX_SPEED_MULT,
-    ROLL_REWIND_MULT, ReaderApp, ReaderMode, TEXT_BUF_CAP, pitch_target_velocity,
-    roll_target_multiplier,
+    BODY_FONT_PX, BOTTOM_PROGRESS_STROKE_W, BOTTOM_PROGRESS_TRACK_ALPHA, BOTTOM_PROGRESS_X0,
+    BOTTOM_PROGRESS_X1, BOTTOM_PROGRESS_Y, CONTENT_X, EDGE_FADE_BOTTOM, EDGE_FADE_TOP,
+    FONT_SIZE_LARGE_PX, FONT_SIZE_SMALL_PX, HUD_ALPHA_AWAKE, HUD_ALPHA_FADED, HUD_FADE_DELAY_S,
+    LINE_HEIGHT, MAX_BASE_SPEED_PX_S, MIN_BASE_SPEED_PX_S, PITCH_DOWN_MAX_SPEED_PX_S,
+    PITCH_UP_MAX_SPEED_PX_S, ROLL_MAX_SPEED_MULT, ROLL_REWIND_MULT, ReaderApp, ReaderHeadControl,
+    ReaderMode, TEXT_BUF_CAP, pitch_target_velocity, roll_target_multiplier,
 };
 
 fn hs<const N: usize>(s: &str) -> HString<N> {
@@ -390,11 +392,14 @@ fn pitch_follow_deadzone_zero_scroll_and_gpu_sleep() {
 
 #[test]
 fn pitch_follow_downward_convex_scroll_and_exponential_braking() {
-    // Verify nonlinear convex velocity curve properties directly.
+    // Verify nonlinear convex velocity curve properties directly (synced 1:1 with orange-imu).
     assert_eq!(pitch_target_velocity(0.0), 0.0);
     assert_eq!(pitch_target_velocity(-6.0), 0.0);
-    assert_eq!(pitch_target_velocity(-6.5), 0.0);
     assert_eq!(pitch_target_velocity(3.0), 0.0);
+    assert!(pitch_target_velocity(-6.6) > 0.0);
+    assert!(pitch_target_velocity(3.6) < 0.0);
+    assert!((pitch_target_velocity(-20.0) - PITCH_DOWN_MAX_SPEED_PX_S).abs() < 1e-4);
+    assert!((pitch_target_velocity(15.0) - (-PITCH_UP_MAX_SPEED_PX_S)).abs() < 1e-4);
 
     let v_mild = pitch_target_velocity(-9.0);
     let v_mid = pitch_target_velocity(-14.0);
@@ -1175,4 +1180,265 @@ fn reading_hud_auto_fades_after_3s_and_wakes_on_interaction_with_clean_clock_gat
     assert!(app.is_hud_dimmed());
     app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
     assert!(!app.is_hud_dimmed());
+}
+
+#[test]
+fn reader_head_control_matches_orange_imu_constants_and_curves_1_to_1() {
+    let mut ctrl = ReaderHeadControl::new();
+    assert!(!ctrl.is_calibrated());
+    assert_eq!(ctrl.zero_pitch_deg(), 0.0);
+
+    // 1. Pitch deadzone [-6.0°, +3.0°] strictly returns 0.0
+    for &p in &[-6.0_f32, -4.5, -2.0, 0.0, 1.5, 3.0] {
+        assert_eq!(ctrl.pitch_scroll_velocity(p), 0.0);
+    }
+    // 2. Pitch full endpoints (-20.0° -> +1.0, +15.0° -> -0.55) and quadratic convexity
+    assert!((ctrl.pitch_scroll_velocity(-20.0) - 1.0).abs() < 1e-5);
+    assert!((ctrl.pitch_scroll_velocity(-25.0) - 1.0).abs() < 1e-5);
+    assert!((ctrl.pitch_scroll_velocity(15.0) - (-0.55)).abs() < 1e-5);
+    assert!((ctrl.pitch_scroll_velocity(20.0) - (-0.55)).abs() < 1e-5);
+    let mid = ctrl.pitch_scroll_velocity(-13.0); // u = 0.5 -> u^2 = 0.25
+    assert!((mid - 0.25).abs() < 1e-5, "expected exact u^2 = 0.25 at -13°, got {mid}");
+
+    // 3. calibrate_zero shifts neutral pitch cleanly
+    ctrl.calibrate_zero(-8.0);
+    assert!(ctrl.is_calibrated());
+    assert_eq!(ctrl.pitch_scroll_velocity(-14.0), 0.0);
+    assert_eq!(ctrl.pitch_scroll_velocity(-5.0), 0.0);
+    assert!(ctrl.pitch_scroll_velocity(-15.0) > 0.0);
+    assert!(ctrl.pitch_scroll_velocity(-4.0) < 0.0);
+
+    // 4. Roll endpoints (+20.0° -> 2.6x, -14..-17° -> 0.0x, -24.0° -> -0.35x)
+    for &r in &[-4.0_f32, -2.0, 0.0, 2.5, 4.0] {
+        assert_eq!(ctrl.roll_speed_multiplier(r), 1.0);
+    }
+    assert!((ctrl.roll_speed_multiplier(20.0) - 2.6).abs() < 1e-5);
+    assert!((ctrl.roll_speed_multiplier(12.0) - 1.8).abs() < 1e-5); // smoothstep(0.5) = 0.5 -> 1 + 0.8
+    assert!((ctrl.roll_speed_multiplier(-9.0) - 0.5).abs() < 1e-5); // 1 - smoothstep(0.5) = 0.5
+    assert_eq!(ctrl.roll_speed_multiplier(-14.0), 0.0);
+    assert_eq!(ctrl.roll_speed_multiplier(-17.0), 0.0);
+    assert!((ctrl.roll_speed_multiplier(-24.0) - (-0.35)).abs() < 1e-5);
+
+    // 5. NaN safety
+    assert_eq!(ctrl.pitch_scroll_velocity(f32::NAN), 0.0);
+    assert_eq!(ctrl.roll_speed_multiplier(f32::NAN), 1.0);
+}
+
+#[test]
+fn bottom_progress_hairline_tracks_reading_progress_and_hud_auto_fade() {
+    let mut app = ReaderApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut hits: HitTable<32> = HitTable::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    app.on_enter(&sys);
+    app.on_input(imu_motion(0.0, 0.0, 0.016), &sys, &mut anim, &mut cmds);
+
+    // Scroll partway down via crown so progress > 0.
+    app.on_input(AppInput::CrownRotate(8), &sys, &mut anim, &mut cmds);
+    for _ in 0..60 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
+    let expected_prog = app.progress_01();
+    assert!(expected_prog > 0.20 && expected_prog < 0.85);
+    let expected_fill_x1 =
+        BOTTOM_PROGRESS_X0 + (BOTTOM_PROGRESS_X1 - BOTTOM_PROGRESS_X0) * expected_prog;
+
+    // 1. HUD awake -> faint track at alpha=40, glowing luma::BRIGHT fill at HUD_ALPHA_AWAKE (190)!
+    let mut backend = MockBackend::new();
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut p = StereoPainter::new(&mut backend);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    assert_eq!(backend.rect_count(), 0);
+    assert!(
+        backend.cmds.iter().any(|c| matches!(
+            c,
+            MockCmd::StrokeLine {
+                x0,
+                y0,
+                x1,
+                y1,
+                stroke_w,
+                alpha,
+                ..
+            } if (*x0 - BOTTOM_PROGRESS_X0).abs() < 0.1
+                && (*x1 - BOTTOM_PROGRESS_X1).abs() < 0.1
+                && (*y0 - BOTTOM_PROGRESS_Y).abs() < 0.1
+                && (*y1 - BOTTOM_PROGRESS_Y).abs() < 0.1
+                && (*stroke_w - BOTTOM_PROGRESS_STROKE_W).abs() < 0.05
+                && *alpha == BOTTOM_PROGRESS_TRACK_ALPHA
+        )),
+        "expected 1.5px bottom progress track spanning x=40..500 at y=214 with alpha=40"
+    );
+    assert!(
+        backend.cmds.iter().any(|c| matches!(
+            c,
+            MockCmd::StrokeLine {
+                x0,
+                y0,
+                x1,
+                y1,
+                stroke_w,
+                luma: l,
+                alpha,
+            } if (*x0 - BOTTOM_PROGRESS_X0).abs() < 0.1
+                && (*x1 - expected_fill_x1).abs() < 1.0
+                && (*y0 - BOTTOM_PROGRESS_Y).abs() < 0.1
+                && (*y1 - BOTTOM_PROGRESS_Y).abs() < 0.1
+                && (*stroke_w - BOTTOM_PROGRESS_STROKE_W).abs() < 0.05
+                && *l == luma::BRIGHT
+                && *alpha == HUD_ALPHA_AWAKE
+        )),
+        "expected glowing 1.5px bottom progress fill in luma::BRIGHT at awake HUD alpha"
+    );
+
+    // 2. Uninterrupted reading > 3.0s -> HUD fades to 60 and bottom progress hairline fades smoothly too!
+    for _ in 0..14 {
+        app.tick(0.25, &sys, &mut anim, &mut cmds);
+    }
+    assert!(app.is_hud_dimmed());
+    for _ in 0..60 {
+        anim.begin_frame(1.0 / 60.0);
+        let mut b = MockBackend::new();
+        let mut p = StereoPainter::new(&mut b);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+        backend = b;
+    }
+    assert!(!anim.has_active());
+    let faded_fill = backend
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::StrokeLine {
+                x0,
+                y0,
+                stroke_w,
+                luma: l,
+                alpha,
+                ..
+            } if (*x0 - BOTTOM_PROGRESS_X0).abs() < 0.1
+                && (*y0 - BOTTOM_PROGRESS_Y).abs() < 0.1
+                && (*stroke_w - BOTTOM_PROGRESS_STROKE_W).abs() < 0.05
+                && *l == luma::BRIGHT =>
+            {
+                Some(*alpha)
+            }
+            _ => None,
+        })
+        .expect("faded bottom progress fill missing");
+    assert_eq!(faded_fill, HUD_ALPHA_FADED);
+
+    let faded_track = backend
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::StrokeLine {
+                x0,
+                x1,
+                y0,
+                stroke_w,
+                luma: l,
+                alpha,
+                ..
+            } if (*x0 - BOTTOM_PROGRESS_X0).abs() < 0.1
+                && (*x1 - BOTTOM_PROGRESS_X1).abs() < 0.1
+                && (*y0 - BOTTOM_PROGRESS_Y).abs() < 0.1
+                && (*stroke_w - BOTTOM_PROGRESS_STROKE_W).abs() < 0.05
+                && *l == luma::SUBTLE =>
+            {
+                Some(*alpha)
+            }
+            _ => None,
+        })
+        .expect("faded bottom progress track missing");
+    assert!(
+        faded_track > 0 && faded_track < BOTTOM_PROGRESS_TRACK_ALPHA / 2,
+        "bottom track alpha must dim smoothly with HUD auto-fade, got {faded_track}"
+    );
+}
+
+#[test]
+fn font_size_cycle_preserves_scroll_ratio_rewraps_and_keeps_power_gating_clean() {
+    let mut app = ReaderApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut hits: HitTable<32> = HitTable::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    assert_eq!(app.font_size_px(), BODY_FONT_PX);
+    let lines_16 = app.line_count();
+
+    // Scroll to ~50% through the passage at default 16px.
+    app.on_input(AppInput::CrownRotate(10), &sys, &mut anim, &mut cmds);
+    for _ in 0..60 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
+    let ratio_before = app.scroll_y() / app.max_scroll_y();
+    assert!((0.30..=0.70).contains(&ratio_before));
+
+    // Cycle 16 -> 18px: wraps to MORE lines, renders at 18px, preserves normalized scroll ratio!
+    app.cycle_font_size();
+    assert_eq!(app.font_size_px(), FONT_SIZE_LARGE_PX);
+    assert!(app.line_count() > lines_16, "18px must wrap to more lines than 16px");
+    let ratio_18 = app.scroll_y() / app.max_scroll_y();
+    assert!(
+        (ratio_18 - ratio_before).abs() < 0.02,
+        "expected preserved scroll ratio at 18px ({ratio_18} vs {ratio_before})"
+    );
+    let mut b18 = MockBackend::new();
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut p = StereoPainter::new(&mut b18);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    assert!(b18.text_cmds().any(|(_, x, _, sz, l, _, _)| {
+        (x - CONTENT_X).abs() < 0.5 && sz == FONT_SIZE_LARGE_PX && l == luma::TEXT
+    }));
+
+    // Cycle 18 -> 14px via AppInput::NodConfirm: wraps to FEWER lines, renders at 14px, preserves ratio!
+    app.on_input(AppInput::NodConfirm, &sys, &mut anim, &mut cmds);
+    assert_eq!(app.font_size_px(), FONT_SIZE_SMALL_PX);
+    assert!(app.line_count() < lines_16, "14px must wrap to fewer lines than 16px");
+    let ratio_14 = app.scroll_y() / app.max_scroll_y();
+    assert!(
+        (ratio_14 - ratio_before).abs() < 0.04,
+        "expected preserved scroll ratio at 14px ({ratio_14} vs {ratio_before})"
+    );
+    let mut b14 = MockBackend::new();
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut p = StereoPainter::new(&mut b14);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    assert!(b14.text_cmds().any(|(_, x, _, sz, l, _, _)| {
+        (x - CONTENT_X).abs() < 0.5 && sz == FONT_SIZE_SMALL_PX && l == luma::TEXT
+    }));
+
+    // Cycle 14 -> 16px returns cleanly to default.
+    app.cycle_font_size();
+    assert_eq!(app.font_size_px(), BODY_FONT_PX);
+    assert_eq!(app.line_count(), lines_16);
+    assert!(!app.capabilities().allow_nod_confirm);
+
+    // CrownPress STILL toggles PitchFollow <-> AutoRollSpeed cleanly, and EOF remains power-gated!
+    app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
+    assert_eq!(app.mode(), ReaderMode::AutoRollSpeed);
+    app.on_input(AppInput::CrownRotate(200), &sys, &mut anim, &mut cmds);
+    for _ in 0..80 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
+    assert!(!app.capabilities().continuous_render);
+
+    // Cycling font size right at EOF keeps reader clamped at EOF with continuous_render == false!
+    app.cycle_font_size();
+    assert_eq!(app.font_size_px(), FONT_SIZE_LARGE_PX);
+    assert!((app.scroll_y() - app.max_scroll_y()).abs() < 0.1);
+    assert!(!app.capabilities().continuous_render);
 }
