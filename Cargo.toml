@@ -19,6 +19,7 @@ members = [
     "crates/apps/orange-app-reader",
     "crates/apps/orange-app-music",
     "crates/apps/orange-app-settings",
+    "crates/orange-desktop-sim",
     "crates/orange-bt",
     "crates/orange-imu",
     "crates/orange-sensors",

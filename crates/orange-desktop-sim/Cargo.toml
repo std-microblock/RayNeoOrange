@@ -1,0 +1,22 @@
+[package]
+name = "orange-desktop-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host PC software RenderBackend, AppSet integration harness, and 540x220 visual frame dumper running the real RayNeoOrange OS crates"
+
+[dependencies]
+orange-anim = { workspace = true }
+orange-icons = { workspace = true }
+orange-font = { workspace = true }
+orange-protocol = { workspace = true }
+orange-ui = { path = "../orange-ui", default-features = false }
+orange-app-sdk = { workspace = true }
+orange-shell = { workspace = true }
+orange-app-hub = { workspace = true }
+orange-app-nav = { workspace = true }
+orange-app-reader = { workspace = true }
+orange-app-music = { workspace = true }
+orange-app-settings = { workspace = true }
+heapless = { workspace = true }
+libm = { workspace = true }
