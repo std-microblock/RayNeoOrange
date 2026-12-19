@@ -28,3 +28,25 @@ pub use radio::{
     embedded_radio_blob, has_embedded_radio_blob, read_factory_bt_addresses,
     start_real_silicon_radio, start_real_silicon_radio_with_blob,
 };
+
+#[cfg(test)]
+extern crate std;
+
+#[cfg(all(test, not(target_arch = "arm")))]
+mod host_test_shims {
+    use core::task::Waker;
+
+    // `orange-hal` exports Cortex-M SysTick IRQ handlers that reference `critical-section`
+    // and `embassy-executor-timer-queue`. Provide no-op host test shims so
+    // `cargo test -p orange-bt --target x86_64-pc-windows-msvc` links without a Cortex-M runtime.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn _critical_section_1_0_acquire() {}
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn _critical_section_1_0_release() {}
+
+    #[unsafe(no_mangle)]
+    pub fn __embassy_time_queue_item_from_waker(_waker: &Waker) -> *mut () {
+        core::ptr::null_mut()
+    }
+}

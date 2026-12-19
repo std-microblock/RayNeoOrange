@@ -41,6 +41,14 @@ pub const MAX_H4_PACKET_SIZE: usize = 512;
 /// Number of inbound H4 packets buffered between the RX ISR and async tasks.
 pub const RX_QUEUE_DEPTH: usize = 24;
 
+/// Number of asynchronous HCI control events (`LE_META` / `DISCONNECTION_COMPLETE`)
+/// preserved when encountered while `send_cmd_wait_event()` is draining `RX_CHANNEL`.
+const DEFERRED_EVENT_DEPTH: usize = 4;
+
+/// Bit flag in [`LATCHED_DISCONNECT`] indicating a latched `(handle, reason)` pair:
+/// `(1 << 24) | ((reason as u32) << 16) | (handle as u32)`.
+const LATCHED_DISCONNECT_VALID: u32 = 1 << 24;
+
 /// AP-owned TX list-head pointer in AON RAM (holds address of [`TX_DESC_ADDR`]).
 pub const TX_HEAD_ADDR: u32 = 0x23C0_B248;
 
@@ -80,6 +88,10 @@ const DEFAULT_TX_TIMEOUT: Duration = Duration::from_millis(500);
 static TX_DONE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static AUX_TX_DONE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static RX_CHANNEL: Channel<CriticalSectionRawMutex, H4Packet, RX_QUEUE_DEPTH> = Channel::new();
+static DEFERRED_EVENTS: Channel<CriticalSectionRawMutex, H4Packet, DEFERRED_EVENT_DEPTH> =
+    Channel::new();
+static LATCHED_DISCONNECT: AtomicU32 = AtomicU32::new(0);
+static DISCONNECT_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static ACL_COMPLETED_PKTS: AtomicU32 = AtomicU32::new(0);
 static ACL_CREDIT_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static DISCONNECT_EVENT_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -248,6 +260,9 @@ impl BtTransport {
 
         // Drain any stale buffered packets from a previous session
         while RX_CHANNEL.try_receive().is_ok() {}
+        while DEFERRED_EVENTS.try_receive().is_ok() {}
+        LATCHED_DISCONNECT.store(0, Ordering::Release);
+        DISCONNECT_SIGNAL.reset();
         TX_DONE_SIGNAL.reset();
         AUX_TX_DONE_SIGNAL.reset();
         ACL_COMPLETED_PKTS.store(0, Ordering::Release);
@@ -281,6 +296,9 @@ impl BtTransport {
             cortex_m::asm::dsb();
         }
         while RX_CHANNEL.try_receive().is_ok() {}
+        while DEFERRED_EVENTS.try_receive().is_ok() {}
+        LATCHED_DISCONNECT.store(0, Ordering::Release);
+        DISCONNECT_SIGNAL.reset();
         TX_DONE_SIGNAL.reset();
         AUX_TX_DONE_SIGNAL.reset();
         ACL_COMPLETED_PKTS.store(0, Ordering::Release);
@@ -374,19 +392,59 @@ impl BtTransport {
         self.send_h4(&buf[..total]).await
     }
 
-    /// Receive the next inbound H4 packet from the controller RX queue.
+    /// Receive the next inbound H4 packet from the deferred control-event queue,
+    /// controller RX queue, or out-of-band disconnect latch.
+    ///
+    /// Cancel-safe: never drops a dequeued packet or clears the disconnect latch
+    /// before an `.await` point; state is only consumed on the immediate return path.
     pub async fn recv_h4(&mut self) -> H4Packet {
-        RX_CHANNEL.receive().await
+        loop {
+            if let Ok(pkt) = DEFERRED_EVENTS.try_receive() {
+                return pkt;
+            }
+            if let Ok(pkt) = RX_CHANNEL.try_receive() {
+                return pkt;
+            }
+            if let Some(pkt) = take_latched_disconnect() {
+                return pkt;
+            }
+            match select(RX_CHANNEL.receive(), DISCONNECT_SIGNAL.wait()).await {
+                Either::First(pkt) => return pkt,
+                Either::Second(()) => {
+                    if let Ok(pkt) = RX_CHANNEL.try_receive() {
+                        return pkt;
+                    }
+                    if let Some(pkt) = take_latched_disconnect() {
+                        return pkt;
+                    }
+                }
+            }
+        }
     }
 
-    /// Non-blocking check for an already-queued inbound H4 packet.
+    /// Non-blocking check for an already-queued inbound H4 packet or latched disconnect.
     #[inline]
     pub fn try_recv_h4(&mut self) -> Option<H4Packet> {
-        RX_CHANNEL.try_receive().ok()
+        if let Ok(pkt) = DEFERRED_EVENTS.try_receive() {
+            return Some(pkt);
+        }
+        if let Ok(pkt) = RX_CHANNEL.try_receive() {
+            return Some(pkt);
+        }
+        take_latched_disconnect()
     }
 
     /// Receive the next inbound H4 packet, timing out after `timeout`.
     pub async fn recv_h4_timeout(&mut self, timeout: Duration) -> Result<H4Packet, BtError> {
+        match select(self.recv_h4(), Timer::after(timeout)).await {
+            Either::First(pkt) => Ok(pkt),
+            Either::Second(()) => Err(BtError::Timeout),
+        }
+    }
+
+    /// Receive the next raw packet directly from `RX_CHANNEL` (bypassing deferred
+    /// control events and the disconnect latch), used by [`Self::send_cmd_wait_event`].
+    async fn recv_rx_channel_timeout(&mut self, timeout: Duration) -> Result<H4Packet, BtError> {
         match select(RX_CHANNEL.receive(), Timer::after(timeout)).await {
             Either::First(pkt) => Ok(pkt),
             Either::Second(()) => Err(BtError::Timeout),
@@ -410,6 +468,10 @@ impl BtTransport {
 
     /// Send an HCI Command and wait up to `timeout` for its matching
     /// Command Complete (`0x0E`) or Command Status (`0x0F`) event.
+    ///
+    /// Preserves asynchronous link-lifecycle events (`DISCONNECTION_COMPLETE 0x05`
+    /// and `LE_META 0x3E`) encountered while draining `RX_CHANNEL` so rapid
+    /// disconnect/reconnect races never lose link transitions.
     pub async fn send_cmd_wait_event(
         &mut self,
         opcode: u16,
@@ -424,12 +486,13 @@ impl BtTransport {
                 return Err(BtError::Timeout);
             }
             let remaining = deadline - now;
-            let pkt = self.recv_h4_timeout(remaining).await?;
+            let pkt = self.recv_rx_channel_timeout(remaining).await?;
             if pkt.command_complete_params(opcode).is_some()
                 || pkt.command_status(opcode).is_some()
             {
                 return Ok(pkt);
             }
+            preserve_unmatched_event(pkt);
         }
     }
 
@@ -483,6 +546,143 @@ impl BtTransport {
     #[inline]
     pub(crate) fn disconnect_event_seq(&self) -> u32 {
         DISCONNECT_EVENT_SEQ.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        while RX_CHANNEL.try_receive().is_ok() {}
+        while DEFERRED_EVENTS.try_receive().is_ok() {}
+        LATCHED_DISCONNECT.store(0, Ordering::Release);
+        DISCONNECT_SIGNAL.reset();
+        TX_DONE_SIGNAL.reset();
+        AUX_TX_DONE_SIGNAL.reset();
+        ACL_COMPLETED_PKTS.store(0, Ordering::Release);
+        ACL_CREDIT_SIGNAL.reset();
+        DISCONNECT_EVENT_SEQ.store(0, Ordering::Release);
+        STAT_TX_PACKETS.store(0, Ordering::Relaxed);
+        STAT_RX_PACKETS.store(0, Ordering::Relaxed);
+        STAT_RX_DROPPED.store(0, Ordering::Relaxed);
+        Self { _private: () }
+    }
+}
+
+#[inline]
+const fn encode_latched_disconnect(handle: u16, reason: u8) -> u32 {
+    LATCHED_DISCONNECT_VALID | ((reason as u32) << 16) | (handle as u32)
+}
+
+#[inline]
+const fn decode_latched_disconnect(raw: u32) -> Option<(u16, u8)> {
+    if (raw & LATCHED_DISCONNECT_VALID) == 0 {
+        return None;
+    }
+    let handle = (raw & 0xFFFF) as u16;
+    let reason = ((raw >> 16) & 0xFF) as u8;
+    Some((handle, reason))
+}
+
+#[inline]
+fn synthesize_disconnect_packet(handle: u16, reason: u8) -> H4Packet {
+    let h = handle.to_le_bytes();
+    let mut pkt = H4Packet::empty();
+    pkt.data[0] = H4PacketType::Event as u8;
+    pkt.data[1] = 0x05;
+    pkt.data[2] = 0x04;
+    pkt.data[3] = 0x00;
+    pkt.data[4] = h[0];
+    pkt.data[5] = h[1];
+    pkt.data[6] = reason;
+    pkt.len = 7;
+    pkt
+}
+
+#[inline]
+fn latch_disconnect(handle: u16, reason: u8) {
+    LATCHED_DISCONNECT.store(encode_latched_disconnect(handle, reason), Ordering::Release);
+    DISCONNECT_SIGNAL.signal(());
+}
+
+fn take_latched_disconnect() -> Option<H4Packet> {
+    critical_section::with(|_| {
+        let raw = LATCHED_DISCONNECT.swap(0, Ordering::AcqRel);
+        if let Some((handle, reason)) = decode_latched_disconnect(raw) {
+            DISCONNECT_SIGNAL.reset();
+            Some(synthesize_disconnect_packet(handle, reason))
+        } else {
+            None
+        }
+    })
+}
+
+/// Parse a successful HCI Disconnection Complete event (`0x04 0x05 <len> 0x00 <h_lo> <h_hi> <reason>`).
+#[inline]
+fn parse_disconnect_complete(bytes: &[u8]) -> Option<(u16, u8)> {
+    if bytes.len() >= 7
+        && bytes[0] == H4PacketType::Event as u8
+        && bytes[1] == 0x05
+        && bytes[3] == 0x00
+    {
+        let handle = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let reason = bytes[6];
+        Some((handle, reason))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `bytes` is an HCI LE Meta Event (`0x04 0x3E ...`).
+#[inline]
+fn is_le_meta_event(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[0] == H4PacketType::Event as u8 && bytes[1] == 0x3E
+}
+
+/// Preserve critical asynchronous link-lifecycle events (`DISCONNECTION_COMPLETE`
+/// and `LE_META`) encountered while `send_cmd_wait_event()` is draining `RX_CHANNEL`.
+fn preserve_unmatched_event(pkt: H4Packet) {
+    let bytes = pkt.as_slice();
+    if let Some((handle, reason)) = parse_disconnect_complete(bytes) {
+        if DEFERRED_EVENTS.try_send(pkt).is_err() {
+            latch_disconnect(handle, reason);
+        }
+    } else if is_le_meta_event(bytes) {
+        if DEFERRED_EVENTS.try_send(pkt).is_err() {
+            STAT_RX_DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    } else if is_num_completed_packets_event(bytes) {
+        let completed = count_completed_acl_packets(bytes);
+        if completed > 0 {
+            ACL_COMPLETED_PKTS.fetch_add(completed, Ordering::Release);
+            ACL_CREDIT_SIGNAL.signal(());
+        }
+    }
+}
+
+/// Enqueue one H4 packet captured by the RX ISR into `RX_CHANNEL`, latching any
+/// `DISCONNECTION_COMPLETE (0x05)` out-of-band if `RX_CHANNEL` is full.
+fn enqueue_rx_packet(pkt: H4Packet) {
+    if is_num_completed_packets_event(pkt.as_slice()) {
+        let completed = count_completed_acl_packets(pkt.as_slice());
+        if completed > 0 {
+            ACL_COMPLETED_PKTS.fetch_add(completed, Ordering::Release);
+            ACL_CREDIT_SIGNAL.signal(());
+        }
+        STAT_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        let disconnect_info = parse_disconnect_complete(pkt.as_slice());
+        if RX_CHANNEL.try_send(pkt).is_ok() {
+            STAT_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        } else if let Some((handle, reason)) = disconnect_info {
+            // Never drop DISCONNECTION_COMPLETE on a full RX_CHANNEL: latch
+            // (handle, reason) so recv_h4()/wait_rx_packet() always delivers it.
+            latch_disconnect(handle, reason);
+            STAT_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            STAT_RX_DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+        if disconnect_info.is_some() {
+            DISCONNECT_EVENT_SEQ.fetch_add(1, Ordering::Release);
+            ACL_CREDIT_SIGNAL.signal(());
+        }
     }
 }
 
@@ -541,28 +741,7 @@ unsafe fn drain_rx_descriptors() {
             for i in 0..copy_len {
                 pkt.data[i] = unsafe { read8(data_ptr.wrapping_add(i as u32)) };
             }
-            if is_num_completed_packets_event(pkt.as_slice()) {
-                let completed = count_completed_acl_packets(pkt.as_slice());
-                if completed > 0 {
-                    ACL_COMPLETED_PKTS.fetch_add(completed, Ordering::Release);
-                    ACL_CREDIT_SIGNAL.signal(());
-                }
-                STAT_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
-            } else {
-                let is_disconnect = pkt.len >= 7
-                    && pkt.data[0] == H4PacketType::Event as u8
-                    && pkt.data[1] == 0x05
-                    && pkt.data[3] == 0x00;
-                if RX_CHANNEL.try_send(pkt).is_ok() {
-                    STAT_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    STAT_RX_DROPPED.fetch_add(1, Ordering::Relaxed);
-                }
-                if is_disconnect {
-                    DISCONNECT_EVENT_SEQ.fetch_add(1, Ordering::Release);
-                    ACL_CREDIT_SIGNAL.signal(());
-                }
-            }
+            enqueue_rx_packet(pkt);
         } else if length > 0 {
             STAT_RX_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
@@ -624,5 +803,180 @@ pub extern "C" fn orange_irq_bt_rx_ready() {
 
         write32(base::BT_DOORBELL + DOORBELL_SET, CTRL_RX_IRQ_EN);
         cortex_m::asm::dsb();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_lock<R>(f: impl FnOnce() -> R) -> R {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+    use embassy_futures::block_on;
+
+    fn make_acl_packet(tag: u8) -> H4Packet {
+        H4Packet::from_slice(&[H4PacketType::Acl as u8, 0x40, 0x00, 0x01, 0x00, tag])
+            .expect("valid acl packet")
+    }
+
+    fn make_disconnect_packet(handle: u16, reason: u8) -> H4Packet {
+        let h = handle.to_le_bytes();
+        H4Packet::from_slice(&[H4PacketType::Event as u8, 0x05, 0x04, 0x00, h[0], h[1], reason])
+            .expect("valid disconnect packet")
+    }
+
+    fn make_le_conn_complete_packet(handle: u16) -> H4Packet {
+        let h = handle.to_le_bytes();
+        H4Packet::from_slice(&[
+            H4PacketType::Event as u8,
+            0x3E,
+            0x13,
+            0x01,
+            0x00,
+            h[0],
+            h[1],
+            0x01,
+            0x00,
+            0x11,
+            0x22,
+            0x33,
+            0x44,
+            0x55,
+            0x66,
+            0x06,
+            0x00,
+            0x00,
+            0x00,
+            0xC8,
+            0x00,
+            0x00,
+        ])
+        .expect("valid le conn complete")
+    }
+
+    #[test]
+    fn disconnect_latched_when_rx_channel_full_and_synthesized_in_order() {
+        with_test_lock(|| {
+            let mut transport = BtTransport::new_for_test();
+
+            // Fill RX_CHANNEL completely with ACL packets (simulating Fast OTA burst).
+            for i in 0..RX_QUEUE_DEPTH {
+                enqueue_rx_packet(make_acl_packet(i as u8));
+            }
+            assert_eq!(transport.stats().rx_packets, RX_QUEUE_DEPTH as u32);
+            assert_eq!(transport.stats().rx_dropped, 0);
+
+            // Disconnect arrives while RX_CHANNEL is full: must be latched, NOT dropped.
+            enqueue_rx_packet(make_disconnect_packet(0x0040, 0x08));
+            assert_eq!(transport.disconnect_event_seq(), 1);
+            assert_eq!(transport.stats().rx_dropped, 0);
+            assert_ne!(LATCHED_DISCONNECT.load(Ordering::Acquire), 0);
+
+            // A subsequent non-disconnect ACL packet while full is dropped without clobbering latch.
+            enqueue_rx_packet(make_acl_packet(0xFF));
+            assert_eq!(transport.stats().rx_dropped, 1);
+
+            // Drain all 24 queued ACL packets in strict FIFO order.
+            for i in 0..RX_QUEUE_DEPTH {
+                let pkt = block_on(transport.recv_h4());
+                assert_eq!(pkt.as_slice()[0], H4PacketType::Acl as u8);
+                assert_eq!(pkt.as_slice()[5], i as u8);
+            }
+
+            // Very next recv_h4() synthesizes the exact 7-byte DISCONNECTION_COMPLETE packet.
+            let disc = block_on(transport.recv_h4());
+            assert_eq!(disc.as_slice(), &[0x04, 0x05, 0x04, 0x00, 0x40, 0x00, 0x08]);
+            assert_eq!(LATCHED_DISCONNECT.load(Ordering::Acquire), 0);
+            assert!(transport.try_recv_h4().is_none());
+        });
+    }
+
+    #[test]
+    fn recv_h4_cancel_safety_preserves_latched_disconnect() {
+        with_test_lock(|| {
+            let mut transport = BtTransport::new_for_test();
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+
+            {
+                let mut fut = pin!(transport.recv_h4());
+                assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+                // ISR latches disconnect while recv_h4() is suspended, then outer select cancels it.
+                latch_disconnect(0x0041, 0x13);
+            }
+
+            // Dropping the pending future must NOT clear the disconnect latch.
+            assert_ne!(LATCHED_DISCONNECT.load(Ordering::Acquire), 0);
+            let disc = block_on(transport.recv_h4());
+            assert_eq!(disc.as_slice(), &[0x04, 0x05, 0x04, 0x00, 0x41, 0x00, 0x13]);
+            assert_eq!(LATCHED_DISCONNECT.load(Ordering::Acquire), 0);
+        });
+    }
+
+    #[test]
+    fn recv_h4_wakes_from_disconnect_signal_while_pending() {
+        with_test_lock(|| {
+            let mut transport = BtTransport::new_for_test();
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+
+            let mut fut = pin!(transport.recv_h4());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+            latch_disconnect(0x0042, 0x16);
+
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(pkt) => {
+                    assert_eq!(pkt.as_slice(), &[0x04, 0x05, 0x04, 0x00, 0x42, 0x00, 0x16]);
+                }
+                Poll::Pending => panic!("recv_h4 should wake immediately on DISCONNECT_SIGNAL"),
+            }
+            assert_eq!(LATCHED_DISCONNECT.load(Ordering::Acquire), 0);
+        });
+    }
+
+    #[test]
+    fn preserve_unmatched_events_keeps_le_meta_and_disconnect() {
+        with_test_lock(|| {
+            let mut transport = BtTransport::new_for_test();
+
+            // Simulate non-matching events drained during send_cmd_wait_event.
+            preserve_unmatched_event(make_acl_packet(0xAA)); // discarded
+            preserve_unmatched_event(make_le_conn_complete_packet(0x0040));
+            preserve_unmatched_event(make_disconnect_packet(0x0040, 0x08));
+
+            let ev1 = block_on(transport.recv_h4());
+            assert_eq!(ev1.as_slice()[1], 0x3E);
+            assert_eq!(u16::from_le_bytes([ev1.as_slice()[5], ev1.as_slice()[6]]), 0x0040);
+
+            let ev2 = block_on(transport.recv_h4());
+            assert_eq!(ev2.as_slice(), &[0x04, 0x05, 0x04, 0x00, 0x40, 0x00, 0x08]);
+            assert!(transport.try_recv_h4().is_none());
+
+            // When DEFERRED_EVENTS is full, disconnect falls back to LATCHED_DISCONNECT.
+            for h in 0..DEFERRED_EVENT_DEPTH {
+                preserve_unmatched_event(make_le_conn_complete_packet(0x0050 + h as u16));
+            }
+            preserve_unmatched_event(make_disconnect_packet(0x0053, 0x13));
+
+            for h in 0..DEFERRED_EVENT_DEPTH {
+                let ev = block_on(transport.recv_h4());
+                assert_eq!(ev.as_slice()[1], 0x3E);
+                assert_eq!(
+                    u16::from_le_bytes([ev.as_slice()[5], ev.as_slice()[6]]),
+                    0x0050 + h as u16
+                );
+            }
+            let latched = block_on(transport.recv_h4());
+            assert_eq!(latched.as_slice(), &[0x04, 0x05, 0x04, 0x00, 0x53, 0x00, 0x13]);
+        });
     }
 }

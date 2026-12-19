@@ -17,7 +17,16 @@
 use embassy_futures::select::select;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Deque;
+#[cfg(not(all(test, not(target_arch = "arm"))))]
 use orange_hal::log_println;
+
+#[cfg(all(test, not(target_arch = "arm")))]
+macro_rules! log_println {
+    () => {};
+    ($($arg:tt)*) => {{
+        let _ = core::format_args!($($arg)*);
+    }};
+}
 
 use crate::gatt::{
     self, ATT_MAX_MTU, ATT_MIN_MTU, ATT_OP_HANDLE_VALUE_NTF, GattServer, HANDLE_RNLINK_NOTIFY_VAL,
@@ -59,6 +68,7 @@ pub const LE_SUBEVT_ENHANCED_CONNECTION_COMPLETE_V2: u8 = 0x29;
 // Standard HCI Status Codes
 pub const HCI_STATUS_SUCCESS: u8 = 0x00;
 pub const HCI_STATUS_UNKNOWN_COMMAND: u8 = 0x01;
+pub const HCI_STATUS_COMMAND_DISALLOWED: u8 = 0x0C;
 pub const HCI_STATUS_UNSUPPORTED_FEATURE: u8 = 0x11;
 
 /// Bluetooth SIG Company Identifier for Bestechnic (Shanghai) Co., Ltd.
@@ -79,6 +89,8 @@ pub const VIRTUAL_MAC_LE: [u8; 6] = [0x01, 0x52, 0x4E, 0x00, 0x00, 0x02];
 const CMD_TIMEOUT: Duration = Duration::from_millis(1_000);
 const ACL_CREDIT_TIMEOUT: Duration = Duration::from_millis(1_000);
 const DEFAULT_ACL_DATA_LEN: usize = 251;
+const RE_ADV_MAX_ATTEMPTS: u8 = 3;
+const RE_ADV_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Lifecycle state of the Bluetooth controller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +147,7 @@ pub struct BtController {
     conn_handle: Option<u16>,
     adv_capable: bool,
     identity_mac_display: [u8; 6],
+    hw_acl_data_len: usize,
     acl_data_len: usize,
     acl_max_pkts: u16,
     acl_in_flight: u16,
@@ -156,6 +169,7 @@ impl BtController {
             conn_handle: None,
             adv_capable: false,
             identity_mac_display: VIRTUAL_MAC_DISPLAY,
+            hw_acl_data_len: DEFAULT_ACL_DATA_LEN,
             acl_data_len: DEFAULT_ACL_DATA_LEN,
             acl_max_pkts: 8,
             acl_in_flight: 0,
@@ -344,14 +358,18 @@ impl BtController {
             let le_len = u16::from_le_bytes([p[1], p[2]]) as usize;
             let le_pkts = p[3] as u16;
             if le_len > 0 && le_pkts > 0 {
-                self.acl_data_len = le_len.clamp(27, MAX_H4_PACKET_SIZE - 5);
+                let clamped = le_len.clamp(27, MAX_H4_PACKET_SIZE - 5);
+                self.hw_acl_data_len = clamped;
+                self.acl_data_len = clamped;
                 self.acl_max_pkts = le_pkts;
                 return Ok(());
             }
         }
 
         if br_len > 0 && br_pkts > 0 {
-            self.acl_data_len = br_len.clamp(27, MAX_H4_PACKET_SIZE - 5);
+            let clamped = br_len.clamp(27, MAX_H4_PACKET_SIZE - 5);
+            self.hw_acl_data_len = clamped;
+            self.acl_data_len = clamped;
             self.acl_max_pkts = br_pkts;
         }
         Ok(())
@@ -549,16 +567,19 @@ impl BtController {
                 self.gatt.reset_connection();
                 self.link.reset_session();
                 self.acl_in_flight = 0;
+                self.acl_data_len = self.hw_acl_data_len;
                 let _ = self.transport.take_acl_completed();
                 self.conn_disconnect_seq = self.transport.disconnect_event_seq();
+                self.pending_events.clear();
                 log_println!("[BT] LE connected | handle=0x{:04X}", handle);
-                self.enqueue_or_pop_event(BleAppEvent::Connected { handle })
+                Some(BleAppEvent::Connected { handle })
             }
             BtEvent::Disconnected { handle, reason } => {
                 self.l2cap.reset();
                 self.gatt.reset_connection();
                 self.link.reset_session();
                 self.acl_in_flight = 0;
+                self.acl_data_len = self.hw_acl_data_len;
                 let _ = self.transport.take_acl_completed();
                 log_println!(
                     "[BT] LE disconnected | handle=0x{:04X} reason=0x{:02X}",
@@ -566,15 +587,10 @@ impl BtController {
                     reason
                 );
                 if self.adv_capable {
-                    // Re-run full advertising setup on disconnect so BES1700 silicon always resumes ADV.
-                    if let Ok(ok) = self.start_advertising(DEFAULT_DEVICE_NAME).await
-                        && ok
-                    {
-                        self.state = BtState::Advertising;
-                        log_println!("[BT] BLE re-advertising resumed");
-                    }
+                    self.resume_advertising_after_disconnect().await;
                 }
-                self.enqueue_or_pop_event(BleAppEvent::Disconnected { handle, reason })
+                self.pending_events.clear();
+                Some(BleAppEvent::Disconnected { handle, reason })
             }
             BtEvent::AclData(pkt) => self.handle_acl_packet(&pkt, diag).await,
             BtEvent::HciEvent(pkt) => {
@@ -629,13 +645,56 @@ impl BtController {
         self.handle_rx_packet(pkt, responder).await
     }
 
-    #[inline]
-    fn enqueue_or_pop_event(&mut self, new_ev: BleAppEvent) -> Option<BleAppEvent> {
-        if let Some(prev) = self.pending_events.pop_front() {
-            let _ = self.pending_events.push_back(new_ev);
-            Some(prev)
-        } else {
-            Some(new_ev)
+    async fn resume_advertising_after_disconnect(&mut self) {
+        // Re-run full advertising setup on disconnect so BES1700 silicon always resumes ADV,
+        // retrying transient 0x0C (Command Disallowed) / TxTimeout / Timeout up to 3 attempts.
+        for attempt in 1..=RE_ADV_MAX_ATTEMPTS {
+            match self.start_advertising(DEFAULT_DEVICE_NAME).await {
+                Ok(true) => {
+                    self.state = BtState::Advertising;
+                    if let Some(info) = self.info.as_mut() {
+                        info.ble_advertising = true;
+                    }
+                    if attempt > 1 {
+                        log_println!(
+                            "[BT] BLE re-advertising resumed (attempt {}/{})",
+                            attempt,
+                            RE_ADV_MAX_ATTEMPTS
+                        );
+                    } else {
+                        log_println!("[BT] BLE re-advertising resumed");
+                    }
+                    return;
+                }
+                Ok(false) => {
+                    if let Some(info) = self.info.as_mut() {
+                        info.ble_advertising = false;
+                    }
+                    log_println!(
+                        "[BT] BLE re-advertising unsupported by controller (attempt {}/{})",
+                        attempt,
+                        RE_ADV_MAX_ATTEMPTS
+                    );
+                    return;
+                }
+                Err(err) => {
+                    let retryable = is_transient_adv_error(err);
+                    log_println!(
+                        "[BT] BLE re-advertising failed (attempt {}/{}): {:?}",
+                        attempt,
+                        RE_ADV_MAX_ATTEMPTS,
+                        err
+                    );
+                    if !retryable || attempt == RE_ADV_MAX_ATTEMPTS {
+                        if let Some(info) = self.info.as_mut() {
+                            info.ble_advertising = false;
+                        }
+                        log_println!("[BT] BLE re-advertising aborted: {:?}", err);
+                        return;
+                    }
+                    Timer::after(RE_ADV_RETRY_DELAY).await;
+                }
+            }
         }
     }
 
@@ -714,6 +773,10 @@ impl BtController {
                         Some((out.ack_len, out.reply_len, out.event))
                     }
                     Ok(None) => None,
+                    Err(rnlink::RnLinkError::BufferTooSmall) => {
+                        log_println!("[BT] dropped oversized RNLink frame (>512B payload)");
+                        continue;
+                    }
                     Err(_) => continue,
                 }
             };
@@ -732,6 +795,9 @@ impl BtController {
             }
 
             if let Some(ev) = app_ev {
+                if self.pending_events.is_full() && ev.as_command().is_some() {
+                    let _ = self.pending_events.pop_front();
+                }
                 let _ = self.pending_events.push_back(ev);
             }
         }
@@ -963,6 +1029,12 @@ impl BtController {
         self.acl_data_len
     }
 
+    /// Controller hardware HCI ACL buffer size discovered during init (`LE_READ_BUFFER_SIZE`).
+    #[inline]
+    pub const fn hw_acl_data_len(&self) -> usize {
+        self.hw_acl_data_len
+    }
+
     /// Borrow the underlying [`BtTransport`].
     #[inline]
     pub const fn transport(&self) -> &BtTransport {
@@ -992,11 +1064,14 @@ impl BtController {
                         let handle = u16::from_le_bytes([bytes[5], bytes[6]]) & 0x0FFF;
                         self.conn_handle = Some(handle);
                         self.state = BtState::Connected;
+                        self.acl_data_len = self.hw_acl_data_len;
                         return BtEvent::Connected { handle };
                     } else if subevent == LE_SUBEVT_DATA_LENGTH_CHANGE && bytes.len() >= 10 {
                         let tx_octets = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
                         if tx_octets >= 27 {
-                            self.acl_data_len = tx_octets.min(MAX_H4_PACKET_SIZE - 5);
+                            self.acl_data_len = tx_octets
+                                .min(self.hw_acl_data_len)
+                                .min(MAX_H4_PACKET_SIZE - 5);
                         }
                     }
                 } else if evt_code == EVT_DISCONNECTION_COMPLETE && bytes.len() >= 7 {
@@ -1007,6 +1082,7 @@ impl BtController {
                         if self.conn_handle == Some(handle) {
                             self.conn_handle = None;
                             self.state = BtState::ControllerReady;
+                            self.acl_data_len = self.hw_acl_data_len;
                         }
                         return BtEvent::Disconnected { handle, reason };
                     }
@@ -1082,6 +1158,19 @@ const fn is_unsupported_le(status: u8) -> bool {
     status == HCI_STATUS_UNKNOWN_COMMAND || status == HCI_STATUS_UNSUPPORTED_FEATURE
 }
 
+#[inline]
+const fn is_transient_adv_error(err: BtError) -> bool {
+    matches!(
+        err,
+        BtError::TxTimeout
+            | BtError::Timeout
+            | BtError::HciStatus {
+                status: HCI_STATUS_COMMAND_DISALLOWED,
+                ..
+            }
+    )
+}
+
 fn extract_status(pkt: &H4Packet, opcode: u16) -> Result<u8, BtError> {
     if let Some(params) = pkt.command_complete_params(opcode) {
         return params.first().copied().ok_or(BtError::MalformedEvent);
@@ -1098,5 +1187,182 @@ fn expect_status(pkt: &H4Packet, opcode: u16) -> Result<(), BtError> {
         Ok(())
     } else {
         Err(BtError::HciStatus { opcode, status })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hci::with_test_lock;
+    use crate::link_service::DiagKind;
+    use embassy_futures::block_on;
+    use heapless::String;
+
+    struct DummyDiag;
+
+    impl DiagProvider for DummyDiag {
+        fn write_boot_status_json(&mut self, _out: &mut String<384>) {}
+        fn read_ram_log_chunk(&mut self, _from: u32, _buf: &mut [u8]) -> (usize, bool) {
+            (0, false)
+        }
+        fn write_telemetry_json(&mut self, _out: &mut String<384>) {}
+    }
+
+    fn make_conn_complete(handle: u16) -> H4Packet {
+        let h = handle.to_le_bytes();
+        H4Packet::from_slice(&[
+            H4PacketType::Event as u8,
+            EVT_LE_META,
+            0x13,
+            LE_SUBEVT_CONNECTION_COMPLETE,
+            HCI_STATUS_SUCCESS,
+            h[0],
+            h[1],
+            0x01,
+            0x00,
+            0x11,
+            0x22,
+            0x33,
+            0x44,
+            0x55,
+            0x66,
+            0x06,
+            0x00,
+            0x00,
+            0x00,
+            0xC8,
+            0x00,
+            0x00,
+        ])
+        .expect("valid conn complete")
+    }
+
+    fn make_data_length_change(handle: u16, tx_octets: u16) -> H4Packet {
+        let h = handle.to_le_bytes();
+        let tx = tx_octets.to_le_bytes();
+        H4Packet::from_slice(&[
+            H4PacketType::Event as u8,
+            EVT_LE_META,
+            0x0B,
+            LE_SUBEVT_DATA_LENGTH_CHANGE,
+            h[0],
+            h[1],
+            tx[0],
+            tx[1],
+            0x48,
+            0x08,
+            tx[0],
+            tx[1],
+            0x48,
+            0x08,
+        ])
+        .expect("valid data length change")
+    }
+
+    fn make_disconnect(handle: u16, reason: u8) -> H4Packet {
+        let h = handle.to_le_bytes();
+        H4Packet::from_slice(&[
+            H4PacketType::Event as u8,
+            EVT_DISCONNECTION_COMPLETE,
+            0x04,
+            HCI_STATUS_SUCCESS,
+            h[0],
+            h[1],
+            reason,
+        ])
+        .expect("valid disconnect")
+    }
+
+    #[test]
+    fn data_length_change_clamped_to_hw_buffer_and_reset_on_lifecycle() {
+        with_test_lock(|| {
+            let mut bt = BtController::new(BtTransport::new_for_test());
+            bt.hw_acl_data_len = 128;
+            bt.acl_data_len = 128;
+
+            let ev = bt.process_inbound(make_conn_complete(0x0040));
+            assert!(matches!(ev, BtEvent::Connected { handle: 0x0040 }));
+            assert_eq!(bt.acl_data_len(), 128);
+
+            // Peer proposes 251 octets, but hardware buffer is 128 -> must clamp to 128.
+            let _ = bt.process_inbound(make_data_length_change(0x0040, 251));
+            assert_eq!(bt.acl_data_len(), 128);
+
+            // Peer negotiates smaller 64 octets -> accepted.
+            let _ = bt.process_inbound(make_data_length_change(0x0040, 64));
+            assert_eq!(bt.acl_data_len(), 64);
+
+            // Disconnect resets acl_data_len back to hw_acl_data_len.
+            let disc = bt.process_inbound(make_disconnect(0x0040, 0x13));
+            assert!(matches!(
+                disc,
+                BtEvent::Disconnected {
+                    handle: 0x0040,
+                    reason: 0x13
+                }
+            ));
+            assert_eq!(bt.acl_data_len(), 128);
+
+            // Lower again and verify new connect also resets back to hw_acl_data_len.
+            let _ = bt.process_inbound(make_data_length_change(0x0040, 48));
+            assert_eq!(bt.acl_data_len(), 48);
+            let _ = bt.process_inbound(make_conn_complete(0x0041));
+            assert_eq!(bt.acl_data_len(), 128);
+        });
+    }
+
+    #[test]
+    fn lifecycle_events_clear_stale_pending_events() {
+        with_test_lock(|| {
+            let mut bt = BtController::new(BtTransport::new_for_test());
+            bt.adv_capable = false;
+            let mut diag = DummyDiag;
+
+            // Fill pending_events to full 4-element capacity before Connect.
+            for _ in 0..4 {
+                bt.pending_events
+                    .push_back(BleAppEvent::DiagRequest(DiagKind::LinkReport))
+                    .expect("push stale event");
+            }
+            assert!(bt.pending_events.is_full());
+
+            let ev = block_on(bt.handle_rx_packet(make_conn_complete(0x0040), &mut diag));
+            assert_eq!(ev, Some(BleAppEvent::Connected { handle: 0x0040 }));
+            assert_eq!(bt.pop_pending_event(), None);
+
+            // Fill pending_events to full 4-element capacity before Disconnect.
+            for _ in 0..4 {
+                bt.pending_events
+                    .push_back(BleAppEvent::DiagRequest(DiagKind::LiveTelemetry))
+                    .expect("push stale event");
+            }
+            assert!(bt.pending_events.is_full());
+
+            let ev = block_on(bt.handle_rx_packet(make_disconnect(0x0040, 0x08), &mut diag));
+            assert_eq!(
+                ev,
+                Some(BleAppEvent::Disconnected {
+                    handle: 0x0040,
+                    reason: 0x08
+                })
+            );
+            assert_eq!(bt.pop_pending_event(), None);
+        });
+    }
+
+    #[test]
+    fn transient_adv_error_classification() {
+        assert!(is_transient_adv_error(BtError::TxTimeout));
+        assert!(is_transient_adv_error(BtError::Timeout));
+        assert!(is_transient_adv_error(BtError::HciStatus {
+            opcode: HCI_LE_SET_ADVERTISING_ENABLE,
+            status: HCI_STATUS_COMMAND_DISALLOWED,
+        }));
+        assert!(!is_transient_adv_error(BtError::InvalidPacket));
+        assert!(!is_transient_adv_error(BtError::MalformedEvent));
+        assert!(!is_transient_adv_error(BtError::HciStatus {
+            opcode: HCI_LE_SET_ADVERTISING_ENABLE,
+            status: 0x12,
+        }));
     }
 }

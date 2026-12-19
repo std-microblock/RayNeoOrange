@@ -570,6 +570,9 @@ impl<const N: usize> FrameDecoder<N> {
         match decode_frame(&self.buf[..self.len]) {
             Ok((frame, consumed)) => {
                 if frame.payload.len() > payload_out.len() {
+                    // Consume the full oversized frame so streaming callers do not spin
+                    // forever on the same bytes and can decode the next valid frame.
+                    self.consume(consumed);
                     return Err(RnLinkError::BufferTooSmall);
                 }
                 let payload_len = frame.payload.len();
@@ -584,7 +587,16 @@ impl<const N: usize> FrameDecoder<N> {
                 self.consume(consumed);
                 Ok(Some(out_frame))
             }
-            Err(RnLinkError::Incomplete { .. }) => Ok(None),
+            Err(RnLinkError::Incomplete { needed }) => {
+                if self.len.saturating_add(needed) > N {
+                    // Frame header declares more bytes than this decoder can ever buffer;
+                    // advance one byte so streaming callers resynchronize cleanly.
+                    self.consume(1);
+                    Err(RnLinkError::InvalidLength)
+                } else {
+                    Ok(None)
+                }
+            }
             Err(e) => {
                 // Discard one byte to allow resynchronization on subsequent reads
                 self.consume(1);
@@ -606,5 +618,89 @@ impl<const N: usize> FrameDecoder<N> {
 impl<const N: usize> Default for FrameDecoder<N> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_decoder_recovers_after_oversized_frame() {
+        let mut decoder: FrameDecoder<1024> = FrameDecoder::new();
+
+        // Encode a valid RNLink frame whose payload (520 B) exceeds the 512 B decode buffer.
+        let oversized_payload = [0xA5u8; 520];
+        let mut oversized_wire = [0u8; 540];
+        let oversized_len =
+            encode_data_frame(1, Business::Telemetry, false, &oversized_payload, &mut oversized_wire)
+                .expect("encode oversized frame");
+        assert_eq!(oversized_len, 520 + FRAME_OVERHEAD);
+
+        // Encode a normal follow-up frame immediately after the oversized frame.
+        let next_payload = b"hello-next";
+        let mut next_wire = [0u8; 64];
+        let next_len =
+            encode_data_frame(42, Business::Telemetry, true, next_payload, &mut next_wire)
+                .expect("encode follow-up frame");
+
+        decoder
+            .push(&oversized_wire[..oversized_len])
+            .expect("push oversized frame");
+        decoder
+            .push(&next_wire[..next_len])
+            .expect("push follow-up frame");
+
+        let mut payload_buf = [0u8; 512];
+        let err = decoder.next_frame(&mut payload_buf);
+        assert_eq!(err, Err(RnLinkError::BufferTooSmall));
+        // Complete oversized frame must have been consumed, leaving only the follow-up frame.
+        assert_eq!(decoder.buffered_len(), next_len);
+
+        let frame = decoder
+            .next_frame(&mut payload_buf)
+            .expect("decode follow-up frame")
+            .expect("follow-up frame present");
+        assert!(!frame.is_ack);
+        assert_eq!(frame.sequence, 42);
+        assert!(frame.ack_required());
+        assert_eq!(frame.business, Business::Telemetry);
+        assert_eq!(frame.payload, next_payload);
+        assert_eq!(decoder.buffered_len(), 0);
+        assert_eq!(decoder.next_frame(&mut payload_buf), Ok(None));
+    }
+
+    #[test]
+    fn frame_decoder_resyncs_after_impossible_header_length() {
+        let mut decoder: FrameDecoder<1024> = FrameDecoder::new();
+
+        // Corrupt header claiming body_len = 2000 (total 2006 > decoder capacity 1024),
+        // followed immediately by a valid frame.
+        let corrupt_hdr = [0xAA, 0x55, 0x07, 0xD0];
+        let next_payload = b"resync-ok";
+        let mut next_wire = [0u8; 64];
+        let next_len =
+            encode_data_frame(7, Business::System, false, next_payload, &mut next_wire)
+                .expect("encode valid frame");
+
+        decoder.push(&corrupt_hdr).expect("push corrupt header");
+        decoder.push(&next_wire[..next_len]).expect("push valid frame");
+
+        let mut payload_buf = [0u8; 512];
+        let mut decoded_seq = None;
+        for _ in 0..8 {
+            match decoder.next_frame(&mut payload_buf) {
+                Ok(Some(frame)) => {
+                    assert_eq!(frame.business, Business::System);
+                    assert_eq!(frame.payload, next_payload);
+                    decoded_seq = Some(frame.sequence);
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        assert_eq!(decoded_seq, Some(7));
+        assert_eq!(decoder.buffered_len(), 0);
     }
 }
