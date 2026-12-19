@@ -452,6 +452,36 @@ impl<M: FlashMode> NandFlash<M> {
         })
     }
 
+    /// Read a contiguous slice of bytes (`col..col + out.len()`) from `page_idx` (`0..65536`)
+    /// using `0x13` (Page Read to Cache) followed by `0x03` (Read From Cache) at column `col`.
+    ///
+    /// Avoids clocking unused trailing bytes out of the SPI NAND RX FIFO during small metadata
+    /// or CTZ skip-pointer reads, and avoids an intermediate 2 KiB stack copy when reading
+    /// directly into caller buffers (e.g. PSRAM font streaming).
+    pub fn read_page_slice(
+        &self,
+        page_idx: u32,
+        col: u16,
+        out: &mut [u8],
+    ) -> Result<(), StorageError> {
+        if page_idx >= TOTAL_PAGES {
+            return Err(StorageError::OutOfBounds);
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        let end = (col as usize)
+            .checked_add(out.len())
+            .ok_or(StorageError::OutOfBounds)?;
+        if end > RAW_PAGE_SIZE {
+            return Err(StorageError::OutOfBounds);
+        }
+        critical_section::with(|_| {
+            load_page_to_cache_inner(page_idx)?;
+            read_from_cache_inner(col, out)
+        })
+    }
+
     /// Read the 128-byte spare (OOB) region of `page_idx` using `0x13` + `0x03` at column 2048.
     pub fn read_spare(
         &self,

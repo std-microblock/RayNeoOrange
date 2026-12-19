@@ -15,6 +15,8 @@
 //! - Inline files (`LFS_TYPE_INLINESTRUCT`) and arbitrary multi-block CTZ skip-list files
 //!   (`LFS_TYPE_CTZSTRUCT`) with `O(log N)` random-access block lookup
 
+use core::cell::RefCell;
+
 use crate::bbt::{BbtPartition, NandBbt};
 use crate::guard::{FlashMode, ReadOnly, StorageError};
 use crate::nand::{BLOCK_SIZE_BYTES, NandFlash, PAGE_SIZE, PAGES_PER_BLOCK};
@@ -99,7 +101,6 @@ impl<M: FlashMode> NandBlockReader for NandPartitionReader<'_, M> {
         }
 
         let base_page = phys_block * PAGES_PER_BLOCK;
-        let mut page_buf = [0u8; PAGE_SIZE];
         let mut cur_off = off;
         let mut dst_pos = 0usize;
 
@@ -107,9 +108,11 @@ impl<M: FlashMode> NandBlockReader for NandPartitionReader<'_, M> {
             let page_in_block = (cur_off / PAGE_SIZE) as u32;
             let in_page_off = cur_off % PAGE_SIZE;
             let take = (PAGE_SIZE - in_page_off).min(buf.len() - dst_pos);
-            self.nand.read_page(base_page + page_in_block, &mut page_buf)?;
-            buf[dst_pos..dst_pos + take]
-                .copy_from_slice(&page_buf[in_page_off..in_page_off + take]);
+            self.nand.read_page_slice(
+                base_page + page_in_block,
+                in_page_off as u16,
+                &mut buf[dst_pos..dst_pos + take],
+            )?;
             cur_off += take;
             dst_pos += take;
         }
@@ -148,6 +151,17 @@ const LFS_BLOCK_NULL: u32 = 0xFFFF_FFFF;
 
 const CURSOR_CACHE_SIZE: usize = 2048;
 const MAX_LIST_SLOTS: usize = 128;
+
+/// Number of CTZ logical-to-physical block entries cached per active file (`192 × 4 B = 768 B`).
+///
+/// Covers `192 × 128 KiB = 24 MiB`, exceeding the entire 160-block (`20 MiB`) `nand_font`
+/// partition so random-access TTF reads (`cmap`, `loca`, `hmtx`, `glyf`) hit O(1) cache
+/// without re-walking the CTZ skip-list from `head`.
+const CTZ_CACHE_SLOTS: usize = 192;
+
+/// Maximum CTZ skip-list pointers read in a single burst from block offset 0 (`28 × 4 = 112 B`).
+/// Covers files up to `2^27` blocks (`> 16 TiB` at 128 KiB/block).
+const MAX_CTZ_BURST_PTRS: usize = 28;
 
 /// LittleFS CRC-32 nibble table (poly `0xEDB8_8320`, matching `lfs_util.c::lfs_crc`).
 const LFS_CRC_RTABLE: [u32; 16] = [
@@ -436,6 +450,403 @@ impl LfsFile {
     }
 }
 
+/// Per-volume CTZ skip-list block-index cache for the active file.
+///
+/// Lazily populated from burst skip-pointer reads during [`LfsVolume::ctz_find`] and during
+/// [`LfsFileStreamer`] sequential streaming, eliminating redundant `O(log N)` CTZ re-walks on
+/// both sequential and random-access font reads.
+#[derive(Debug)]
+struct CtzBlockCache {
+    head: u32,
+    head_idx: u32,
+    last_idx: u32,
+    last_blk: u32,
+    blocks: [u32; CTZ_CACHE_SLOTS],
+}
+
+impl CtzBlockCache {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            head: LFS_BLOCK_NULL,
+            head_idx: 0,
+            last_idx: LFS_BLOCK_NULL,
+            last_blk: LFS_BLOCK_NULL,
+            blocks: [LFS_BLOCK_NULL; CTZ_CACHE_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn bind(&mut self, head: u32, head_idx: u32) {
+        if self.head != head || self.head_idx != head_idx {
+            self.head = head;
+            self.head_idx = head_idx;
+            self.last_idx = head_idx;
+            self.last_blk = head;
+            self.blocks.fill(LFS_BLOCK_NULL);
+            if (head_idx as usize) < CTZ_CACHE_SLOTS {
+                self.blocks[head_idx as usize] = head;
+            }
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, idx: u32, blk: u32) {
+        self.last_idx = idx;
+        self.last_blk = blk;
+        if (idx as usize) < CTZ_CACHE_SLOTS {
+            self.blocks[idx as usize] = blk;
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: u32) -> Option<u32> {
+        if idx == self.last_idx && self.last_blk != LFS_BLOCK_NULL {
+            return Some(self.last_blk);
+        }
+        if (idx as usize) < CTZ_CACHE_SLOTS {
+            let b = self.blocks[idx as usize];
+            if b != LFS_BLOCK_NULL {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    /// Return the closest cached `(block_idx, phys_block)` strictly above `target_idx`.
+    fn nearest_above(&self, target_idx: u32, head: u32, head_idx: u32) -> (u32, u32) {
+        let mut best_idx = head_idx;
+        let mut best_blk = head;
+
+        if self.last_idx != LFS_BLOCK_NULL
+            && self.last_blk != LFS_BLOCK_NULL
+            && self.last_idx > target_idx
+            && self.last_idx < best_idx
+        {
+            best_idx = self.last_idx;
+            best_blk = self.last_blk;
+        }
+
+        let start = (target_idx as usize).saturating_add(1);
+        let limit = ((head_idx as usize).min(CTZ_CACHE_SLOTS - 1)).min(best_idx as usize);
+        if start <= limit {
+            for i in start..=limit {
+                let b = self.blocks[i];
+                if b != LFS_BLOCK_NULL {
+                    return (i as u32, b);
+                }
+            }
+        }
+
+        (best_idx, best_blk)
+    }
+}
+
+/// Single-pass zero-rewalk streamer for copying an [`LfsFile`] into a contiguous destination slice.
+///
+/// For CTZ skip-list files, walks backward from the last block down to block `0` while reading
+/// each block's pages sequentially once: Page 0 of block `i` yields both its `ptr[0]` back-link
+/// to block `i - 1` (plus all skip pointers cached into [`LfsVolume`]) and the first chunk of
+/// payload, while Pages `1..` stream directly into `dst` on aligned 2 KiB page boundaries.
+///
+/// Achieves the theoretical minimum SPI NAND page reads (zero redundant CTZ walks, zero unaligned
+/// page double-reads) and supports chunked stepping so `async` firmware tasks can feed the
+/// hardware watchdog and cooperatively yield between chunks.
+#[derive(Debug, Clone, Copy)]
+pub struct LfsFileStreamer {
+    mode: StreamerMode,
+    bytes_done: usize,
+    total: usize,
+    done: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StreamerMode {
+    Empty,
+    Inline {
+        block: u32,
+        data_off: usize,
+        pos: usize,
+    },
+    Ctz {
+        head: u32,
+        head_idx: u32,
+        cur_blk: u32,
+        cur_idx: u32,
+        next_blk: u32,
+        blk_logical_start: usize,
+        blk_hdr_len: usize,
+        raw_pos: usize,
+        raw_end: usize,
+    },
+}
+
+impl LfsFileStreamer {
+    /// Total number of bytes that will be copied into `dst` upon completion.
+    #[inline]
+    pub const fn total_bytes(&self) -> usize {
+        self.total
+    }
+
+    /// Number of bytes copied into `dst` so far.
+    #[inline]
+    pub const fn bytes_read(&self) -> usize {
+        self.bytes_done
+    }
+
+    /// Returns `true` when all [`Self::total_bytes`] bytes have been copied into `dst`.
+    #[inline]
+    pub const fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Read the next page-aligned chunk (up to `max_bytes`, at least one page/block) into `dst`.
+    ///
+    /// Returns the number of payload bytes written during this step (`0` when [`Self::is_done`]).
+    /// `dst.len()` must be at least [`Self::total_bytes`].
+    pub fn read_next_chunk<R: NandBlockReader>(
+        &mut self,
+        vol: &LfsVolume<R>,
+        dst: &mut [u8],
+        max_bytes: usize,
+    ) -> Result<usize, StorageError> {
+        if self.done {
+            return Ok(0);
+        }
+        if dst.len() < self.total {
+            return Err(StorageError::OutOfBounds);
+        }
+        let budget = max_bytes.max(1);
+
+        match &mut self.mode {
+            StreamerMode::Empty => {
+                self.done = true;
+                Ok(0)
+            }
+            StreamerMode::Inline {
+                block,
+                data_off,
+                pos,
+            } => {
+                let rem = self.total - *pos;
+                let take = rem.min(budget);
+                let start = data_off
+                    .checked_add(*pos)
+                    .ok_or(StorageError::OutOfBounds)?;
+                vol.reader
+                    .read(*block, start, &mut dst[*pos..*pos + take])?;
+                *pos += take;
+                self.bytes_done += take;
+                if *pos >= self.total {
+                    self.done = true;
+                }
+                Ok(take)
+            }
+            StreamerMode::Ctz {
+                head,
+                head_idx,
+                cur_blk,
+                cur_idx,
+                next_blk,
+                blk_logical_start,
+                blk_hdr_len,
+                raw_pos,
+                raw_end,
+            } => {
+                let mut step_bytes = 0usize;
+
+                // For non-zero CTZ blocks, Page 0 contains both the skip-list pointers
+                // (`0..blk_hdr_len`) and the first slice of payload (`blk_hdr_len..first_chunk`).
+                // Reading Page 0 once extracts `ptr[0]` (previous block) with ZERO extra NAND reads!
+                if *raw_pos == 0 && *cur_idx > 0 {
+                    let first_chunk = PAGE_SIZE.min(*raw_end);
+                    if first_chunk < *blk_hdr_len || *blk_hdr_len < 4 {
+                        return Err(StorageError::InvalidFormat);
+                    }
+                    let mut page_buf = [0u8; PAGE_SIZE];
+                    vol.reader.read(*cur_blk, 0, &mut page_buf[..first_chunk])?;
+
+                    let prev_blk =
+                        u32::from_le_bytes([page_buf[0], page_buf[1], page_buf[2], page_buf[3]]);
+                    if prev_blk >= vol.block_count {
+                        return Err(StorageError::InvalidFormat);
+                    }
+                    *next_blk = prev_blk;
+
+                    // Opportunistically cache this block and every skip pointer in Page 0.
+                    {
+                        let mut cache = vol.ctz_cache.borrow_mut();
+                        cache.bind(*head, *head_idx);
+                        cache.record(*cur_idx, *cur_blk);
+                        let num_ptrs = (*blk_hdr_len / 4).min(MAX_CTZ_BURST_PTRS);
+                        for k in 0..num_ptrs {
+                            let step = 1u32 << k;
+                            if *cur_idx < step {
+                                break;
+                            }
+                            let p = u32::from_le_bytes([
+                                page_buf[k * 4],
+                                page_buf[k * 4 + 1],
+                                page_buf[k * 4 + 2],
+                                page_buf[k * 4 + 3],
+                            ]);
+                            if p < vol.block_count {
+                                cache.record(*cur_idx - step, p);
+                            }
+                        }
+                    }
+
+                    let data_len = first_chunk - *blk_hdr_len;
+                    dst[*blk_logical_start..*blk_logical_start + data_len]
+                        .copy_from_slice(&page_buf[*blk_hdr_len..first_chunk]);
+                    *raw_pos = first_chunk;
+                    self.bytes_done += data_len;
+                    step_bytes += data_len;
+                }
+
+                // Stream subsequent pages (and all pages of block 0) directly into `dst`
+                // on exact `PAGE_SIZE` boundaries (zero intermediate copy, zero double-reads).
+                while *raw_pos < *raw_end && step_bytes < budget {
+                    let rem_budget = budget - step_bytes;
+                    if step_bytes > 0 && rem_budget < PAGE_SIZE {
+                        break;
+                    }
+                    let aligned_budget = if rem_budget >= PAGE_SIZE {
+                        (rem_budget / PAGE_SIZE) * PAGE_SIZE
+                    } else {
+                        PAGE_SIZE
+                    };
+                    let take = (*raw_end - *raw_pos).min(aligned_budget);
+                    let dst_off = *blk_logical_start + (*raw_pos - *blk_hdr_len);
+                    vol.reader
+                        .read(*cur_blk, *raw_pos, &mut dst[dst_off..dst_off + take])?;
+                    *raw_pos += take;
+                    self.bytes_done += take;
+                    step_bytes += take;
+                }
+
+                // Transition to the preceding block once all bytes of the current block are read.
+                if *raw_pos >= *raw_end {
+                    if *cur_idx == 0 {
+                        {
+                            let mut cache = vol.ctz_cache.borrow_mut();
+                            cache.bind(*head, *head_idx);
+                            cache.record(0, *cur_blk);
+                        }
+                        if *blk_logical_start != 0 || self.bytes_done != self.total {
+                            return Err(StorageError::InvalidFormat);
+                        }
+                        self.done = true;
+                    } else {
+                        let prev = *next_blk;
+                        if prev >= vol.block_count {
+                            return Err(StorageError::InvalidFormat);
+                        }
+                        *cur_idx -= 1;
+                        *cur_blk = prev;
+                        *next_blk = LFS_BLOCK_NULL;
+                        *blk_hdr_len = ctz_header_len(*cur_idx);
+                        if *blk_hdr_len >= vol.block_size || *blk_hdr_len > PAGE_SIZE {
+                            return Err(StorageError::InvalidFormat);
+                        }
+                        *raw_end = vol.block_size;
+                        let payload_len = *raw_end - *blk_hdr_len;
+                        *blk_logical_start = blk_logical_start
+                            .checked_sub(payload_len)
+                            .ok_or(StorageError::InvalidFormat)?;
+                        *raw_pos = 0;
+                    }
+                }
+
+                Ok(step_bytes)
+            }
+        }
+    }
+}
+
+/// Forward sequential cursor over an [`LfsFile`] with active CTZ block caching.
+///
+/// Useful when streaming a file forward in small chunks without allocating a full-file buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct LfsSeqCursor {
+    file: LfsFile,
+    pos: u32,
+    head_idx: u32,
+    cached_idx: u32,
+    cached_blk: u32,
+    has_cached: bool,
+}
+
+impl LfsSeqCursor {
+    /// Current logical byte position inside the file.
+    #[inline]
+    pub const fn pos(&self) -> u32 {
+        self.pos
+    }
+
+    /// Number of unread bytes remaining until EOF.
+    #[inline]
+    pub const fn remaining(&self) -> u32 {
+        self.file.size.saturating_sub(self.pos)
+    }
+
+    /// Move the cursor to logical byte offset `offset` (clamped to `file.size`).
+    #[inline]
+    pub fn seek(&mut self, offset: u32) {
+        self.pos = offset.min(self.file.size);
+    }
+
+    /// Read the next `out.len()` bytes sequentially from the current cursor position.
+    pub fn read_next<R: NandBlockReader>(
+        &mut self,
+        vol: &LfsVolume<R>,
+        out: &mut [u8],
+    ) -> Result<usize, StorageError> {
+        if self.pos >= self.file.size || out.is_empty() {
+            return Ok(0);
+        }
+        let to_read = out.len().min((self.file.size - self.pos) as usize);
+
+        match self.file.storage {
+            LfsFileStorage::Inline { block, data_off } => {
+                let start = (data_off as usize)
+                    .checked_add(self.pos as usize)
+                    .ok_or(StorageError::OutOfBounds)?;
+                vol.reader.read(block, start, &mut out[..to_read])?;
+                self.pos += to_read as u32;
+                Ok(to_read)
+            }
+            LfsFileStorage::Ctz { head } => {
+                let mut written = 0usize;
+                while written < to_read {
+                    let (target_idx, raw_off) = ctz_index(vol.block_size, self.pos);
+                    if raw_off >= vol.block_size {
+                        return Err(StorageError::InvalidFormat);
+                    }
+                    let blk = if self.has_cached && self.cached_idx == target_idx {
+                        self.cached_blk
+                    } else {
+                        let b = vol.ctz_find(head, self.head_idx, target_idx)?;
+                        self.cached_idx = target_idx;
+                        self.cached_blk = b;
+                        self.has_cached = true;
+                        b
+                    };
+                    let take = (vol.block_size - raw_off).min(to_read - written);
+                    vol.reader
+                        .read(blk, raw_off, &mut out[written..written + take])?;
+                    written += take;
+                    self.pos = self
+                        .pos
+                        .checked_add(take as u32)
+                        .ok_or(StorageError::OutOfBounds)?;
+                }
+                Ok(written)
+            }
+        }
+    }
+}
+
 /// Pure-Rust `no_std` Read-Only LittleFS v2 volume.
 #[derive(Debug)]
 pub struct LfsVolume<R: NandBlockReader> {
@@ -448,6 +859,7 @@ pub struct LfsVolume<R: NandBlockReader> {
     attr_max: u32,
     root_rev: u32,
     root_active_block: u32,
+    ctz_cache: RefCell<CtzBlockCache>,
 }
 
 impl<R: NandBlockReader> LfsVolume<R> {
@@ -529,6 +941,7 @@ impl<R: NandBlockReader> LfsVolume<R> {
             attr_max,
             root_rev: root.rev,
             root_active_block: root.block,
+            ctz_cache: RefCell::new(CtzBlockCache::empty()),
         })
     }
 
@@ -650,10 +1063,139 @@ impl<R: NandBlockReader> LfsVolume<R> {
         Err(StorageError::NotFound)
     }
 
+    /// Create a single-pass zero-rewalk [`LfsFileStreamer`] to read up to `max_len` bytes of
+    /// `file` into a contiguous destination slice.
+    ///
+    /// For full-file reads (`max_len >= file.size`), walks backward from the CTZ head block
+    /// reading each NAND page once (zero redundant CTZ pointer traversals and zero unaligned
+    /// page double-reads).
+    pub fn stream_file(
+        &self,
+        file: &LfsFile,
+        max_len: usize,
+    ) -> Result<LfsFileStreamer, StorageError> {
+        let total = (file.size as usize).min(max_len);
+        if total == 0 {
+            return Ok(LfsFileStreamer {
+                mode: StreamerMode::Empty,
+                bytes_done: 0,
+                total: 0,
+                done: true,
+            });
+        }
+
+        match file.storage {
+            LfsFileStorage::Inline { block, data_off } => Ok(LfsFileStreamer {
+                mode: StreamerMode::Inline {
+                    block,
+                    data_off: data_off as usize,
+                    pos: 0,
+                },
+                bytes_done: 0,
+                total,
+                done: false,
+            }),
+            LfsFileStorage::Ctz { head } => {
+                if head >= self.block_count {
+                    return Err(StorageError::InvalidFormat);
+                }
+                let (head_idx, _) = ctz_index(self.block_size, file.size - 1);
+                let (start_idx, last_raw_off) = ctz_index(self.block_size, (total as u32) - 1);
+                let start_blk = if start_idx == head_idx {
+                    let mut cache = self.ctz_cache.borrow_mut();
+                    cache.bind(head, head_idx);
+                    head
+                } else {
+                    self.ctz_find(head, head_idx, start_idx)?
+                };
+                let blk_hdr_len = ctz_header_len(start_idx);
+                let raw_end = last_raw_off + 1;
+                if raw_end > self.block_size || blk_hdr_len >= raw_end || blk_hdr_len > PAGE_SIZE {
+                    return Err(StorageError::InvalidFormat);
+                }
+                let payload_len = raw_end - blk_hdr_len;
+                let blk_logical_start = total
+                    .checked_sub(payload_len)
+                    .ok_or(StorageError::InvalidFormat)?;
+                if start_idx == 0 && blk_logical_start != 0 {
+                    return Err(StorageError::InvalidFormat);
+                }
+
+                Ok(LfsFileStreamer {
+                    mode: StreamerMode::Ctz {
+                        head,
+                        head_idx,
+                        cur_blk: start_blk,
+                        cur_idx: start_idx,
+                        next_blk: LFS_BLOCK_NULL,
+                        blk_logical_start,
+                        blk_hdr_len,
+                        raw_pos: 0,
+                        raw_end,
+                    },
+                    bytes_done: 0,
+                    total,
+                    done: false,
+                })
+            }
+        }
+    }
+
+    /// Stream an entire file (or up to `out.len()` bytes) into `out` in single-pass NAND page
+    /// order, invoking `on_progress(bytes_read, total_bytes)` after each chunk/block so firmware
+    /// callers can feed the hardware watchdog on large multi-megabyte files.
+    pub fn read_all_streaming(
+        &self,
+        file: &LfsFile,
+        out: &mut [u8],
+        mut on_progress: impl FnMut(usize, usize),
+    ) -> Result<usize, StorageError> {
+        let mut streamer = self.stream_file(file, out.len())?;
+        let total = streamer.total_bytes();
+        if total == 0 {
+            return Ok(0);
+        }
+        let step_chunk = self.block_size.clamp(PAGE_SIZE, 64 * 1024);
+        while !streamer.is_done() {
+            let n = streamer.read_next_chunk(self, &mut out[..total], step_chunk)?;
+            if n == 0 {
+                break;
+            }
+            on_progress(streamer.bytes_read(), total);
+        }
+        Ok(streamer.bytes_read())
+    }
+
+    /// Convenience wrapper around [`Self::read_all_streaming`] with a no-op progress callback.
+    #[inline]
+    pub fn read_all(&self, file: &LfsFile, out: &mut [u8]) -> Result<usize, StorageError> {
+        self.read_all_streaming(file, out, |_, _| {})
+    }
+
+    /// Create a forward sequential [`LfsSeqCursor`] positioned at byte `0` of `file`.
+    #[inline]
+    pub fn seq_cursor(&self, file: LfsFile) -> LfsSeqCursor {
+        let head_idx = if file.size > 0 && !file.is_inline() {
+            ctz_index(self.block_size, file.size - 1).0
+        } else {
+            0
+        };
+        LfsSeqCursor {
+            file,
+            pos: 0,
+            head_idx,
+            cached_idx: 0,
+            cached_blk: LFS_BLOCK_NULL,
+            has_cached: false,
+        }
+    }
+
     /// Read bytes from `file` starting at byte `offset` into `out`.
     ///
     /// Returns the number of bytes actually read (`0` if `offset >= file.size` or `out` is empty).
-    /// Supports arbitrary random-access offsets and cross-block reads across CTZ skip-list chains.
+    /// Supports arbitrary random-access offsets and cross-block reads across CTZ skip-list chains
+    /// using the volume's internal CTZ block-index cache. Full-file reads from offset `0`
+    /// automatically use single-pass zero-rewalk streaming.
     pub fn read_at(
         &self,
         file: &LfsFile,
@@ -675,6 +1217,11 @@ impl<R: NandBlockReader> LfsVolume<R> {
                 Ok(to_read)
             }
             LfsFileStorage::Ctz { head } => {
+                // Full-file read from offset 0: take the zero-CTZ-overhead single-pass path.
+                if offset == 0 && to_read == file.size as usize {
+                    return self.read_all_streaming(file, &mut out[..to_read], |_, _| {});
+                }
+
                 let (head_idx, _) = ctz_index(self.block_size, file.size - 1);
                 let mut pos = offset;
                 let mut written = 0usize;
@@ -998,8 +1545,10 @@ impl<R: NandBlockReader> LfsVolume<R> {
         Err(StorageError::InvalidFormat)
     }
 
-    /// Traverse the CTZ skip-list backward from `(head_block, head_idx)` down to `target_idx`
-    /// in `O(log N)` pointer reads.
+    /// Traverse the CTZ skip-list backward from the nearest cached ancestor down to `target_idx`.
+    ///
+    /// Reads all skip-list pointers at the head of each visited block in a single burst to
+    /// populate [`Self::ctz_cache`] with logarithmic landmarks across the entire file.
     fn ctz_find(
         &self,
         head_block: u32,
@@ -1009,8 +1558,17 @@ impl<R: NandBlockReader> LfsVolume<R> {
         if target_idx > head_idx || head_block >= self.block_count {
             return Err(StorageError::InvalidFormat);
         }
-        let mut cur_blk = head_block;
-        let mut cur_idx = head_idx;
+
+        let (mut cur_idx, mut cur_blk) = {
+            let mut cache = self.ctz_cache.borrow_mut();
+            cache.bind(head_block, head_idx);
+            if let Some(hit) = cache.get(target_idx) {
+                return Ok(hit);
+            }
+            cache.nearest_above(target_idx, head_block, head_idx)
+        };
+
+        let mut ptr_buf = [0u8; MAX_CTZ_BURST_PTRS * 4];
 
         while cur_idx > target_idx {
             let diff = cur_idx - target_idx;
@@ -1022,15 +1580,54 @@ impl<R: NandBlockReader> LfsVolume<R> {
             if ptr_off + 4 > self.block_size {
                 return Err(StorageError::InvalidFormat);
             }
-            let mut ptr_bytes = [0u8; 4];
-            self.reader.read(cur_blk, ptr_off, &mut ptr_bytes)?;
-            let next_blk = u32::from_le_bytes(ptr_bytes);
+
+            let burst = ((max_skip as usize) + 1)
+                .min(MAX_CTZ_BURST_PTRS)
+                .min(self.block_size / 4);
+
+            let next_blk = if (skip as usize) < burst {
+                let burst_bytes = burst * 4;
+                self.reader.read(cur_blk, 0, &mut ptr_buf[..burst_bytes])?;
+                let mut cache = self.ctz_cache.borrow_mut();
+                cache.bind(head_block, head_idx);
+                for k in 0..burst {
+                    let step = 1u32 << k;
+                    if cur_idx < step {
+                        break;
+                    }
+                    let p = u32::from_le_bytes([
+                        ptr_buf[k * 4],
+                        ptr_buf[k * 4 + 1],
+                        ptr_buf[k * 4 + 2],
+                        ptr_buf[k * 4 + 3],
+                    ]);
+                    if p < self.block_count {
+                        cache.record(cur_idx - step, p);
+                    }
+                }
+                let s = (skip as usize) * 4;
+                u32::from_le_bytes([
+                    ptr_buf[s],
+                    ptr_buf[s + 1],
+                    ptr_buf[s + 2],
+                    ptr_buf[s + 3],
+                ])
+            } else {
+                let mut ptr_bytes = [0u8; 4];
+                self.reader.read(cur_blk, ptr_off, &mut ptr_bytes)?;
+                u32::from_le_bytes(ptr_bytes)
+            };
+
             if next_blk >= self.block_count {
                 return Err(StorageError::InvalidFormat);
             }
             cur_blk = next_blk;
             cur_idx -= 1u32 << skip;
         }
+
+        let mut cache = self.ctz_cache.borrow_mut();
+        cache.bind(head_block, head_idx);
+        cache.record(target_idx, cur_blk);
         Ok(cur_blk)
     }
 }
@@ -1069,6 +1666,19 @@ fn decode_struct_tag<R: NandBlockReader>(
             Ok(Some(RawStruct::Dir { pair: [p0, p1] }))
         }
         _ => Ok(None),
+    }
+}
+
+/// Byte length of the LittleFS v2 CTZ skip-list pointer header at the beginning of block `block_idx`.
+///
+/// Block `0` has no skip-list pointers (`0`); block `i > 0` stores `ctz(i) + 1` little-endian `u32`
+/// block pointers (`4 * (ctz(i) + 1)` bytes).
+#[inline]
+pub const fn ctz_header_len(block_idx: u32) -> usize {
+    if block_idx == 0 {
+        0
+    } else {
+        ((block_idx.trailing_zeros() as usize) + 1) * 4
     }
 }
 
@@ -1536,5 +2146,316 @@ out.write_bytes(fs.context.buffer)
         let n = vol.read_at(&f, 0, &mut out).unwrap();
         assert_eq!(n, orig_sh.len());
         assert_eq!(out, orig_sh);
+    }
+
+    /// Block reader that counts simulated 2 KiB SPI NAND page reads and total bytes transferred.
+    struct CountingNandReader {
+        data: Vec<u8>,
+        block_size: usize,
+        block_count: u32,
+        read_calls: std::sync::atomic::AtomicUsize,
+        page_reads: std::sync::atomic::AtomicUsize,
+        bytes_read: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingNandReader {
+        fn new(data: Vec<u8>, block_size: usize) -> Self {
+            assert_eq!(data.len() % block_size, 0);
+            let block_count = (data.len() / block_size) as u32;
+            Self {
+                data,
+                block_size,
+                block_count,
+                read_calls: std::sync::atomic::AtomicUsize::new(0),
+                page_reads: std::sync::atomic::AtomicUsize::new(0),
+                bytes_read: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn reset_counts(&self) {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.read_calls.store(0, Relaxed);
+            self.page_reads.store(0, Relaxed);
+            self.bytes_read.store(0, Relaxed);
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            use std::sync::atomic::Ordering::Relaxed;
+            (
+                self.read_calls.load(Relaxed),
+                self.page_reads.load(Relaxed),
+                self.bytes_read.load(Relaxed),
+            )
+        }
+    }
+
+    impl NandBlockReader for CountingNandReader {
+        fn block_size(&self) -> usize {
+            self.block_size
+        }
+
+        fn block_count(&self) -> u32 {
+            self.block_count
+        }
+
+        fn read(&self, block: u32, off: usize, buf: &mut [u8]) -> Result<(), StorageError> {
+            use std::sync::atomic::Ordering::Relaxed;
+            if block >= self.block_count {
+                return Err(StorageError::OutOfBounds);
+            }
+            let end = off.checked_add(buf.len()).ok_or(StorageError::OutOfBounds)?;
+            if end > self.block_size {
+                return Err(StorageError::OutOfBounds);
+            }
+            self.read_calls.fetch_add(1, Relaxed);
+            if !buf.is_empty() {
+                let first_page = off / PAGE_SIZE;
+                let last_page = (end - 1) / PAGE_SIZE;
+                self.page_reads.fetch_add(last_page - first_page + 1, Relaxed);
+                self.bytes_read.fetch_add(buf.len(), Relaxed);
+                let base = (block as usize) * self.block_size + off;
+                buf.copy_from_slice(&self.data[base..base + buf.len()]);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn multi_block_ctz_streaming_cursor_and_random_cache() {
+        // Build a 128 KiB-block LittleFS v2 image containing:
+        // - `big_12blk.bin`: 1,500,000 B (~11.5 x 128 KiB blocks -> exercises CTZ skip jumps 1, 2, 4, 8!)
+        // - `alt_3blk.bin`:    300,000 B (~2.3 x 128 KiB blocks -> tests cache rebinding across files)
+        // - `note.txt`:             27 B (inline file)
+        let tmp_img = std::env::temp_dir().join("orange_storage_test_multiblk_stream.lfs");
+        let gen_script = r#"
+import sys
+from pathlib import Path
+from littlefs import LittleFS
+
+out = Path(sys.argv[1])
+fs = LittleFS(block_size=131072, block_count=32, read_size=8192, prog_size=2048,
+              cache_size=8192, lookahead_size=32, mount=False)
+fs.format()
+fs.mount()
+
+big = bytes([((i * 131) ^ (i >> 7) ^ (i >> 15)) & 0xFF for i in range(1500000)])
+alt = bytes([((i * 53 + 17) ^ (i >> 9)) & 0xFF for i in range(300000)])
+
+with fs.open("big_12blk.bin", "wb") as f:
+    f.write(big)
+with fs.open("alt_3blk.bin", "wb") as f:
+    f.write(alt)
+with fs.open("note.txt", "wb") as f:
+    f.write(b"inline-stream-payload-check")
+fs.unmount()
+out.write_bytes(fs.context.buffer)
+"#;
+        run_python_gen(gen_script, &tmp_img);
+        let img = std::fs::read(&tmp_img).expect("read multiblk image");
+        let _ = std::fs::remove_file(&tmp_img);
+
+        let expected_big: Vec<u8> = (0..1_500_000usize)
+            .map(|i| (((i * 131) ^ (i >> 7) ^ (i >> 15)) & 0xFF) as u8)
+            .collect();
+        let expected_alt: Vec<u8> = (0..300_000usize)
+            .map(|i| (((i * 53 + 17) ^ (i >> 9)) & 0xFF) as u8)
+            .collect();
+
+        let vol = LfsVolume::mount(CountingNandReader::new(img.clone(), 131_072))
+            .expect("mount 32-block image");
+        let big = vol.open("big_12blk.bin").unwrap();
+        let alt = vol.open("alt_3blk.bin").unwrap();
+        let note = vol.open("note.txt").unwrap();
+        assert_eq!(big.size() as usize, expected_big.len());
+        assert_eq!(alt.size() as usize, expected_alt.len());
+        assert!(note.is_inline());
+
+        // 1. Single-pass `read_all_streaming` with progress callback + theoretical minimum page reads!
+        vol.reader().reset_counts();
+        let mut streamed = vec![0u8; expected_big.len()];
+        let mut progress_steps = Vec::new();
+        let n = vol
+            .read_all_streaming(&big, &mut streamed, |done, total| {
+                progress_steps.push((done, total));
+            })
+            .unwrap();
+        let (_calls, stream_pages, stream_bytes) = vol.reader().counts();
+        assert_eq!(n, expected_big.len());
+        assert_eq!(streamed, expected_big, "read_all_streaming mismatch");
+        assert!(progress_steps.len() >= 12, "expected per-chunk progress updates");
+        assert_eq!(*progress_steps.last().unwrap(), (expected_big.len(), expected_big.len()));
+        for w in progress_steps.windows(2) {
+            assert!(w[1].0 > w[0].0, "progress must be strictly increasing");
+            assert_eq!(w[1].1, expected_big.len());
+        }
+        // Theoretical minimum pages for 1,500,000 B + 80 B CTZ headers = ceil(1,500,080 / 2048) = 733 pages!
+        let min_pages = (expected_big.len() + 128).div_ceil(PAGE_SIZE);
+        assert!(
+            stream_pages <= min_pages + 1,
+            "streaming did redundant NAND page reads: got {stream_pages}, theoretical min ~{min_pages}"
+        );
+        assert!(
+            stream_bytes <= expected_big.len() + 256,
+            "streaming read excess bytes: {stream_bytes} vs {}",
+            expected_big.len()
+        );
+
+        // 2. Async-style chunked `LfsFileStreamer` with 64 KiB yield cadence (matches font_loader.rs)
+        let vol2 = LfsVolume::mount(CountingNandReader::new(img.clone(), 131_072)).unwrap();
+        let big2 = vol2.open("big_12blk.bin").unwrap();
+        vol2.reader().reset_counts();
+        let mut chunked = vec![0u8; expected_big.len()];
+        let mut st = vol2.stream_file(&big2, chunked.len()).unwrap();
+        let mut steps = 0usize;
+        while !st.is_done() {
+            let got = st.read_next_chunk(&vol2, &mut chunked, 64 * 1024).unwrap();
+            assert!(got > 0);
+            steps += 1;
+        }
+        let (_calls2, chunk_pages, _) = vol2.reader().counts();
+        assert_eq!(st.bytes_read(), expected_big.len());
+        assert_eq!(chunked, expected_big);
+        assert!(steps >= 22, "expected ~24 64KiB steps for 1.5MB file, got {steps}");
+        assert_eq!(chunk_pages, stream_pages, "chunked streamer must read exact same page count");
+
+        // 3. Prefix streaming (stops mid-block at 500,000 B)
+        let mut prefix = vec![0u8; 500_000];
+        let np = vol2.read_all(&big2, &mut prefix).unwrap();
+        assert_eq!(np, 500_000);
+        assert_eq!(prefix, expected_big[..500_000]);
+
+        // 4. Inline file streaming & cursor
+        let mut inline_out = vec![0u8; 64];
+        let mut inline_cb = 0usize;
+        let ni = vol
+            .read_all_streaming(&note, &mut inline_out, |done, total| {
+                assert_eq!(done, total);
+                inline_cb += 1;
+            })
+            .unwrap();
+        assert_eq!(inline_cb, 1);
+        assert_eq!(&inline_out[..ni], b"inline-stream-payload-check");
+
+        // 5. Forward `LfsSeqCursor` in unaligned 4111-byte chunks straddling every CTZ boundary
+        let mut cur = vol.seq_cursor(big);
+        let mut forward = Vec::with_capacity(expected_big.len());
+        let mut chunk_buf = [0u8; 4111];
+        loop {
+            let r = cur.read_next(&vol, &mut chunk_buf).unwrap();
+            if r == 0 {
+                break;
+            }
+            forward.extend_from_slice(&chunk_buf[..r]);
+        }
+        assert_eq!(cur.remaining(), 0);
+        assert_eq!(forward, expected_big, "LfsSeqCursor mismatch");
+
+        // 6. Cold-cache random `read_at` across all 12 blocks: verify CTZ cache cuts pointer reads!
+        let vol_rand = LfsVolume::mount(CountingNandReader::new(img, 131_072)).unwrap();
+        let big_r = vol_rand.open("big_12blk.bin").unwrap();
+        let alt_r = vol_rand.open("alt_3blk.bin").unwrap();
+        vol_rand.reader().reset_counts();
+
+        // 120 random 64-byte probes scattered across all 12 blocks (simulating cmap/loca/glyf).
+        let mut probe_buf = [0u8; 64];
+        for i in 0..120usize {
+            let off = (i * 197_123 + 4093) % (expected_big.len() - 64);
+            let got = vol_rand.read_at(&big_r, off as u32, &mut probe_buf).unwrap();
+            assert_eq!(got, 64);
+            assert_eq!(
+                &probe_buf[..],
+                &expected_big[off..off + 64],
+                "random read mismatch at off={off}"
+            );
+        }
+        let (rand_calls, rand_pages, _) = vol_rand.reader().counts();
+        // Without CTZ cache, 120 random probes across 12 blocks would need ~300+ CTZ pointer reads
+        // on top of 120 data reads (~420+ calls). With burst CTZ caching, at most 11 blocks'
+        // headers are ever read ONCE (<= 11 pointer reads + 120 data reads = <= 132 calls!).
+        assert!(
+            rand_calls <= 135,
+            "CTZ cache missed too often: {rand_calls} reader calls for 120 random probes ({rand_pages} pages)"
+        );
+
+        // 7. Interleaved reads between two different CTZ files on the same volume (cache rebind safety)
+        for &(off_b, off_a) in &[(0usize, 0usize), (600_000, 140_000), (1_490_000, 290_000)] {
+            let mut b1 = [0u8; 128];
+            let mut b2 = [0u8; 128];
+            assert_eq!(vol_rand.read_at(&big_r, off_b as u32, &mut b1).unwrap(), 128);
+            assert_eq!(vol_rand.read_at(&alt_r, off_a as u32, &mut b2).unwrap(), 128);
+            assert_eq!(&b1[..], &expected_big[off_b..off_b + 128]);
+            assert_eq!(&b2[..], &expected_alt[off_a..off_a + 128]);
+        }
+    }
+
+    #[test]
+    fn large_17mib_cjk_font_lfs_streaming_benchmark() {
+        let noto_path = PathBuf::from(r"D:\RayNeoOrange\emulator\.local\font-cache\NotoSansSC[wght].ttf");
+        if !noto_path.exists() {
+            return;
+        }
+        let orig_noto = std::fs::read(&noto_path).expect("read NotoSansSC[wght].ttf");
+        assert!(orig_noto.len() > 16 * 1024 * 1024, "expected >16 MiB CJK font");
+
+        let tmp_img = std::env::temp_dir().join("orange_storage_test_17mb_noto.lfs");
+        let gen_script = r#"
+import sys
+from pathlib import Path
+from littlefs import LittleFS
+
+out = Path(sys.argv[1])
+src = Path(r"D:\RayNeoOrange\emulator\.local\font-cache\NotoSansSC[wght].ttf")
+fs = LittleFS(block_size=131072, block_count=160, read_size=8192, prog_size=2048,
+              cache_size=8192, lookahead_size=32, mount=False)
+fs.format()
+fs.mount()
+with fs.open("SourceHanSansCN_Regular.ttf", "wb") as f:
+    f.write(src.read_bytes())
+fs.unmount()
+out.write_bytes(fs.context.buffer)
+"#;
+        run_python_gen(gen_script, &tmp_img);
+        let img = std::fs::read(&tmp_img).expect("read 17MiB fonts.lfs");
+        let _ = std::fs::remove_file(&tmp_img);
+
+        let vol = LfsVolume::mount(CountingNandReader::new(img, 131_072))
+            .expect("mount 17MiB nand_font");
+        let f = vol.open("SourceHanSansCN_Regular.ttf").unwrap();
+        assert_eq!(f.size() as usize, orig_noto.len());
+
+        vol.reader().reset_counts();
+        let t0 = std::time::Instant::now();
+        let mut dst = vec![0u8; orig_noto.len()];
+        let mut st = vol.stream_file(&f, dst.len()).unwrap();
+        let mut wdt_pets = 0usize;
+        while !st.is_done() {
+            let n = st.read_next_chunk(&vol, &mut dst, 64 * 1024).unwrap();
+            assert!(n > 0);
+            wdt_pets += 1;
+        }
+        let elapsed = t0.elapsed();
+        let (calls, page_reads, bytes_read) = vol.reader().counts();
+
+        assert_eq!(st.bytes_read(), orig_noto.len());
+        assert_eq!(dst, orig_noto, "17.77 MiB NotoSansSC byte-for-byte mismatch!");
+
+        // 17,772,300 B + ~1084 B CTZ headers -> 8,679 exact 2 KiB pages across 136 blocks!
+        let min_pages = (orig_noto.len() + 1200).div_ceil(PAGE_SIZE);
+        assert!(
+            page_reads <= min_pages + 2,
+            "17 MiB streaming did extra page reads: {page_reads} vs theoretical min {min_pages}"
+        );
+        assert!(wdt_pets >= 250, "expected >= 250 watchdog feed intervals, got {wdt_pets}");
+
+        println!(
+            "[BENCH] 17.77 MiB CTZ (136 x 128KiB blocks): {} B in {:?} | calls={} page_reads={} (min={}) bytes_read={} wdt_pets={}",
+            orig_noto.len(),
+            elapsed,
+            calls,
+            page_reads,
+            min_pages,
+            bytes_read,
+            wdt_pets
+        );
     }
 }

@@ -30,7 +30,10 @@ pub use guard::{
     RescueWritable, StorageError, current_ap_image_end_offset, current_ap_image_size_bytes,
     is_ap_image_size_safe, is_ap_only_ota_safe, unlock_rescue_writes,
 };
-pub use lfs_ro::{LfsFile, LfsFileStorage, LfsVolume, NandBlockReader, NandPartitionReader};
+pub use lfs_ro::{
+    LfsFile, LfsFileStorage, LfsFileStreamer, LfsSeqCursor, LfsVolume, NandBlockReader,
+    NandPartitionReader, ctz_header_len, ctz_index,
+};
 pub use nand::{NAND_PARTITIONS, NandFlash, NandPartition};
 pub use nor::{
     NOR_PARTITIONS, NOR_PARTITIONS_108, NorFlash, NorLayout, NorPartition, decode_nor_layout,
