@@ -1,7 +1,7 @@
-//! End-to-end RayNeoOrange OS integration tests covering `OrangeShell` + `OrangeAppSet`
-//! + `DirtyTracker` + `SoftBackend`, animation progression filmstrips, universal zero-redraw
-//! convergence, unconditional ShakeSleep, off-state Toast wake, bidirectional settings sync,
-//! and Quick Panel Crown + IMU anchoring.
+//! End-to-end RayNeoOrange OS integration tests covering `OrangeShell`, `OrangeAppSet`,
+//! `DirtyTracker`, `SoftBackend`, live interactive HTTP simulator (`--serve`), animation
+//! progression filmstrips, universal zero-redraw convergence, unconditional `ShakeSleep`,
+//! off-state Toast wake, bidirectional settings sync, and Quick Panel Crown + IMU anchoring.
 
 use std::path::PathBuf;
 
@@ -1171,4 +1171,326 @@ fn animation_filmstrip_trajectories_match_glance_music_and_charge_ring_physics()
         assert!(prev_prog > 0.99);
         assert!((prev_scale - LONG_PRESS_MIN_SCREEN_SCALE).abs() < 0.005);
     }
+}
+
+// ============================================================================
+// Live Interactive 60 fps HTTP Simulator (`--serve`) Tests
+// ============================================================================
+
+#[test]
+fn live_server_serves_embedded_html_viewer_and_rejects_bad_routes() {
+    let mut sim = crate::LiveSimulator::new(SoftBackend::new());
+
+    let idx = sim.handle_http_request("GET", "/");
+    assert_eq!(idx.status_code, 200);
+    assert_eq!(idx.content_type, Some("text/html; charset=utf-8"));
+    let html = std::str::from_utf8(&idx.body).expect("index must be valid UTF-8");
+    assert!(html.contains("<canvas id=\"waveguide\""));
+    assert!(html.contains("/api/frame"));
+    assert!(html.contains("/api/input"));
+    assert!(html.contains("CLOCK-GATED / ZERO REDRAW"));
+    assert!(html.contains("3D 导航"));
+    assert!(html.contains("QQ 音乐"));
+
+    let not_found = sim.handle_http_request("GET", "/does-not-exist");
+    assert_eq!(not_found.status_code, 404);
+
+    let wrong_method = sim.handle_http_request("POST", "/api/frame");
+    assert_eq!(wrong_method.status_code, 405);
+
+    let bad_input = sim.handle_http_request("POST", "/api/input?kind=invalid_xyz");
+    assert_eq!(bad_input.status_code, 400);
+}
+
+#[test]
+fn live_server_clock_gating_converges_to_zero_redraw_and_wakes_on_crown_rotate() {
+    let mut sim = crate::LiveSimulator::new(SoftBackend::new());
+
+    // Initial wake-to-active transition renders crisp non-empty 540×220 L8 bytes.
+    let first = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=0");
+    assert_eq!(first.status_code, 200);
+    assert_eq!(first.content_type, Some("application/octet-stream"));
+    assert_eq!(first.body.len(), CANVAS_W * CANVAS_H);
+    assert_eq!(first.header("X-Rendered"), Some("1"));
+    assert_eq!(first.header("X-Power"), Some("Active"));
+    assert_eq!(first.header("X-App"), Some("Hub"));
+    assert_eq!(first.header("X-Display-On"), Some("1"));
+    assert!(
+        first.body.iter().any(|&v| v > 0),
+        "first live Hub frame must contain visible waveguide pixels"
+    );
+
+    // Step 60 Hz frames until DirtyTracker settles and triggers real clock-gating (X-Rendered: 0).
+    let mut saw_clock_gated = false;
+    for _ in 0..90 {
+        let resp = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=0");
+        if resp.header("X-Rendered") == Some("0") {
+            assert_eq!(resp.status_code, 204);
+            assert!(resp.body.is_empty());
+            assert_eq!(resp.header("X-Display-On"), Some("1"));
+            assert_eq!(resp.header("X-Power"), Some("Active"));
+            assert_eq!(resp.header("X-App"), Some("Hub"));
+            saw_clock_gated = true;
+            break;
+        }
+    }
+    assert!(
+        saw_clock_gated,
+        "LiveSimulator must converge to X-Rendered: 0 clock-gating on static Hub"
+    );
+
+    // 10 more idle ticks must all stay strictly zero-redraw and raise X-Skipped-Pct.
+    let mut last_skip_pct = 0.0f64;
+    for _ in 0..10 {
+        let resp = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=0");
+        assert_eq!(resp.status_code, 204);
+        assert_eq!(resp.header("X-Rendered"), Some("0"));
+        last_skip_pct = resp
+            .header("X-Skipped-Pct")
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        let atlas_hit = resp
+            .header("X-Atlas-HitPct")
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!(atlas_hit > 0.0, "GlyphAtlas must report positive hit rate");
+    }
+    assert!(last_skip_pct > 5.0);
+
+    // Inject crown_rotate(+1): immediately wakes rendering (X-Rendered: 1) and focuses Nav!
+    let inp = sim.handle_http_request("POST", "/api/input?kind=crown_rotate&v1=1");
+    assert_eq!(inp.status_code, 200);
+    assert_eq!(sim.apps().hub.focused_app(), Some(AppId::Nav));
+
+    let wake_frame = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=0");
+    assert_eq!(wake_frame.status_code, 200);
+    assert_eq!(wake_frame.header("X-Rendered"), Some("1"));
+    assert_eq!(wake_frame.body.len(), CANVAS_W * CANVAS_H);
+
+    // Must reconverge cleanly back to zero-redraw once focus spring settles.
+    let mut reconverged = false;
+    for _ in 0..120 {
+        let resp = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=0");
+        if resp.header("X-Rendered") == Some("0") {
+            reconverged = true;
+            break;
+        }
+    }
+    assert!(reconverged, "Hub must reconverge to X-Rendered: 0 after crown rotate settles");
+}
+
+#[test]
+fn live_server_shake_sleep_wake_toast_handoff_music_nav_stereo_reader_settings() {
+    let mut sim = crate::LiveSimulator::new(SoftBackend::new());
+
+    // 1. ShakeSleep -> Off -> exit settles -> Display-On: 0 & zero-redraw.
+    let r = sim.handle_http_request("POST", "/api/input?kind=shake_sleep");
+    assert_eq!(r.status_code, 200);
+    assert_eq!(r.header("X-Power"), Some("Off"));
+
+    let mut powered_off = false;
+    for _ in 0..45 {
+        let f = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=0");
+        if f.header("X-Display-On") == Some("0") {
+            assert_eq!(f.header("X-Rendered"), Some("0"));
+            assert_eq!(f.header("X-Power"), Some("Off"));
+            // Blanking transition frame sends zeroed buffer so browser clears immediately.
+            assert_eq!(f.status_code, 200);
+            assert!(f.body.iter().all(|&v| v == 0));
+            powered_off = true;
+            break;
+        }
+    }
+    assert!(powered_off, "ShakeSleep must power display off after brisk collapse");
+
+    // Subsequent Off frame returns 204 No Content with zero redraw.
+    let off_idle = sim.handle_http_request("GET", "/api/frame?dt_ms=999&stereo=0");
+    assert_eq!(off_idle.status_code, 204);
+    assert_eq!(off_idle.header("X-Display-On"), Some("0"));
+    assert_eq!(off_idle.header("X-Rendered"), Some("0"));
+
+    // 2. WakeGesture -> Glance -> visible pixels.
+    let wake = sim.handle_http_request("POST", "/api/input?kind=wake_gesture");
+    assert_eq!(wake.status_code, 200);
+    assert_eq!(wake.header("X-Power"), Some("Glance"));
+    let gf = sim.handle_http_request("GET", "/api/frame?dt_ms=25&stereo=0");
+    assert_eq!(gf.status_code, 200);
+    assert_eq!(gf.header("X-Rendered"), Some("1"));
+    assert_eq!(gf.header("X-Power"), Some("Glance"));
+    assert!(gf.body.iter().filter(|&&v| v > 0).count() > 80);
+
+    // 3. Push mock WeChat Toast overlay.
+    let toast = sim.handle_http_request("POST", "/api/input?kind=toast");
+    assert_eq!(toast.status_code, 200);
+    assert_eq!(toast.header("X-Toast-Visible"), Some("1"));
+    let tf = sim.handle_http_request("GET", "/api/frame?dt_ms=20&stereo=0");
+    assert_eq!(tf.status_code, 200);
+    assert_eq!(tf.header("X-Rendered"), Some("1"));
+
+    // 4. Handoff QQ Music -> Active + Music + Handoff=1 + continuous sweep rendering.
+    let hm = sim.handle_http_request("POST", "/api/input?kind=handoff_music");
+    assert_eq!(hm.status_code, 200);
+    assert_eq!(hm.header("X-Power"), Some("Active"));
+    assert_eq!(hm.header("X-App"), Some("Music"));
+    assert_eq!(hm.header("X-Handoff"), Some("1"));
+    let mf = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=0");
+    assert_eq!(mf.status_code, 200);
+    assert_eq!(mf.header("X-App"), Some("Music"));
+    assert_eq!(mf.body.len(), CANVAS_W * CANVAS_H);
+    assert!(mf.body.iter().filter(|&&v| v > 0).count() > 250);
+
+    // 5. Handoff 3D Nav + Stereo L/R (1080×220) -> real binocular disparity between L and R halves!
+    let hn = sim.handle_http_request("POST", "/api/input?kind=handoff_nav");
+    assert_eq!(hn.status_code, 200);
+    assert_eq!(hn.header("X-App"), Some("Nav"));
+    for _ in 0..25 {
+        let _ = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=1");
+    }
+    let sf = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=1");
+    assert_eq!(sf.status_code, 200);
+    assert_eq!(sf.header("X-Stereo"), Some("1"));
+    assert_eq!(sf.header("X-Width"), Some("1080"));
+    assert_eq!(sf.body.len(), CANVAS_W * 2 * CANVAS_H);
+
+    let mut stereo_diff = 0usize;
+    for y in 0..CANVAS_H {
+        let row = &sf.body[y * CANVAS_W * 2..(y + 1) * CANVAS_W * 2];
+        for x in 0..CANVAS_W {
+            if row[x] != row[CANVAS_W + x] {
+                stereo_diff += 1;
+            }
+        }
+    }
+    assert!(
+        stereo_diff > 500,
+        "Stereo L/R frame must show true binocular disparity (diff={stereo_diff})"
+    );
+
+    // 6. Handoff Reader + IMU downward pitch scrolls text smoothly!
+    let hr = sim.handle_http_request("POST", "/api/input?kind=handoff_reader");
+    assert_eq!(hr.status_code, 200);
+    assert_eq!(hr.header("X-App"), Some("Reader"));
+    let _ = sim.handle_http_request("POST", "/api/input?kind=imu&v1=0&v2=0&v3=0");
+    let _ = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=0");
+    let _ = sim.handle_http_request("POST", "/api/input?kind=imu&v1=0&v2=-14&v3=0");
+    for _ in 0..25 {
+        let _ = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=0");
+    }
+    assert!(
+        sim.apps().reader.scroll_y() > 5.0,
+        "Reader PitchFollow must scroll downward when pitched to -14 deg (scroll_y={})",
+        sim.apps().reader.scroll_y()
+    );
+
+    // 7. Open Settings + Double-click Quick Panel + Hold 0.85s exit + Reset.
+    let hs = sim.handle_http_request("POST", "/api/input?kind=handoff_settings");
+    assert_eq!(hs.status_code, 200);
+    assert_eq!(hs.header("X-App"), Some("Settings"));
+
+    let qp = sim.handle_http_request("POST", "/api/input?kind=crown_double_click");
+    assert_eq!(qp.header("X-Quick-Panel"), Some("1"));
+    assert_eq!(qp.header("X-Pointer-Active"), Some("1"));
+
+    let hold_on = sim.handle_http_request("POST", "/api/input?kind=crown_hold&v1=1");
+    assert_eq!(hold_on.status_code, 200);
+    for _ in 0..25 {
+        let _ = sim.handle_http_request("GET", "/api/frame?dt_ms=40&stereo=0");
+    }
+    let _ = sim.handle_http_request("POST", "/api/input?kind=crown_hold&v1=0");
+    assert_eq!(sim.shell().active_app(), AppId::Hub);
+
+    let tog = sim.handle_http_request("POST", "/api/input?kind=toggle_stereo");
+    assert_eq!(tog.header("X-Stereo"), Some("1"));
+
+    let rst = sim.handle_http_request("POST", "/api/input?kind=reset");
+    assert_eq!(rst.status_code, 200);
+    assert_eq!(sim.total_frames(), 0);
+    assert_eq!(sim.shell().active_app(), AppId::Hub);
+}
+
+#[test]
+fn live_server_tcp_keepalive_wire_roundtrip() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral loopback port");
+    let addr = listener.local_addr().unwrap();
+    let sim = Arc::new(Mutex::new(crate::LiveSimulator::new(SoftBackend::new())));
+    let sim_srv = Arc::clone(&sim);
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept client");
+        crate::live_server::handle_client_stream(stream, sim_srv);
+    });
+
+    let mut client = TcpStream::connect(addr).expect("connect to live server");
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+
+    // Helper reading one HTTP/1.1 response (status line, headers, body).
+    let mut read_resp = |req: &str| -> (u16, Vec<(String, String)>, Vec<u8>) {
+        client.write_all(req.as_bytes()).unwrap();
+        client.flush().unwrap();
+
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        let mut headers = Vec::new();
+        let mut content_len = 0usize;
+        loop {
+            let mut h = String::new();
+            reader.read_line(&mut h).unwrap();
+            let trimmed = h.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let k = k.trim().to_string();
+                let v = v.trim().to_string();
+                if k.eq_ignore_ascii_case("Content-Length") {
+                    content_len = v.parse().unwrap_or(0);
+                }
+                headers.push((k, v));
+            }
+        }
+
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut body).unwrap();
+        }
+        (code, headers, body)
+    };
+
+    // 1. GET / over keep-alive
+    let (code1, _, body1) = read_resp("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert_eq!(code1, 200);
+    assert!(std::str::from_utf8(&body1).unwrap().contains("RayNeoOrange OS"));
+
+    // 2. POST /api/input?kind=handoff_music over the SAME TCP connection
+    let (code2, h2, _) =
+        read_resp("POST /api/input?kind=handoff_music HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(code2, 200);
+    assert!(h2.iter().any(|(k, v)| k == "X-App" && v == "Music"));
+
+    // 3. GET /api/frame over the SAME TCP connection (then close)
+    let (code3, h3, body3) = read_resp(
+        "GET /api/frame?dt_ms=16.67&stereo=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(code3, 200);
+    assert_eq!(body3.len(), CANVAS_W * CANVAS_H);
+    assert!(h3.iter().any(|(k, v)| k == "X-Rendered" && v == "1"));
+    assert!(h3.iter().any(|(k, v)| k == "X-App" && v == "Music"));
+
+    drop(reader);
+    drop(client);
+    srv.join().expect("server thread exited cleanly");
 }

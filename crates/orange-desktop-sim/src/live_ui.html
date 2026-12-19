@@ -1,0 +1,1128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RayNeoOrange OS · Live 60 fps Waveguide Simulator</title>
+<style>
+  :root {
+    --bg: #040806;
+    --panel: #09120e;
+    --panel-hi: #0d1a14;
+    --border: rgba(68, 255, 136, 0.16);
+    --border-hi: rgba(72, 255, 116, 0.42);
+    --green: #48ff74;
+    --green-soft: #26b858;
+    --green-dim: #155c31;
+    --amber: #ffd166;
+    --cyan: #5ce1e6;
+    --text: #e3f7ea;
+    --muted: #7da18b;
+    --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    --sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: radial-gradient(circle at 50% 0%, #0a1b12 0%, var(--bg) 62%);
+    color: var(--text);
+    font-family: var(--sans);
+    min-height: 100vh;
+    user-select: none;
+  }
+
+  .app {
+    max-width: 1140px;
+    margin: 0 auto;
+    padding: 14px 16px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* Header */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 12px var(--green), 0 0 24px rgba(72, 255, 116, 0.5);
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: 0.4px;
+  }
+  .brand .sub {
+    font-size: 12px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .top-badges {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .chip {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    background: rgba(16, 32, 24, 0.85);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .chip strong { color: var(--text); font-weight: 600; }
+  .chip.ok { border-color: rgba(72, 255, 116, 0.35); color: var(--green); }
+  .chip.warn { border-color: rgba(255, 209, 102, 0.4); color: var(--amber); }
+
+  /* Telemetry Strip */
+  .telemetry {
+    display: grid;
+    grid-template-columns: auto repeat(5, minmax(0, 1fr));
+    gap: 8px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 12px;
+    align-items: center;
+  }
+
+  .gate-badge {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 12px;
+    border-radius: 9px;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    border: 1px solid transparent;
+    transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease, color 140ms ease;
+    min-width: 236px;
+  }
+  .gate-badge .led {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .gate-badge.gated {
+    background: rgba(34, 211, 102, 0.14);
+    border-color: rgba(72, 255, 116, 0.65);
+    color: var(--green);
+    box-shadow: 0 0 18px rgba(72, 255, 116, 0.22), inset 0 0 10px rgba(72, 255, 116, 0.08);
+  }
+  .gate-badge.gated .led {
+    background: var(--green);
+    box-shadow: 0 0 8px var(--green);
+  }
+  .gate-badge.rendering {
+    background: rgba(255, 209, 102, 0.11);
+    border-color: rgba(255, 209, 102, 0.48);
+    color: var(--amber);
+    box-shadow: 0 0 12px rgba(255, 209, 102, 0.14);
+  }
+  .gate-badge.rendering .led {
+    background: var(--amber);
+    box-shadow: 0 0 8px var(--amber);
+  }
+  .gate-badge.off {
+    background: rgba(120, 140, 130, 0.10);
+    border-color: rgba(120, 140, 130, 0.30);
+    color: #93a89c;
+  }
+  .gate-badge.off .led {
+    background: #5c7065;
+  }
+
+  .metric {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 2px 8px;
+    border-left: 1px solid rgba(72, 255, 116, 0.10);
+    min-width: 0;
+  }
+  .metric .k {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: var(--muted);
+  }
+  .metric .v {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .metric .v.green { color: var(--green); }
+  .metric .v.amber { color: var(--amber); }
+  .metric .v.dim { color: var(--muted); }
+  .bar-track {
+    margin-top: 3px;
+    height: 3px;
+    border-radius: 2px;
+    background: rgba(72, 255, 116, 0.12);
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--green-soft), var(--green));
+    transition: width 120ms linear;
+  }
+
+  /* Waveguide Stage */
+  .stage-shell {
+    position: relative;
+    background: linear-gradient(180deg, #060e0a 0%, #030604 100%);
+    border: 1px solid var(--border-hi);
+    border-radius: 16px;
+    padding: 14px;
+    box-shadow:
+      0 18px 50px rgba(0, 0, 0, 0.65),
+      0 0 36px rgba(38, 184, 88, 0.08),
+      inset 0 1px 0 rgba(72, 255, 116, 0.14);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .stage-meta {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    padding: 0 4px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .stage-meta .overlays {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .tag {
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 10px;
+    border: 1px solid rgba(72, 255, 116, 0.35);
+    color: var(--green);
+    background: rgba(72, 255, 116, 0.09);
+  }
+  .tag.hidden { display: none; }
+
+  .viewport-wrap {
+    position: relative;
+    width: 100%;
+    max-width: 1080px;
+    background: #000000;
+    border: 1px solid rgba(72, 255, 116, 0.28);
+    border-radius: 10px;
+    overflow: hidden;
+    cursor: crosshair;
+    box-shadow: inset 0 0 28px rgba(0, 0, 0, 0.95);
+    transition: box-shadow 180ms ease;
+  }
+  .viewport-wrap.ar-backdrop {
+    background:
+      radial-gradient(ellipse at 50% 65%, rgba(28, 46, 62, 0.38), rgba(4, 8, 12, 0.92)),
+      repeating-linear-gradient(90deg, rgba(255,255,255,0.025) 0 1px, transparent 1px 36px),
+      repeating-linear-gradient(0deg, rgba(255,255,255,0.025) 0 1px, transparent 1px 36px),
+      #050a0d;
+  }
+
+  canvas#waveguide {
+    display: block;
+    width: 100%;
+    height: auto;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    background: transparent;
+  }
+  canvas#waveguide.bloom {
+    filter: drop-shadow(0 0 3px rgba(72, 255, 116, 0.48)) drop-shadow(0 0 9px rgba(48, 224, 108, 0.22));
+  }
+
+  .eye-labels {
+    position: absolute;
+    top: 5px;
+    left: 0;
+    right: 0;
+    display: none;
+    justify-content: space-around;
+    pointer-events: none;
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 1px;
+    color: rgba(72, 255, 116, 0.55);
+    text-shadow: 0 0 6px #000;
+  }
+  .eye-labels.visible { display: flex; }
+
+  .stereo-seam {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 1px;
+    background: rgba(72, 255, 116, 0.22);
+    pointer-events: none;
+    display: none;
+  }
+  .stereo-seam.visible { display: block; }
+
+  .hint-bar {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--muted);
+    padding: 2px 4px 0;
+  }
+  .kbd {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid rgba(125, 161, 139, 0.35);
+    background: rgba(14, 28, 21, 0.9);
+    color: var(--text);
+  }
+
+  /* Controls Grid */
+  .controls {
+    display: grid;
+    grid-template-columns: 1.25fr 1fr 1.15fr;
+    gap: 10px;
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.7px;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  button {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--panel-hi);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: border-color 110ms ease, background 110ms ease, transform 70ms ease, box-shadow 110ms ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  button:hover {
+    border-color: var(--border-hi);
+    background: #12261c;
+  }
+  button:active, button.holding {
+    transform: translateY(1px);
+    border-color: var(--green);
+    background: rgba(72, 255, 116, 0.16);
+    box-shadow: 0 0 12px rgba(72, 255, 116, 0.22);
+  }
+  button.primary {
+    border-color: rgba(72, 255, 116, 0.35);
+    background: rgba(38, 184, 88, 0.14);
+    color: #c8ffd9;
+  }
+  button.active-toggle {
+    border-color: var(--green);
+    background: rgba(72, 255, 116, 0.18);
+    color: var(--green);
+  }
+  button.danger {
+    border-color: rgba(255, 120, 102, 0.34);
+    color: #ffc5bd;
+  }
+  button.danger:hover {
+    border-color: rgba(255, 120, 102, 0.65);
+    background: rgba(255, 120, 102, 0.12);
+  }
+  button.grow { flex: 1 1 auto; justify-content: center; }
+
+  .slider-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .slider-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .slider-head strong { color: var(--green); }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--green);
+    cursor: pointer;
+    margin: 0;
+  }
+
+  .outbound-strip {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 0 4px;
+  }
+  .outbound-strip span strong { color: var(--text); }
+
+  @media (max-width: 960px) {
+    .telemetry { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .gate-badge { grid-column: 1 / -1; min-width: 0; }
+    .controls { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Header -->
+  <div class="topbar">
+    <div class="brand">
+      <div class="brand-dot" id="conn-dot"></div>
+      <div>
+        <h1>RayNeoOrange OS · Live 60 fps Waveguide Simulator</h1>
+        <div class="sub">Real Rust OrangeShell + 5 OS Apps + DirtyTracker + SoftBackend (540×220 Gray4 Bayer)</div>
+      </div>
+    </div>
+    <div class="top-badges">
+      <span class="chip" id="font-chip">Font: <strong>probing...</strong></span>
+      <span class="chip" id="bright-chip">Brightness: <strong>--</strong></span>
+      <span class="chip" id="sleep-chip">Sched Sleep: <strong>-- ms</strong></span>
+    </div>
+  </div>
+
+  <!-- Live Power & Telemetry Strip -->
+  <div class="telemetry">
+    <div class="gate-badge rendering" id="gate-badge">
+      <span class="led"></span>
+      <span id="gate-text">CONNECTING...</span>
+    </div>
+    <div class="metric">
+      <span class="k">PowerState</span>
+      <span class="v green" id="m-power">--</span>
+    </div>
+    <div class="metric">
+      <span class="k">ActiveApp</span>
+      <span class="v" id="m-app">--</span>
+    </div>
+    <div class="metric">
+      <span class="k">Render / Tick</span>
+      <span class="v" id="m-fps">0.0 / 0 fps</span>
+    </div>
+    <div class="metric">
+      <span class="k">Clock-Gated Skipped</span>
+      <span class="v green" id="m-skip">0.0%</span>
+      <div class="bar-track"><div class="bar-fill" id="m-skip-bar"></div></div>
+    </div>
+    <div class="metric">
+      <span class="k">GlyphAtlas Hit</span>
+      <span class="v" id="m-atlas">0.0%</span>
+    </div>
+  </div>
+
+  <!-- Waveguide Viewport -->
+  <div class="stage-shell">
+    <div class="stage-meta">
+      <span id="view-label">SINGLE-EYE 2× CRISP (540×220 L8 → 1080×440)</span>
+      <div class="overlays">
+        <span class="tag hidden" id="tag-qp">QUICK PANEL</span>
+        <span class="tag hidden" id="tag-ptr">IMU POINTER</span>
+        <span class="tag hidden" id="tag-toast">TOAST</span>
+        <span class="tag hidden" id="tag-handoff">PHONE HANDOFF</span>
+      </div>
+    </div>
+
+    <div class="viewport-wrap" id="viewport-wrap" title="Scroll=Crown, Click=Press, Double-Click=Quick Panel, Move=IMU">
+      <canvas id="waveguide" width="540" height="220" class="bloom"></canvas>
+      <div class="eye-labels" id="eye-labels">
+        <span>LEFT EYE (+1.0)</span>
+        <span>RIGHT EYE (-1.0)</span>
+      </div>
+      <div class="stereo-seam" id="stereo-seam"></div>
+    </div>
+
+    <div class="hint-bar">
+      <div>
+        <span class="kbd">Wheel</span> Crown ±1 ·
+        <span class="kbd">Click</span> Press ·
+        <span class="kbd">DblClick</span>/<span class="kbd">Q</span> Quick Panel ·
+        <span class="kbd">Hold Space</span> 0.85s Exit Ring ·
+        <span class="kbd">T</span> Temple ·
+        <span class="kbd">W</span> Wake ·
+        <span class="kbd">S</span> Shake Sleep ·
+        <span class="kbd">N</span> WeChat Toast ·
+        <span class="kbd">B</span> Stereo
+      </div>
+      <div id="imu-readout" style="font-family:var(--mono)">IMU yaw 0.0° · pitch 0.0° · roll 0.0°</div>
+    </div>
+  </div>
+
+  <!-- Control Deck -->
+  <div class="controls">
+    <!-- Column 1: Hardware Crown & Gestures -->
+    <div class="card">
+      <div class="card-title">
+        <span>Hardware Ring &amp; Gestures</span>
+        <span style="font-family:var(--mono)">ShellInput</span>
+      </div>
+      <div class="btn-row">
+        <button class="grow" onclick="sendInput('crown_rotate', -1)">↺ Crown -1</button>
+        <button class="grow primary" onclick="sendInput('crown_press')">● Crown Press</button>
+        <button class="grow" onclick="sendInput('crown_rotate', 1)">↻ Crown +1</button>
+      </div>
+      <div class="btn-row">
+        <button class="grow" onclick="sendInput('crown_double_click')">⊞ Quick Panel (DblClick)</button>
+        <button class="grow primary" id="btn-hold">◎ Hold 0.85s Exit Ring</button>
+      </div>
+      <div class="btn-row">
+        <button onclick="sendInput('temple_tap')"><span class="kbd">T</span> Temple Tap</button>
+        <button onclick="sendInput('wake_gesture')"><span class="kbd">W</span> Head-Up Wake</button>
+        <button class="danger" onclick="sendInput('shake_sleep')"><span class="kbd">S</span> Shake Sleep</button>
+        <button onclick="sendInput('toast')"><span class="kbd">N</span> WeChat Toast</button>
+        <button onclick="sendInput('nod_confirm')"><span class="kbd">K</span> Nod Confirm</button>
+      </div>
+    </div>
+
+    <!-- Column 2: Live Demo Handoff -->
+    <div class="card">
+      <div class="card-title">
+        <span>Live Demo Handoff</span>
+        <span style="font-family:var(--mono)">Phone → Glasses</span>
+      </div>
+      <div class="btn-row">
+        <button class="grow primary" onclick="sendInput('handoff_nav')">🧭 3D 导航</button>
+        <button class="grow primary" onclick="sendInput('handoff_music')">🎵 QQ 音乐</button>
+      </div>
+      <div class="btn-row">
+        <button class="grow primary" onclick="sendInput('handoff_reader')">📖 阅读</button>
+        <button class="grow primary" onclick="sendInput('handoff_settings')">⚙ 设置</button>
+      </div>
+      <div class="btn-row">
+        <button class="grow" onclick="sendInput('handoff_home')">⌂ 主页 Hub</button>
+        <button onclick="doReset()"><span class="kbd">R</span> Reset OS</button>
+      </div>
+    </div>
+
+    <!-- Column 3: IMU Pose & Optics -->
+    <div class="card">
+      <div class="card-title">
+        <span>IMU Pose &amp; Waveguide Optics</span>
+        <span style="font-family:var(--mono)">3DoF + L/R</span>
+      </div>
+      <div class="btn-row">
+        <button id="btn-stereo" onclick="toggleStereo()">👓 Stereo L/R</button>
+        <button id="btn-mouse-imu" class="active-toggle" onclick="toggleMouseImu()">🖱 Mouse-as-IMU</button>
+        <button id="btn-bloom" class="active-toggle" onclick="toggleBloom()">✦ Bloom</button>
+        <button id="btn-backdrop" onclick="toggleBackdrop()">◈ AR Glass</button>
+      </div>
+      <div class="slider-group">
+        <div class="slider-head">
+          <span>Head Pitch (Reader PitchFollow: -6.5°↓ / +3.5°↑)</span>
+          <strong id="pitch-val">0.0°</strong>
+        </div>
+        <input id="pitch-slider" type="range" min="-24" max="16" step="0.5" value="0">
+      </div>
+      <div class="slider-group">
+        <div class="slider-head">
+          <span>Head Roll (Reader AutoRoll: -15° Pause / +22° 2.6×)</span>
+          <strong id="roll-val">0.0°</strong>
+        </div>
+        <input id="roll-slider" type="range" min="-25" max="25" step="0.5" value="0">
+      </div>
+      <div class="btn-row">
+        <button onclick="setPose(0, 0, 0)">Level 0°</button>
+        <button onclick="setPose(0, -12, 0)">Pitch -12°</button>
+        <button onclick="setPose(0, 0, -15)">Roll Pause</button>
+        <button onclick="setPose(0, 0, 18)">Roll +18°</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="outbound-strip">
+    <span>Last Outbound BLE / HW Event: <strong id="m-outbound">None</strong></span>
+    <span>Frames: <strong id="m-counts">0 rendered / 0 skipped</strong></span>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const SINGLE_W = 540;
+  const STEREO_W = 1080;
+  const H = 220;
+
+  const canvas = document.getElementById('waveguide');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const viewportWrap = document.getElementById('viewport-wrap');
+  const eyeLabels = document.getElementById('eye-labels');
+  const stereoSeam = document.getElementById('stereo-seam');
+  const viewLabel = document.getElementById('view-label');
+
+  const gateBadge = document.getElementById('gate-badge');
+  const gateText = document.getElementById('gate-text');
+  const mPower = document.getElementById('m-power');
+  const mApp = document.getElementById('m-app');
+  const mFps = document.getElementById('m-fps');
+  const mSkip = document.getElementById('m-skip');
+  const mSkipBar = document.getElementById('m-skip-bar');
+  const mAtlas = document.getElementById('m-atlas');
+  const mOutbound = document.getElementById('m-outbound');
+  const mCounts = document.getElementById('m-counts');
+  const fontChip = document.getElementById('font-chip');
+  const brightChip = document.getElementById('bright-chip');
+  const sleepChip = document.getElementById('sleep-chip');
+  const imuReadout = document.getElementById('imu-readout');
+
+  const tagQp = document.getElementById('tag-qp');
+  const tagPtr = document.getElementById('tag-ptr');
+  const tagToast = document.getElementById('tag-toast');
+  const tagHandoff = document.getElementById('tag-handoff');
+
+  const btnStereo = document.getElementById('btn-stereo');
+  const btnMouseImu = document.getElementById('btn-mouse-imu');
+  const btnBloom = document.getElementById('btn-bloom');
+  const btnBackdrop = document.getElementById('btn-backdrop');
+  const btnHold = document.getElementById('btn-hold');
+  const pitchSlider = document.getElementById('pitch-slider');
+  const rollSlider = document.getElementById('roll-slider');
+  const pitchVal = document.getElementById('pitch-val');
+  const rollVal = document.getElementById('roll-val');
+  const connDot = document.getElementById('conn-dot');
+
+  // Precompute exact hardware Gray4 + 2x2 Bayer ordered dithering 525 nm waveguide LUT
+  // matching crates/orange-desktop-sim/src/png_out.rs byte-for-byte.
+  const BAYER = [32, 160, 224, 96];
+  const LUT = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
+  const littleEndian = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 4;
+
+  for (let phase = 0; phase < 4; phase++) {
+    const thresh = BAYER[phase];
+    for (let luma = 0; luma < 256; luma++) {
+      let r = 0, g = 0, b = 0;
+      if (luma > 0) {
+        const scaled = luma * 15;
+        let q = Math.floor(scaled / 255);
+        if ((scaled % 255) >= thresh && q < 15) q++;
+        if (q > 0) {
+          const t = q / 15.0;
+          const gc = Math.pow(t, 0.86);
+          r = Math.min(255, Math.max(0, Math.round(t * t * 72.0)));
+          g = Math.min(255, Math.max(1, Math.round(gc * 255.0)));
+          b = Math.min(255, Math.max(0, Math.round(gc * 116.0)));
+        }
+      }
+      LUT[phase][luma] = littleEndian
+        ? ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0
+        : ((r << 24) | (g << 16) | (b << 8) | 255) >>> 0;
+    }
+  }
+
+  let stereo = false;
+  let mouseImuEnabled = true;
+  let bloomEnabled = true;
+  let arBackdrop = false;
+  let forceFullNext = true;
+
+  let curApp = 'Hub';
+  let curQuickPanel = false;
+  let curPointerActive = false;
+  let imuYaw = 0.0;
+  let imuPitch = 0.0;
+  let imuRoll = 0.0;
+
+  let imgData = ctx.createImageData(SINGLE_W, H);
+  let imgU32 = new Uint32Array(imgData.data.buffer);
+
+  function syncCanvasSize(wantStereo) {
+    const w = wantStereo ? STEREO_W : SINGLE_W;
+    if (canvas.width !== w || canvas.height !== H) {
+      canvas.width = w;
+      canvas.height = H;
+      imgData = ctx.createImageData(w, H);
+      imgU32 = new Uint32Array(imgData.data.buffer);
+    }
+    eyeLabels.classList.toggle('visible', wantStereo);
+    stereoSeam.classList.toggle('visible', wantStereo);
+    btnStereo.classList.toggle('active-toggle', wantStereo);
+    viewLabel.textContent = wantStereo
+      ? 'BINOCULAR STEREO L/R SIDE-BY-SIDE (1080×220 L8 · +1.0 / -1.0)'
+      : 'SINGLE-EYE 2× CRISP (540×220 L8 → 1080×440)';
+  }
+
+  function clearCanvasBlack() {
+    imgU32.fill(littleEndian ? 0xff000000 : 0x000000ff);
+    ctx.putImageData(imgData, 0, 0);
+  }
+
+  function blitL8(bytes, width) {
+    const out = imgU32;
+    const lut0 = LUT[0], lut1 = LUT[1], lut2 = LUT[2], lut3 = LUT[3];
+    let idx = 0;
+    for (let y = 0; y < H; y++) {
+      const rowEven = (y & 1) === 0;
+      const la = rowEven ? lut0 : lut2;
+      const lb = rowEven ? lut1 : lut3;
+      for (let x = 0; x < width; x += 2) {
+        out[idx] = la[bytes[idx]];
+        idx++;
+        out[idx] = lb[bytes[idx]];
+        idx++;
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+  }
+
+  const APP_LABELS = {
+    Hub: '主页 · Hub',
+    Nav: '3D 导航 · Nav',
+    Reader: '阅读 · Reader',
+    Music: 'QQ 音乐 · Music',
+    Settings: '设置 · Settings',
+  };
+
+  // Sliding 1-second FPS trackers
+  const renderStamps = [];
+  const tickStamps = [];
+
+  function pruneStamps(arr, now) {
+    while (arr.length > 0 && now - arr[0] > 1000) arr.shift();
+  }
+
+  function updateTelemetry(headers, now) {
+    const rendered = headers.get('X-Rendered') === '1';
+    const power = headers.get('X-Power') || '--';
+    const app = headers.get('X-App') || '--';
+    const displayOn = headers.get('X-Display-On') === '1';
+    const atlasHit = headers.get('X-Atlas-HitPct') || '0.0';
+    const skipPct = headers.get('X-Skipped-Pct') || '0.0';
+    const sleepMs = headers.get('X-Sleep-Ms') || '--';
+    const bright = headers.get('X-Brightness');
+    const hasTtf = headers.get('X-Has-Ttf') === '1';
+    const qp = headers.get('X-Quick-Panel') === '1';
+    const ptr = headers.get('X-Pointer-Active') === '1';
+    const toast = headers.get('X-Toast-Visible') === '1';
+    const handoff = headers.get('X-Handoff') === '1';
+    const rFrames = headers.get('X-Rendered-Frames') || '0';
+    const sFrames = headers.get('X-Skipped-Frames') || '0';
+    const aHits = headers.get('X-Atlas-Hits') || '0';
+    const aMiss = headers.get('X-Atlas-Misses') || '0';
+    const lastOut = headers.get('X-Last-Outbound') || 'None';
+
+    curApp = app;
+    curQuickPanel = qp;
+    curPointerActive = ptr;
+
+    tickStamps.push(now);
+    if (rendered) renderStamps.push(now);
+    pruneStamps(tickStamps, now);
+    pruneStamps(renderStamps, now);
+
+    // Clock-gating status pill
+    gateBadge.classList.remove('gated', 'rendering', 'off');
+    if (!displayOn) {
+      gateBadge.classList.add('off');
+      gateText.textContent = 'DISPLAY OFF · POWER GATED';
+    } else if (!rendered) {
+      gateBadge.classList.add('gated');
+      gateText.textContent = '⚡ CLOCK-GATED / ZERO REDRAW';
+    } else {
+      gateBadge.classList.add('rendering');
+      gateText.textContent = '● GPU ACTIVE · RENDERING';
+    }
+
+    mPower.textContent = power;
+    mPower.className = 'v ' + (power === 'Active' ? 'green' : power === 'Glance' ? 'amber' : 'dim');
+    mApp.textContent = APP_LABELS[app] || app;
+    mFps.textContent = `${renderStamps.length.toFixed(0)} / ${tickStamps.length.toFixed(0)} fps`;
+    mSkip.textContent = `${skipPct}%`;
+    const sp = Math.max(0, Math.min(100, parseFloat(skipPct) || 0));
+    mSkipBar.style.width = `${sp}%`;
+    mAtlas.textContent = `${atlasHit}% (${aHits}/${aMiss})`;
+    mCounts.textContent = `${rFrames} rendered / ${sFrames} skipped`;
+    mOutbound.textContent = lastOut;
+
+    fontChip.innerHTML = hasTtf
+      ? 'Font: <strong style="color:var(--green)">CJK TTF Active</strong>'
+      : 'Font: <strong style="color:var(--amber)">ASCII Fallback</strong>';
+    if (bright !== null) {
+      const pct = Math.round((parseInt(bright, 10) / 255) * 100);
+      brightChip.innerHTML = `Brightness: <strong>${pct}%</strong>`;
+    }
+    sleepChip.innerHTML = `Sched Sleep: <strong>${sleepMs} ms</strong>`;
+
+    tagQp.classList.toggle('hidden', !qp);
+    tagPtr.classList.toggle('hidden', !ptr);
+    tagToast.classList.toggle('hidden', !toast);
+    tagHandoff.classList.toggle('hidden', !handoff);
+  }
+
+  function updateImuReadout() {
+    imuReadout.textContent = `IMU yaw ${imuYaw.toFixed(1)}° · pitch ${imuPitch.toFixed(1)}° · roll ${imuRoll.toFixed(1)}°`;
+    pitchSlider.value = String(Math.max(-24, Math.min(16, imuPitch)));
+    rollSlider.value = String(Math.max(-25, Math.min(25, imuRoll)));
+    pitchVal.textContent = `${imuPitch.toFixed(1)}°`;
+    rollVal.textContent = `${imuRoll.toFixed(1)}°`;
+  }
+
+  async function sendInput(kind, v1, v2, v3, extra = '') {
+    let url = `/api/input?kind=${encodeURIComponent(kind)}`;
+    if (v1 !== undefined) url += `&v1=${encodeURIComponent(v1)}`;
+    if (v2 !== undefined) url += `&v2=${encodeURIComponent(v2)}`;
+    if (v3 !== undefined) url += `&v3=${encodeURIComponent(v3)}`;
+    if (extra) url += extra;
+    try {
+      await fetch(url, { method: 'POST', cache: 'no-store' });
+    } catch (_) {
+      // Transient disconnect handled by main loop
+    }
+  }
+  window.sendInput = sendInput;
+
+  window.toggleStereo = async function () {
+    stereo = !stereo;
+    syncCanvasSize(stereo);
+    forceFullNext = true;
+    await sendInput('toggle_stereo', stereo ? 1 : 0);
+  };
+
+  window.toggleMouseImu = function () {
+    mouseImuEnabled = !mouseImuEnabled;
+    btnMouseImu.classList.toggle('active-toggle', mouseImuEnabled);
+  };
+
+  window.toggleBloom = function () {
+    bloomEnabled = !bloomEnabled;
+    canvas.classList.toggle('bloom', bloomEnabled);
+    btnBloom.classList.toggle('active-toggle', bloomEnabled);
+  };
+
+  window.toggleBackdrop = function () {
+    arBackdrop = !arBackdrop;
+    viewportWrap.classList.toggle('ar-backdrop', arBackdrop);
+    btnBackdrop.classList.toggle('active-toggle', arBackdrop);
+  };
+
+  window.setPose = function (yaw, pitch, roll) {
+    imuYaw = yaw;
+    imuPitch = pitch;
+    imuRoll = roll;
+    updateImuReadout();
+    sendInput('imu', imuYaw.toFixed(2), imuPitch.toFixed(2), imuRoll.toFixed(2));
+  };
+
+  window.doReset = async function () {
+    imuYaw = 0; imuPitch = 0; imuRoll = 0;
+    updateImuReadout();
+    renderStamps.length = 0;
+    tickStamps.length = 0;
+    forceFullNext = true;
+    await sendInput('reset');
+  };
+
+  // Sliders for Reader PitchFollow & AutoRollSpeed
+  pitchSlider.addEventListener('input', () => {
+    imuPitch = parseFloat(pitchSlider.value) || 0;
+    updateImuReadout();
+    sendInput('imu', imuYaw.toFixed(2), imuPitch.toFixed(2), imuRoll.toFixed(2));
+  });
+  rollSlider.addEventListener('input', () => {
+    imuRoll = parseFloat(rollSlider.value) || 0;
+    updateImuReadout();
+    sendInput('imu', imuYaw.toFixed(2), imuPitch.toFixed(2), imuRoll.toFixed(2));
+  });
+
+  // Mouse-as-IMU coalesced to 60 Hz + magnetic settle pulse on stop
+  let pendingMouse = null;
+  let settleTimer = null;
+
+  function flushMouseImu() {
+    if (!pendingMouse) return;
+    const m = pendingMouse;
+    pendingMouse = null;
+    imuYaw = m.yaw;
+    imuPitch = m.pitch;
+    updateImuReadout();
+    const extra = m.sx !== null ? `&sx=${m.sx.toFixed(1)}&sy=${m.sy.toFixed(1)}` : '';
+    sendInput('imu', imuYaw.toFixed(2), imuPitch.toFixed(2), imuRoll.toFixed(2), extra);
+  }
+
+  viewportWrap.addEventListener('pointermove', (e) => {
+    if (!mouseImuEnabled) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    let nx = (e.clientX - rect.left) / rect.width;
+    let ny = (e.clientY - rect.top) / rect.height;
+    nx = Math.max(0, Math.min(1, nx));
+    ny = Math.max(0, Math.min(1, ny));
+    // In stereo side-by-side mode, map whichever eye half the cursor is in to 0..1
+    const eyeNx = stereo ? ((nx * 2) % 1) : nx;
+    const sx = eyeNx * SINGLE_W;
+    const sy = ny * H;
+    const yaw = (eyeNx - 0.5) * 30.0;
+    // In Reader PitchFollow, lower mouse = pitch head down (negative deg) to scroll down
+    const pitch = (curApp === 'Reader' && !curQuickPanel)
+      ? -(ny - 0.5) * 36.0
+      : (ny - 0.5) * 20.0;
+
+    pendingMouse = {
+      yaw,
+      pitch,
+      sx: curPointerActive ? sx : null,
+      sy: curPointerActive ? sy : null,
+    };
+
+    if (settleTimer) clearTimeout(settleTimer);
+    if (curApp === 'Hub' && !curQuickPanel) {
+      settleTimer = setTimeout(() => {
+        sendInput('imu', imuYaw.toFixed(2), imuPitch.toFixed(2), imuRoll.toFixed(2));
+      }, 75);
+    }
+  });
+
+  // Scroll wheel = Optical Crown (+/-1)
+  viewportWrap.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const delta = e.deltaY > 0 ? 1 : (e.deltaY < 0 ? -1 : 0);
+    if (delta !== 0) sendInput('crown_rotate', delta);
+  }, { passive: false });
+
+  // Left click = Crown Short Press, Double-Click = Quick Panel (cleanly disambiguated)
+  let clickTimer = null;
+  viewportWrap.addEventListener('click', (e) => {
+    if (e.button !== 0) return;
+    if (clickTimer) {
+      clearTimeout(clickTimer);
+      clickTimer = null;
+      return;
+    }
+    clickTimer = setTimeout(() => {
+      clickTimer = null;
+      sendInput('crown_press');
+    }, 185);
+  });
+  viewportWrap.addEventListener('dblclick', (e) => {
+    e.preventDefault();
+    if (clickTimer) {
+      clearTimeout(clickTimer);
+      clickTimer = null;
+    }
+    sendInput('crown_double_click');
+  });
+
+  // Hold Button & Hold Spacebar = 0.85s Long-Press Exit Charge Ring
+  let isHolding = false;
+  function beginHold() {
+    if (isHolding) return;
+    isHolding = true;
+    btnHold.classList.add('holding');
+    sendInput('crown_hold', 1);
+  }
+  function endHold() {
+    if (!isHolding) return;
+    isHolding = false;
+    btnHold.classList.remove('holding');
+    sendInput('crown_hold', 0);
+  }
+
+  btnHold.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    beginHold();
+  });
+  window.addEventListener('pointerup', endHold);
+  window.addEventListener('blur', endHold);
+
+  // Keyboard shortcuts
+  window.addEventListener('keydown', (e) => {
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (!e.repeat) beginHold();
+      return;
+    }
+    if (e.repeat && e.key !== 'ArrowUp' && e.key !== 'ArrowDown' && e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') {
+      return;
+    }
+    switch (e.key) {
+      case 'ArrowUp':
+      case 'ArrowLeft':
+      case '[':
+        e.preventDefault();
+        sendInput('crown_rotate', -1);
+        break;
+      case 'ArrowDown':
+      case 'ArrowRight':
+      case ']':
+        e.preventDefault();
+        sendInput('crown_rotate', 1);
+        break;
+      case 'Enter':
+        e.preventDefault();
+        sendInput('crown_press');
+        break;
+      case 'q': case 'Q': case 'd': case 'D':
+        sendInput('crown_double_click');
+        break;
+      case 't': case 'T':
+        sendInput('temple_tap');
+        break;
+      case 's': case 'S':
+        sendInput('shake_sleep');
+        break;
+      case 'w': case 'W':
+        sendInput('wake_gesture');
+        break;
+      case 'n': case 'N':
+        sendInput('toast');
+        break;
+      case 'k': case 'K':
+        sendInput('nod_confirm');
+        break;
+      case 'b': case 'B':
+        window.toggleStereo();
+        break;
+      case 'r': case 'R':
+        window.doReset();
+        break;
+    }
+  });
+
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'Space') {
+      e.preventDefault();
+      endHold();
+    }
+  });
+
+  // Main 60 Hz non-overlapping frame loop
+  let lastTs = performance.now();
+  let inFlight = false;
+
+  async function tickFrame(now) {
+    requestAnimationFrame(tickFrame);
+    if (inFlight) return;
+
+    flushMouseImu();
+
+    const rawDt = now - lastTs;
+    lastTs = now;
+    const dtMs = Math.max(0, Math.min(50, rawDt));
+    const reqStereo = stereo ? 1 : 0;
+    const fullParam = forceFullNext ? '&full=1' : '';
+    const url = `/api/frame?dt_ms=${dtMs.toFixed(2)}&stereo=${reqStereo}${fullParam}`;
+
+    inFlight = true;
+    try {
+      const resp = await fetch(url, { cache: 'no-store' });
+      connDot.style.background = 'var(--green)';
+      connDot.style.boxShadow = '0 0 12px var(--green)';
+
+      const srvStereo = resp.headers.get('X-Stereo') === '1';
+      if (srvStereo !== stereo) {
+        stereo = srvStereo;
+        syncCanvasSize(stereo);
+      }
+
+      updateTelemetry(resp.headers, performance.now());
+
+      const displayOn = resp.headers.get('X-Display-On') === '1';
+      if (resp.status === 200) {
+        forceFullNext = false;
+        const buf = await resp.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        const w = stereo ? STEREO_W : SINGLE_W;
+        if (bytes.length === w * H) {
+          blitL8(bytes, w);
+        }
+      } else if (resp.status === 204) {
+        forceFullNext = false;
+        if (!displayOn) {
+          clearCanvasBlack();
+        }
+      }
+    } catch (_) {
+      connDot.style.background = '#ff6b6b';
+      connDot.style.boxShadow = '0 0 12px #ff6b6b';
+      gateBadge.classList.remove('gated', 'rendering');
+      gateBadge.classList.add('off');
+      gateText.textContent = 'DISCONNECTED · RETRYING';
+    } finally {
+      inFlight = false;
+    }
+  }
+
+  syncCanvasSize(false);
+  clearCanvasBlack();
+  updateImuReadout();
+  requestAnimationFrame(tickFrame);
+})();
+</script>
+</body>
+</html>
