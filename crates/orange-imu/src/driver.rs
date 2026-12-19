@@ -4,10 +4,15 @@
 use core::f32::consts::PI;
 use libm::{cosf, sinf};
 use orange_hal::i2c::{BesI2c, I2cBus, I2cError};
-use orange_hal::time::now_us;
 use orange_pac::i2c_addr::{IMU_ST_LSM6DSR, IMU_TDK_ICM45608};
 
 // --- TDK ICM45608 registers (7-bit address 0x68) ---
+// Bitfields verified against TDK ICM-45608 / ICM-45605 / ICM-456xx datasheet (DS-000595):
+// - ACCEL_CONFIG0 (0x1B): [6:4] ACCEL_UI_FS_SEL (1=±16g, 2=±8g, 3=±4g, 4=±2g),
+//                         [3:0] ACCEL_ODR       (7=400Hz, 8=200Hz, 9=100Hz, A=50Hz, B=25Hz)
+// - GYRO_CONFIG0  (0x1C): [7:4] GYRO_UI_FS_SEL  (1=±2000dps, 2=±1000dps, 3=±500dps, 4=±250dps),
+//                         [3:0] GYRO_ODR        (7=400Hz, 8=200Hz, 9=100Hz, A=50Hz, B=25Hz)
+// - PWR_MGMT0     (0x10): [3:2] GYRO_MODE (10=LP, 11=LN), [1:0] ACCEL_MODE (10=LP, 11=LN)
 const ICM_REG_DATA_START: u8 = 0x00; // 0x00..=0x05 accel LE, 0x06..=0x0B gyro LE
 const ICM_REG_PWR_MGMT0: u8 = 0x10;
 const ICM_REG_ACCEL_CONFIG0: u8 = 0x1B;
@@ -15,28 +20,43 @@ const ICM_REG_GYRO_CONFIG0: u8 = 0x1C;
 const ICM_REG_WHO_AM_I: u8 = 0x72;
 
 const ICM_WHO_AM_I_EXPECTED: u8 = 0x81;
-const ICM_ACCEL_CFG_2G_50HZ: u8 = 0x4B;
-const ICM_GYRO_CFG_1000DPS_50HZ: u8 = 0x2B;
-const ICM_PWR_ACCEL_GYRO_ON: u8 = 0x0A;
+const ICM_ACCEL_CFG_4G_200HZ: u8 = 0x38; // FS=3 (±4g) | ODR=8 (200 Hz)
+const ICM_GYRO_CFG_1000DPS_200HZ: u8 = 0x28; // FS=2 (±1000 dps) | ODR=8 (200 Hz)
+const ICM_PWR_ACCEL_GYRO_LN: u8 = 0x0F; // GYRO=LN (11) | ACCEL=LN (11)
 
-const ICM_ACCEL_LSB_PER_G: f32 = 16_384.0;
-const ICM_GYRO_LSB_PER_DPS: f32 = 32.8;
+const ICM_ACCEL_LSB_PER_G: f32 = 8_192.0; // ±4g -> 32768 / 4 = 8192 LSB/g
+const ICM_GYRO_LSB_PER_DPS: f32 = 32.8; // ±1000 dps -> 32.8 LSB/dps
 
 // --- ST LSM6DSR / LSM6DSO registers (7-bit address 0x6A) ---
+// Bitfields verified against ST LSM6DSR / LSM6DSO datasheet (XL_FS_MODE = 0):
+// - CTRL1_XL (0x10): [7:4] ODR_XL (0x50 = 208 Hz), [3:2] FS_XL (00=±2g, 01=±16g, 10=±4g, 11=±8g)
+// - CTRL2_G  (0x11): [7:4] ODR_G  (0x50 = 208 Hz), [3:2] FS_G  (00=±250, 01=±500, 10=±1000, 11=±2000 dps)
 const LSM_REG_WHO_AM_I: u8 = 0x0F;
 const LSM_REG_CTRL1_XL: u8 = 0x10;
 const LSM_REG_CTRL2_G: u8 = 0x11;
 const LSM_REG_CTRL3_C: u8 = 0x12;
 const LSM_REG_DATA_START: u8 = 0x22; // 0x22..=0x27 gyro LE, 0x28..=0x2D accel LE
 
-const LSM_CTRL1_XL_104HZ_2G: u8 = 0x40;
-const LSM_CTRL2_G_104HZ_1000DPS: u8 = 0x48;
-const LSM_CTRL3_C_BDU_IF_INC: u8 = 0x44;
+const LSM_CTRL1_XL_208HZ_4G: u8 = 0x58; // 208 Hz (0x50) | ±4g (0x08)
+const LSM_CTRL2_G_208HZ_1000DPS: u8 = 0x58; // 208 Hz (0x50) | ±1000 dps (0x08)
+const LSM_CTRL3_C_BDU_IF_INC: u8 = 0x44; // BDU | IF_INC
 
-const LSM_GYRO_DPS_PER_LSB: f32 = 0.035; // 35 mdps/LSB
-const LSM_ACCEL_G_PER_LSB: f32 = 0.000_061; // 0.061 mg/LSB
+const LSM_GYRO_DPS_PER_LSB: f32 = 0.035; // 35 mdps/LSB at ±1000 dps
+const LSM_ACCEL_G_PER_LSB: f32 = 0.000_122; // 0.122 mg/LSB at ±4g
 
 const DEG_TO_RAD: f32 = PI / 180.0;
+
+#[cfg(target_arch = "arm")]
+#[inline]
+fn driver_now_us() -> u64 {
+    orange_hal::time::now_us()
+}
+
+#[cfg(not(target_arch = "arm"))]
+#[inline]
+fn driver_now_us() -> u64 {
+    0
+}
 
 /// Detected or configured IMU backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +148,37 @@ pub enum SimMotionProfile {
     Manual,
 }
 
+/// Deterministic synthetic gesture motion bursts injectable into `SimulatedMotionSource`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimGestureBurst {
+    /// Crisp right-temple fingertip tap (~20 ms lateral `+X` impulse peaking ~1.65 g,
+    /// minimal angular velocity `< 10 dps`).
+    TempleTap,
+    /// Fast alternating horizontal yaw shake (`+180 / -190 / +165 dps` over 500 ms).
+    HeadShake,
+    /// Deliberate quick downward-then-upward pitch nod (`0 -> -11.5° -> 0°`,
+    /// `-90 dps` down then `+90 dps` up over 400 ms).
+    HeadNod,
+    /// Crisp rising head-up motion (`0 -> +25°`, hold, smooth return over 1.4 s).
+    HeadUp,
+    /// Crisp falling head-down motion (`0 -> -25°`, hold, smooth return over 1.4 s).
+    HeadDown,
+}
+
+impl SimGestureBurst {
+    /// Total duration of this synthetic motion burst in microseconds.
+    #[inline]
+    pub const fn duration_us(self) -> u64 {
+        match self {
+            SimGestureBurst::TempleTap => 25_000,
+            SimGestureBurst::HeadShake => 500_000,
+            SimGestureBurst::HeadNod => 400_000,
+            SimGestureBurst::HeadUp => 1_400_000,
+            SimGestureBurst::HeadDown => 1_400_000,
+        }
+    }
+}
+
 /// Deterministic, physically self-consistent 6-axis IMU simulator and test injector.
 ///
 /// Used as a fallback when no AP-side hardware IMU responds on `I2cBus::Bus1`
@@ -138,6 +189,7 @@ pub struct SimulatedMotionSource {
     origin_us: u64,
     gyro_bias_dps: [f32; 3],
     manual_sample: RawImuSample,
+    burst: Option<(SimGestureBurst, u64)>,
 }
 
 impl SimulatedMotionSource {
@@ -156,6 +208,7 @@ impl SimulatedMotionSource {
                 gz_dps: 0.0,
                 timestamp_us: origin_us,
             },
+            burst: None,
         }
     }
 
@@ -176,6 +229,61 @@ impl SimulatedMotionSource {
     #[inline]
     pub fn set_injected_gyro_bias(&mut self, bias_dps: [f32; 3]) {
         self.gyro_bias_dps = bias_dps;
+    }
+
+    /// Inject a one-shot synthetic gesture burst starting at `start_us`.
+    ///
+    /// While `timestamp_us` falls inside `[start_us, start_us + burst.duration_us())`,
+    /// `sample_at(timestamp_us)` synthesizes the burst motion; outside that window it
+    /// returns the normal configured `SimMotionProfile`.
+    #[inline]
+    pub fn inject_burst(&mut self, burst: SimGestureBurst, start_us: u64) {
+        self.burst = Some((burst, start_us));
+    }
+
+    /// Inject a synthetic crisp temple tap impulse starting at `start_us`.
+    #[inline]
+    pub fn inject_temple_tap(&mut self, start_us: u64) {
+        self.inject_burst(SimGestureBurst::TempleTap, start_us);
+    }
+
+    /// Inject a synthetic fast alternating yaw head shake starting at `start_us`.
+    #[inline]
+    pub fn inject_head_shake(&mut self, start_us: u64) {
+        self.inject_burst(SimGestureBurst::HeadShake, start_us);
+    }
+
+    /// Inject a synthetic deliberate down-then-up confirmation nod starting at `start_us`.
+    #[inline]
+    pub fn inject_head_nod(&mut self, start_us: u64) {
+        self.inject_burst(SimGestureBurst::HeadNod, start_us);
+    }
+
+    /// Inject a synthetic head-up wake motion (`0 -> +25° -> 0°`) starting at `start_us`.
+    #[inline]
+    pub fn inject_head_up(&mut self, start_us: u64) {
+        self.inject_burst(SimGestureBurst::HeadUp, start_us);
+    }
+
+    /// Inject a synthetic head-down wake motion (`0 -> -25° -> 0°`) starting at `start_us`.
+    #[inline]
+    pub fn inject_head_down(&mut self, start_us: u64) {
+        self.inject_burst(SimGestureBurst::HeadDown, start_us);
+    }
+
+    /// Clear any pending or active injected gesture burst.
+    #[inline]
+    pub fn clear_burst(&mut self) {
+        self.burst = None;
+    }
+
+    /// Currently configured gesture burst, if any.
+    #[inline]
+    pub const fn active_burst(&self) -> Option<SimGestureBurst> {
+        match self.burst {
+            Some((b, _)) => Some(b),
+            None => None,
+        }
     }
 
     /// Switch to `SimMotionProfile::Manual` and set an exact raw sample.
@@ -202,11 +310,124 @@ impl SimulatedMotionSource {
     /// Sample the motion source at the current hardware timestamp (`orange_hal::time::now_us()`).
     #[inline]
     pub fn read_now(&self) -> RawImuSample {
-        self.sample_at(now_us())
+        self.sample_at(driver_now_us())
     }
 
     /// Evaluate the motion source deterministically at an arbitrary timestamp in microseconds.
     pub fn sample_at(&self, timestamp_us: u64) -> RawImuSample {
+        if let Some((burst, start_us)) = self.burst
+            && timestamp_us >= start_us
+        {
+            let rel_us = timestamp_us - start_us;
+            if rel_us < burst.duration_us() {
+                return self.sample_burst(burst, rel_us, timestamp_us);
+            }
+        }
+
+        self.sample_profile_at(timestamp_us)
+    }
+
+    fn sample_burst(&self, burst: SimGestureBurst, rel_us: u64, timestamp_us: u64) -> RawImuSample {
+        let t = rel_us as f32 * 1e-6;
+        match burst {
+            SimGestureBurst::TempleTap => {
+                // Crisp ~20 ms fingertip impulse on right temple (+X) superimposed on current pose.
+                let mut base = self.sample_profile_at(timestamp_us);
+                if t <= 0.020 {
+                    let env = sinf(PI * (t / 0.020));
+                    base.ax_g += 1.65 * env;
+                    base.ay_g += 0.25 * env;
+                    base.az_g += 0.15 * env;
+                    // Tiny mechanical ring (< 6 dps) far below the 40 dps stillness gate.
+                    base.gz_dps += 4.5 * env;
+                }
+                base
+            }
+
+            SimGestureBurst::HeadShake => {
+                // 3-lobe alternating yaw shake: +180 dps (0..160ms), -190 dps (160..340ms),
+                // +165 dps (340..500ms). Pure yaw around vertical Z keeps gravity at [0, 0, 1g].
+                let wz = if t < 0.16 {
+                    180.0 * sinf(PI * (t / 0.16))
+                } else if t < 0.34 {
+                    -190.0 * sinf(PI * ((t - 0.16) / 0.18))
+                } else {
+                    165.0 * sinf(PI * ((t - 0.34) / 0.16))
+                };
+                let accel = gravity_body_from_pitch_roll(0.0, 0.0);
+                RawImuSample {
+                    ax_g: accel[0],
+                    ay_g: accel[1],
+                    az_g: accel[2],
+                    gx_dps: self.gyro_bias_dps[0],
+                    gy_dps: self.gyro_bias_dps[1],
+                    gz_dps: wz + self.gyro_bias_dps[2],
+                    timestamp_us,
+                }
+            }
+
+            SimGestureBurst::HeadNod => {
+                // Quick deliberate pitch down-then-up nod: 0 -> -11.5° (0..200ms) -> 0° (200..400ms).
+                // Peak rates: -90.3 dps down at t=100ms, +90.3 dps up at t=300ms.
+                let amp = -11.5_f32;
+                let (pitch, wx) = if t < 0.20 {
+                    let u = t / 0.20;
+                    let p = amp * 0.5 * (1.0 - cosf(PI * u));
+                    let w = amp * 0.5 * (PI / 0.20) * sinf(PI * u);
+                    (p, w)
+                } else {
+                    let u = (t - 0.20) / 0.20;
+                    let p = amp * 0.5 * (1.0 + cosf(PI * u));
+                    let w = -amp * 0.5 * (PI / 0.20) * sinf(PI * u);
+                    (p, w)
+                };
+                let accel = gravity_body_from_pitch_roll(pitch, 0.0);
+                RawImuSample {
+                    ax_g: accel[0],
+                    ay_g: accel[1],
+                    az_g: accel[2],
+                    gx_dps: wx + self.gyro_bias_dps[0],
+                    gy_dps: self.gyro_bias_dps[1],
+                    gz_dps: self.gyro_bias_dps[2],
+                    timestamp_us,
+                }
+            }
+
+            SimGestureBurst::HeadUp | SimGestureBurst::HeadDown => {
+                // Crisp 0 -> ±25° wake gesture (0..450ms), hold (450..900ms), return (900..1400ms).
+                let amp = if burst == SimGestureBurst::HeadUp {
+                    25.0_f32
+                } else {
+                    -25.0_f32
+                };
+                let (pitch, wx) = if t < 0.45 {
+                    let u = t / 0.45;
+                    let p = amp * 0.5 * (1.0 - cosf(PI * u));
+                    let w = amp * 0.5 * (PI / 0.45) * sinf(PI * u);
+                    (p, w)
+                } else if t < 0.90 {
+                    (amp, 0.0)
+                } else {
+                    let u = (t - 0.90) / 0.50;
+                    let p = amp * 0.5 * (1.0 + cosf(PI * u));
+                    let w = -amp * 0.5 * (PI / 0.50) * sinf(PI * u);
+                    (p, w)
+                };
+                let accel = gravity_body_from_pitch_roll(pitch, 0.0);
+                RawImuSample {
+                    ax_g: accel[0],
+                    ay_g: accel[1],
+                    az_g: accel[2],
+                    gx_dps: wx + self.gyro_bias_dps[0],
+                    gy_dps: self.gyro_bias_dps[1],
+                    gz_dps: self.gyro_bias_dps[2],
+                    timestamp_us,
+                }
+            }
+        }
+    }
+
+    fn sample_profile_at(&self, timestamp_us: u64) -> RawImuSample {
         if self.profile == SimMotionProfile::Manual {
             let mut s = self.manual_sample;
             s.timestamp_us = timestamp_us;
@@ -337,23 +558,27 @@ impl ImuDriver {
     /// Call `enable_simulated(...)` or use `probe_or_simulated(...)` to engage the fallback.
     pub fn probe_and_init(bus: I2cBus) -> Self {
         let i2c = BesI2c::new(bus);
-        let sim = SimulatedMotionSource::new(SimMotionProfile::Stationary, now_us());
+        let sim = SimulatedMotionSource::new(SimMotionProfile::Stationary, driver_now_us());
 
         // 1. Probe TDK ICM45608 at 0x68 (WHO_AM_I reg 0x72 == 0x81)
         if let Ok(id) = i2c.read_reg(IMU_TDK_ICM45608, ICM_REG_WHO_AM_I)
             && id == ICM_WHO_AM_I_EXPECTED
         {
             let ok = i2c
-                .write_reg(IMU_TDK_ICM45608, ICM_REG_ACCEL_CONFIG0, ICM_ACCEL_CFG_2G_50HZ)
+                .write_reg(
+                    IMU_TDK_ICM45608,
+                    ICM_REG_ACCEL_CONFIG0,
+                    ICM_ACCEL_CFG_4G_200HZ,
+                )
                 .and_then(|()| {
                     i2c.write_reg(
                         IMU_TDK_ICM45608,
                         ICM_REG_GYRO_CONFIG0,
-                        ICM_GYRO_CFG_1000DPS_50HZ,
+                        ICM_GYRO_CFG_1000DPS_200HZ,
                     )
                 })
                 .and_then(|()| {
-                    i2c.write_reg(IMU_TDK_ICM45608, ICM_REG_PWR_MGMT0, ICM_PWR_ACCEL_GYRO_ON)
+                    i2c.write_reg(IMU_TDK_ICM45608, ICM_REG_PWR_MGMT0, ICM_PWR_ACCEL_GYRO_LN)
                 })
                 .is_ok();
 
@@ -375,10 +600,14 @@ impl ImuDriver {
             let ok = i2c
                 .write_reg(IMU_ST_LSM6DSR, LSM_REG_CTRL3_C, LSM_CTRL3_C_BDU_IF_INC)
                 .and_then(|()| {
-                    i2c.write_reg(IMU_ST_LSM6DSR, LSM_REG_CTRL1_XL, LSM_CTRL1_XL_104HZ_2G)
+                    i2c.write_reg(IMU_ST_LSM6DSR, LSM_REG_CTRL1_XL, LSM_CTRL1_XL_208HZ_4G)
                 })
                 .and_then(|()| {
-                    i2c.write_reg(IMU_ST_LSM6DSR, LSM_REG_CTRL2_G, LSM_CTRL2_G_104HZ_1000DPS)
+                    i2c.write_reg(
+                        IMU_ST_LSM6DSR,
+                        LSM_REG_CTRL2_G,
+                        LSM_CTRL2_G_208HZ_1000DPS,
+                    )
                 })
                 .is_ok();
 
@@ -416,14 +645,14 @@ impl ImuDriver {
             i2c: None,
             kind: ImuKind::Simulated,
             who_am_i: 0,
-            sim: SimulatedMotionSource::new(profile, now_us()),
+            sim: SimulatedMotionSource::new(profile, driver_now_us()),
         }
     }
 
     /// Switch this driver into `ImuKind::Simulated` mode with the requested motion profile.
     pub fn enable_simulated(&mut self, profile: SimMotionProfile) {
         self.kind = ImuKind::Simulated;
-        self.sim.set_profile(profile, now_us());
+        self.sim.set_profile(profile, driver_now_us());
     }
 
     /// Active IMU backend type.
@@ -467,7 +696,7 @@ impl ImuDriver {
         let i2c = self.i2c.as_ref().ok_or(I2cError::InvalidBus)?;
         let mut buf = [0u8; 12];
         i2c.write_read(IMU_TDK_ICM45608, &[ICM_REG_DATA_START], &mut buf)?;
-        let ts = now_us();
+        let ts = driver_now_us();
 
         let ax = i16::from_le_bytes([buf[0], buf[1]]) as f32 / ICM_ACCEL_LSB_PER_G;
         let ay = i16::from_le_bytes([buf[2], buf[3]]) as f32 / ICM_ACCEL_LSB_PER_G;
@@ -491,7 +720,7 @@ impl ImuDriver {
         let i2c = self.i2c.as_ref().ok_or(I2cError::InvalidBus)?;
         let mut buf = [0u8; 12];
         i2c.write_read(IMU_ST_LSM6DSR, &[LSM_REG_DATA_START], &mut buf)?;
-        let ts = now_us();
+        let ts = driver_now_us();
 
         let gx = i16::from_le_bytes([buf[0], buf[1]]) as f32 * LSM_GYRO_DPS_PER_LSB;
         let gy = i16::from_le_bytes([buf[2], buf[3]]) as f32 * LSM_GYRO_DPS_PER_LSB;
@@ -509,5 +738,33 @@ impl ImuDriver {
             gz_dps: gz,
             timestamp_us: ts,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imu_register_encodings_match_4g_200hz_datasheets() {
+        // ICM45608: ACCEL_CONFIG0 [6:4]=3 (±4g), [3:0]=8 (200 Hz) => 0x38, 8192 LSB/g
+        assert_eq!(ICM_ACCEL_CFG_4G_200HZ, 0x38);
+        assert_eq!(ICM_ACCEL_CFG_4G_200HZ >> 4, 0x03);
+        assert_eq!(ICM_ACCEL_CFG_4G_200HZ & 0x0F, 0x08);
+        assert!((ICM_ACCEL_LSB_PER_G - 8192.0).abs() < 1e-3);
+
+        // ICM45608: GYRO_CONFIG0 [7:4]=2 (±1000 dps), [3:0]=8 (200 Hz) => 0x28
+        assert_eq!(ICM_GYRO_CFG_1000DPS_200HZ, 0x28);
+        assert_eq!(ICM_GYRO_CFG_1000DPS_200HZ >> 4, 0x02);
+        assert_eq!(ICM_GYRO_CFG_1000DPS_200HZ & 0x0F, 0x08);
+        assert_eq!(ICM_PWR_ACCEL_GYRO_LN, 0x0F);
+
+        // ST LSM6DSR/O: CTRL1_XL = 208 Hz (0x50) | ±4g (0x08) => 0x58, 0.122 mg/LSB
+        assert_eq!(LSM_CTRL1_XL_208HZ_4G, 0x58);
+        assert!((LSM_ACCEL_G_PER_LSB - 0.000_122).abs() < 1e-7);
+
+        // ST LSM6DSR/O: CTRL2_G = 208 Hz (0x50) | ±1000 dps (0x08) => 0x58, 35 mdps/LSB
+        assert_eq!(LSM_CTRL2_G_208HZ_1000DPS, 0x58);
+        assert!((LSM_GYRO_DPS_PER_LSB - 0.035).abs() < 1e-6);
     }
 }
