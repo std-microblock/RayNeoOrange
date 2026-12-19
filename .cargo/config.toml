@@ -1,0 +1,9 @@
+[build]
+target = "thumbv8m.main-none-eabihf"
+
+[target."thumbv8m.main-none-eabihf"]
+linker = "rust-lld"
+rustflags = [
+    "-C", "linker-flavor=ld.lld",
+    "-C", "target-cpu=cortex-m55",
+]

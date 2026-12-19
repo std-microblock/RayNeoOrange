@@ -1,0 +1,493 @@
+//! BEST1700 SPI NAND Flash driver (`0x4019_8000`) + `NAND_CACHE` (`0x3400_0000`).
+//!
+//! Hardware model verified against `BesFlashController.cs` (`BesNandController`):
+//! - Controller MMIO base: `0x4019_8000`
+//! - Cache RAM window: `0x3400_0000` (holds 2048 B data + 128 B spare of the loaded page)
+//! - Expected JEDEC ID (`0x9F`): `[0xC8, 0x81, 0xC8]` (GigaDevice 128 MiB SPI NAND)
+//! - Geometry: 1024 blocks × 64 pages/block × (2048 B data + 128 B spare) = 128 MiB (65,536 pages)
+//!
+//! Write safety:
+//! - Default type is [`NandFlash<ReadOnly>`]; erase/program methods exist ONLY on
+//!   [`NandFlash<RescueWritable>`] and refuse `nand_map` (block 0), `nand_ota` (BOOT2 rollback
+//!   backup), and `nand_spare`.
+
+use core::marker::PhantomData;
+
+use orange_pac::{base, read8, read32, write8, write32};
+
+use crate::guard::{self, FlashMode, ReadOnly, RescueWritable, StorageError};
+
+// Controller register offsets (from `orange_pac::base::NAND_CTRL` = 0x4019_8000)
+const REG_CMD: u32 = 0x00;
+const REG_CONFIG: u32 = 0x04;
+const REG_TX_FIFO: u32 = 0x08;
+const REG_STATUS: u32 = 0x0C;
+const REG_RX_FIFO: u32 = 0x10;
+const REG_FIFO_CLR: u32 = 0x18;
+
+const STATUS_BUSY: u32 = 1 << 0;
+const STATUS_RX_EMPTY: u32 = 1 << 3;
+const STATUS_TX_FREE_SHIFT: u32 = 9;
+const STATUS_TX_FREE_MASK: u32 = 0x1F;
+
+const CONFIG_EXT_CMD: u32 = 1 << 0;
+const CONFIG_COUNT_SHIFT: u32 = 12;
+const CONFIG_COUNT_MASK: u32 = 0x1FFF;
+
+const CMD_EXT_RX_EN: u32 = 1 << 8;
+const CMD_EXT_COUNT_SHIFT: u32 = 13;
+
+const FIFO_CLR_RX: u32 = 1 << 0;
+const FIFO_CLR_TX: u32 = 1 << 1;
+
+// SPI NAND opcodes (matching `BesNandController.cs`)
+const OP_WREN: u8 = 0x06;
+const OP_RDID: u8 = 0x9F;
+const OP_GET_FEATURE: u8 = 0x0F;
+const OP_PAGE_READ: u8 = 0x13;
+const OP_READ_CACHE: u8 = 0x03;
+const OP_PROGRAM_LOAD: u8 = 0x02;
+const OP_PROGRAM_EXEC: u8 = 0x10;
+const OP_BLOCK_ERASE: u8 = 0xD8;
+
+// SPI NAND feature register addresses
+pub const FEATURE_PROTECT: u8 = 0xA0;
+pub const FEATURE_CONFIG: u8 = 0xB0;
+pub const FEATURE_STATUS: u8 = 0xC0;
+
+const NAND_STATUS_OIP: u8 = 1 << 0;
+const NAND_STATUS_E_FAIL: u8 = 1 << 2;
+const NAND_STATUS_P_FAIL: u8 = 1 << 3;
+
+const SPIN_TIMEOUT: u32 = 2_000_000;
+
+/// Main data bytes per SPI NAND page (2 KiB).
+pub const PAGE_SIZE: usize = 2048;
+/// Out-of-band spare bytes per SPI NAND page (128 B).
+pub const SPARE_SIZE: usize = 128;
+/// Total raw page size (data + spare = 2176 B).
+pub const RAW_PAGE_SIZE: usize = PAGE_SIZE + SPARE_SIZE;
+/// Number of pages per erase block (64 pages = 128 KiB).
+pub const PAGES_PER_BLOCK: u32 = 64;
+/// Total erase blocks in the 128 MiB device.
+pub const TOTAL_BLOCKS: u32 = 1024;
+/// Total addressable pages (`TOTAL_BLOCKS * PAGES_PER_BLOCK` = 65,536).
+pub const TOTAL_PAGES: u32 = TOTAL_BLOCKS * PAGES_PER_BLOCK;
+/// Erase block size in main data bytes (128 KiB).
+pub const BLOCK_SIZE_BYTES: u32 = PAGES_PER_BLOCK * (PAGE_SIZE as u32);
+/// Total usable main-data capacity in bytes (128 MiB).
+pub const TOTAL_SIZE_BYTES: u32 = TOTAL_PAGES * (PAGE_SIZE as u32);
+/// Expected GigaDevice SPI NAND JEDEC ID on RayNeo iO.
+pub const EXPECTED_JEDEC_ID: [u8; 3] = [0xC8, 0x81, 0xC8];
+/// Hardware NAND page cache MMIO window (`0x3400_0000`).
+pub const NAND_CACHE_BASE: u32 = base::NAND_CACHE;
+
+/// Descriptor for one partition in the 128 MiB SPI NAND flash (page units).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NandPartition {
+    pub name: &'static str,
+    pub start_page: u32,
+    pub page_count: u32,
+    pub write_protected: bool,
+}
+
+impl NandPartition {
+    /// Exclusive end page index.
+    #[inline]
+    pub const fn end_page(&self) -> u32 {
+        self.start_page + self.page_count
+    }
+
+    /// Usable main-data partition size in bytes.
+    #[inline]
+    pub const fn size_bytes(&self) -> u32 {
+        self.page_count * (PAGE_SIZE as u32)
+    }
+
+    /// Returns `true` if `page` lies inside `[self.start_page, self.end_page())`.
+    #[inline]
+    pub const fn contains_page(&self, page: u32) -> bool {
+        page >= self.start_page && page < self.end_page()
+    }
+}
+
+/// Complete 7-partition BEST1700 SPI NAND table (128 MiB = 65,536 pages, verified against
+/// StrixOS `nand_partition` table and `BesNandController.cs`).
+pub const NAND_PARTITIONS: [NandPartition; 7] = [
+    NandPartition { name: "nand_map",        start_page: 0x0000, page_count: 0x0040, write_protected: true  },
+    NandPartition { name: "nand_font",       start_page: 0x0040, page_count: 0x2800, write_protected: false },
+    NandPartition { name: "nand_resource_a", start_page: 0x2840, page_count: 0x1400, write_protected: false },
+    NandPartition { name: "nand_ota",        start_page: 0x3C40, page_count: 0x2400, write_protected: true  },
+    NandPartition { name: "nand_resource_b", start_page: 0x6040, page_count: 0x1400, write_protected: false },
+    NandPartition { name: "nand_data",       start_page: 0x7440, page_count: 0x86C0, write_protected: false },
+    NandPartition { name: "nand_spare",      start_page: 0xFB00, page_count: 0x0500, write_protected: true  },
+];
+
+/// Type-state guarded driver for the BEST1700 SPI NAND controller (`0x4019_8000`).
+///
+/// Defaults to [`ReadOnly`], making NAND erases and writes impossible unless explicitly
+/// unlocked via [`RescueWritable`].
+pub struct NandFlash<Mode: FlashMode = ReadOnly> {
+    _mode: PhantomData<Mode>,
+}
+
+impl Default for NandFlash<ReadOnly> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NandFlash<ReadOnly> {
+    /// Create a read-only SPI NAND driver handle (safe for all normal and Trial boots).
+    #[inline]
+    pub const fn new() -> Self {
+        Self { _mode: PhantomData }
+    }
+
+    /// Upgrade this handle to [`RescueWritable`] mode using an explicit capability token.
+    #[inline]
+    pub const fn into_rescue(self, _token: RescueWritable) -> NandFlash<RescueWritable> {
+        NandFlash { _mode: PhantomData }
+    }
+}
+
+impl NandFlash<RescueWritable> {
+    /// Construct a rescue-writable SPI NAND handle directly from a [`RescueWritable`] token.
+    #[inline]
+    pub const fn new_rescue(_token: RescueWritable) -> Self {
+        Self { _mode: PhantomData }
+    }
+
+    /// Relinquish write privileges and downgrade back to [`ReadOnly`].
+    #[inline]
+    pub const fn into_read_only(self) -> NandFlash<ReadOnly> {
+        NandFlash { _mode: PhantomData }
+    }
+}
+
+// ============================================================================
+// Low-level Controller Helpers
+// ============================================================================
+
+#[inline]
+fn wait_ctrl_idle() -> Result<(), StorageError> {
+    let mut spins = 0u32;
+    while unsafe { (read32(base::NAND_CTRL + REG_STATUS) & STATUS_BUSY) != 0 } {
+        spins += 1;
+        if spins >= SPIN_TIMEOUT {
+            return Err(StorageError::Timeout);
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn read_rx_byte() -> Result<u8, StorageError> {
+    let mut spins = 0u32;
+    while unsafe { (read32(base::NAND_CTRL + REG_STATUS) & STATUS_RX_EMPTY) != 0 } {
+        spins += 1;
+        if spins >= SPIN_TIMEOUT {
+            return Err(StorageError::Timeout);
+        }
+    }
+    Ok(unsafe { read8(base::NAND_CTRL + REG_RX_FIFO) })
+}
+
+#[inline]
+fn write_tx_byte(byte: u8) -> Result<(), StorageError> {
+    let mut spins = 0u32;
+    while unsafe {
+        ((read32(base::NAND_CTRL + REG_STATUS) >> STATUS_TX_FREE_SHIFT) & STATUS_TX_FREE_MASK) == 0
+    } {
+        spins += 1;
+        if spins >= SPIN_TIMEOUT {
+            return Err(StorageError::Timeout);
+        }
+    }
+    unsafe { write8(base::NAND_CTRL + REG_TX_FIFO, byte) };
+    Ok(())
+}
+
+fn get_feature_inner(feature_addr: u8) -> Result<u8, StorageError> {
+    wait_ctrl_idle()?;
+    let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
+    unsafe {
+        write32(base::NAND_CTRL + REG_FIFO_CLR, FIFO_CLR_RX | FIFO_CLR_TX);
+        write8(base::NAND_CTRL + REG_TX_FIFO, feature_addr);
+        let ext_cfg = (cfg & !(CONFIG_COUNT_MASK << CONFIG_COUNT_SHIFT))
+            | (1u32 << CONFIG_COUNT_SHIFT)
+            | CONFIG_EXT_CMD;
+        write32(base::NAND_CTRL + REG_CONFIG, ext_cfg);
+        write32(
+            base::NAND_CTRL + REG_CMD,
+            (OP_GET_FEATURE as u32) | CMD_EXT_RX_EN | (1u32 << CMD_EXT_COUNT_SHIFT),
+        );
+    }
+    let res = wait_ctrl_idle().and_then(|()| read_rx_byte());
+    unsafe {
+        write32(base::NAND_CTRL + REG_CONFIG, cfg & !CONFIG_EXT_CMD);
+    }
+    res
+}
+
+fn wait_oip_clear() -> Result<u8, StorageError> {
+    let mut polls = 0u32;
+    while polls < SPIN_TIMEOUT {
+        let st = get_feature_inner(FEATURE_STATUS)?;
+        if (st & NAND_STATUS_OIP) == 0 {
+            return Ok(st);
+        }
+        polls += 1;
+    }
+    Err(StorageError::Timeout)
+}
+
+fn load_page_to_cache_inner(page_idx: u32) -> Result<(), StorageError> {
+    wait_ctrl_idle()?;
+    let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
+    unsafe {
+        write32(base::NAND_CTRL + REG_FIFO_CLR, FIFO_CLR_RX | FIFO_CLR_TX);
+        write32(
+            base::NAND_CTRL + REG_CONFIG,
+            cfg & !(CONFIG_COUNT_MASK << CONFIG_COUNT_SHIFT) & !CONFIG_EXT_CMD,
+        );
+        write32(
+            base::NAND_CTRL + REG_CMD,
+            (OP_PAGE_READ as u32) | ((page_idx & 0xFFFF) << 8),
+        );
+    }
+    wait_ctrl_idle()?;
+    let _ = wait_oip_clear()?;
+    Ok(())
+}
+
+fn read_from_cache_inner(col: u16, out: &mut [u8]) -> Result<(), StorageError> {
+    let count = u32::try_from(out.len()).map_err(|_| StorageError::OutOfBounds)?;
+    if count > CONFIG_COUNT_MASK {
+        return Err(StorageError::OutOfBounds);
+    }
+    wait_ctrl_idle()?;
+    let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
+    unsafe {
+        write32(base::NAND_CTRL + REG_FIFO_CLR, FIFO_CLR_RX);
+        let read_cfg = (cfg & !(CONFIG_COUNT_MASK << CONFIG_COUNT_SHIFT) & !CONFIG_EXT_CMD)
+            | (count << CONFIG_COUNT_SHIFT);
+        write32(base::NAND_CTRL + REG_CONFIG, read_cfg);
+        write32(
+            base::NAND_CTRL + REG_CMD,
+            (OP_READ_CACHE as u32) | (((col as u32) & 0x0FFF) << 8),
+        );
+    }
+    let mut res = Ok(());
+    for byte in out.iter_mut() {
+        match read_rx_byte() {
+            Ok(b) => *byte = b,
+            Err(e) => {
+                res = Err(e);
+                break;
+            }
+        }
+    }
+    let idle = wait_ctrl_idle();
+    unsafe {
+        write32(base::NAND_CTRL + REG_CONFIG, cfg & !CONFIG_EXT_CMD);
+    }
+    res.and(idle)
+}
+
+// ============================================================================
+// Read & Probe Operations (Available in ALL Modes: ReadOnly & RescueWritable)
+// ============================================================================
+
+impl<M: FlashMode> NandFlash<M> {
+    /// Returns the static 7-entry BEST1700 SPI NAND partition table.
+    #[inline]
+    pub const fn partition_table() -> &'static [NandPartition; 7] {
+        &NAND_PARTITIONS
+    }
+
+    /// Look up the NAND partition containing `page_idx`.
+    pub const fn find_partition(page_idx: u32) -> Option<&'static NandPartition> {
+        let mut i = 0;
+        while i < NAND_PARTITIONS.len() {
+            if NAND_PARTITIONS[i].contains_page(page_idx) {
+                return Some(&NAND_PARTITIONS[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Look up a NAND partition by name (e.g. `"nand_font"`, `"nand_ota"`, `"nand_data"`).
+    pub fn partition_by_name(name: &str) -> Option<&'static NandPartition> {
+        NAND_PARTITIONS.iter().find(|p| p.name == name)
+    }
+
+    /// Probe the 3-byte SPI NAND JEDEC ID (`cmd 0x9F`) via `0x4019_8000`.
+    ///
+    /// Expected result on RayNeo iO: `[0xC8, 0x81, 0xC8]`.
+    pub fn probe_jedec_id(&self) -> [u8; 3] {
+        critical_section::with(|_| {
+            let mut id = [0u8; 3];
+            if wait_ctrl_idle().is_err() {
+                return id;
+            }
+            let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
+            unsafe {
+                write32(base::NAND_CTRL + REG_FIFO_CLR, FIFO_CLR_RX | FIFO_CLR_TX);
+                // EXT_CMD (bit 0 = 1): REG_CONFIG[24:12] is TX_LEN (0 for 0x9F RDID).
+                let ext_cfg =
+                    (cfg & !(CONFIG_COUNT_MASK << CONFIG_COUNT_SHIFT)) | CONFIG_EXT_CMD;
+                write32(base::NAND_CTRL + REG_CONFIG, ext_cfg);
+                write32(
+                    base::NAND_CTRL + REG_CMD,
+                    (OP_RDID as u32) | CMD_EXT_RX_EN | (3u32 << CMD_EXT_COUNT_SHIFT),
+                );
+            }
+            for slot in &mut id {
+                if let Ok(b) = read_rx_byte() {
+                    *slot = b;
+                }
+            }
+            let _ = wait_ctrl_idle();
+            unsafe {
+                write32(base::NAND_CTRL + REG_CONFIG, cfg & !CONFIG_EXT_CMD);
+            }
+            id
+        })
+    }
+
+    /// Read one SPI NAND feature register (`0x0F`, e.g. `FEATURE_STATUS = 0xC0`).
+    pub fn get_feature(&self, feature_addr: u8) -> Result<u8, StorageError> {
+        critical_section::with(|_| get_feature_inner(feature_addr))
+    }
+
+    /// Read one full 2048-byte main data page (`page_idx` in `0..65536`) using
+    /// `0x13` (Page Read to Cache) followed by `0x03` (Read From Cache).
+    pub fn read_page(&self, page_idx: u32, out: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        if page_idx >= TOTAL_PAGES {
+            return Err(StorageError::OutOfBounds);
+        }
+        critical_section::with(|_| {
+            load_page_to_cache_inner(page_idx)?;
+            read_from_cache_inner(0, out)
+        })
+    }
+
+    /// Read the 128-byte spare (OOB) region of `page_idx` using `0x13` + `0x03` at column 2048.
+    pub fn read_spare(
+        &self,
+        page_idx: u32,
+        out: &mut [u8; SPARE_SIZE],
+    ) -> Result<(), StorageError> {
+        if page_idx >= TOTAL_PAGES {
+            return Err(StorageError::OutOfBounds);
+        }
+        critical_section::with(|_| {
+            load_page_to_cache_inner(page_idx)?;
+            read_from_cache_inner(PAGE_SIZE as u16, out)
+        })
+    }
+}
+
+// ============================================================================
+// Rescue-Only Write Operations (ONLY on NandFlash<RescueWritable>)
+// ============================================================================
+
+impl NandFlash<RescueWritable> {
+    /// Erase one 64-page (128 KiB) NAND block (`block_idx` in `0..1024`) via `0x06` + `0xD8`.
+    ///
+    /// Unconditionally refuses protected NAND partitions (`nand_map`, `nand_ota`, `nand_spare`).
+    pub fn erase_block(&mut self, block_idx: u32) -> Result<(), StorageError> {
+        if block_idx >= TOTAL_BLOCKS {
+            return Err(StorageError::OutOfBounds);
+        }
+        let first_page = block_idx * PAGES_PER_BLOCK;
+        guard::check_nand_write_pages(first_page, PAGES_PER_BLOCK)?;
+
+        orange_boot::watchdog_feed();
+        let res = critical_section::with(|_| {
+            wait_ctrl_idle()?;
+            let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
+            unsafe {
+                write32(base::NAND_CTRL + REG_CONFIG, cfg & !CONFIG_EXT_CMD);
+                write32(base::NAND_CTRL + REG_CMD, OP_WREN as u32);
+            }
+            wait_ctrl_idle()?;
+            unsafe {
+                write32(
+                    base::NAND_CTRL + REG_CMD,
+                    (OP_BLOCK_ERASE as u32) | ((first_page & 0xFFFF) << 8),
+                );
+            }
+            wait_ctrl_idle()?;
+            let status = wait_oip_clear()?;
+            unsafe {
+                write32(base::NAND_CTRL + REG_CONFIG, cfg & !CONFIG_EXT_CMD);
+            }
+            if (status & NAND_STATUS_E_FAIL) != 0 {
+                return Err(StorageError::DeviceFault);
+            }
+            Ok(())
+        });
+        orange_boot::watchdog_feed();
+        res
+    }
+
+    /// Program one 2048-byte main data page (`page_idx` in `0..65536`) via `0x02` (Program Load),
+    /// `0x06` (WREN), and `0x10` (Program Execute).
+    ///
+    /// Unconditionally refuses protected NAND partitions (`nand_map`, `nand_ota`, `nand_spare`).
+    pub fn program_page(
+        &mut self,
+        page_idx: u32,
+        data: &[u8; PAGE_SIZE],
+    ) -> Result<(), StorageError> {
+        guard::check_nand_write_pages(page_idx, 1)?;
+
+        orange_boot::watchdog_feed();
+        let res = critical_section::with(|_| {
+            wait_ctrl_idle()?;
+            let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
+            unsafe {
+                write32(base::NAND_CTRL + REG_FIFO_CLR, FIFO_CLR_RX | FIFO_CLR_TX);
+                let load_cfg = (cfg & !(CONFIG_COUNT_MASK << CONFIG_COUNT_SHIFT) & !CONFIG_EXT_CMD)
+                    | ((PAGE_SIZE as u32) << CONFIG_COUNT_SHIFT);
+                write32(base::NAND_CTRL + REG_CONFIG, load_cfg);
+                write32(base::NAND_CTRL + REG_CMD, OP_PROGRAM_LOAD as u32);
+            }
+            for &b in data.iter() {
+                if let Err(e) = write_tx_byte(b) {
+                    unsafe {
+                        write32(base::NAND_CTRL + REG_CONFIG, cfg & !CONFIG_EXT_CMD);
+                    }
+                    return Err(e);
+                }
+            }
+            wait_ctrl_idle()?;
+            unsafe {
+                write32(base::NAND_CTRL + REG_CONFIG, cfg & !CONFIG_EXT_CMD);
+                write32(base::NAND_CTRL + REG_CMD, OP_WREN as u32);
+            }
+            wait_ctrl_idle()?;
+            unsafe {
+                write32(
+                    base::NAND_CTRL + REG_CMD,
+                    (OP_PROGRAM_EXEC as u32) | ((page_idx & 0xFFFF) << 8),
+                );
+            }
+            wait_ctrl_idle()?;
+            let status = wait_oip_clear()?;
+            unsafe {
+                write32(base::NAND_CTRL + REG_CONFIG, cfg & !CONFIG_EXT_CMD);
+            }
+            if (status & NAND_STATUS_P_FAIL) != 0 {
+                return Err(StorageError::DeviceFault);
+            }
+            Ok(())
+        });
+        orange_boot::watchdog_feed();
+        res
+    }
+}

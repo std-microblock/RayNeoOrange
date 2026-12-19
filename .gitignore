@@ -1,0 +1,8 @@
+/target/
+crates/*/target/
+**/__pycache__/
+*.pyc
+*.bin
+*.elf
+*.pgm
+*.log

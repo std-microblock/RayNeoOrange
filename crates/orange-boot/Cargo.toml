@@ -1,0 +1,10 @@
+[package]
+name = "orange-boot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orange-pac.workspace = true
+orange-hal.workspace = true
+cortex-m.workspace = true

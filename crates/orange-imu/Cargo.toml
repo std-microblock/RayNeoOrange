@@ -1,0 +1,13 @@
+[package]
+name = "orange-imu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orange-pac.workspace = true
+orange-hal.workspace = true
+embassy-sync.workspace = true
+embassy-time.workspace = true
+heapless.workspace = true
+libm.workspace = true

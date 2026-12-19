@@ -1,0 +1,26 @@
+[package]
+name = "orange-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["hardware"]
+hardware = [
+    "dep:orange-pac",
+    "dep:orange-hal",
+    "dep:cortex-m",
+    "dep:embassy-sync",
+    "dep:embassy-time",
+]
+
+[dependencies]
+libm.workspace = true
+embedded-graphics-core.workspace = true
+embedded-graphics.workspace = true
+
+orange-pac = { workspace = true, optional = true }
+orange-hal = { workspace = true, optional = true }
+cortex-m = { workspace = true, optional = true }
+embassy-sync = { workspace = true, optional = true }
+embassy-time = { workspace = true, optional = true }

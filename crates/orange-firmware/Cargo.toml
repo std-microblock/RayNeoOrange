@@ -1,0 +1,31 @@
+[package]
+name = "orange-firmware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Renode automated rollback verification hooks (NEVER enabled in default/release builds!)
+test-short-trial = []
+test-fault = []
+test-hang = []
+
+[dependencies]
+orange-pac.workspace = true
+orange-hal.workspace = true
+orange-boot.workspace = true
+orange-display.workspace = true
+orange-gpu = { workspace = true }
+orange-ui.workspace = true
+orange-bt.workspace = true
+orange-imu.workspace = true
+orange-sensors.workspace = true
+orange-storage.workspace = true
+embassy-executor.workspace = true
+embassy-futures.workspace = true
+embassy-time.workspace = true
+embassy-sync.workspace = true
+critical-section.workspace = true
+cortex-m.workspace = true
+heapless.workspace = true

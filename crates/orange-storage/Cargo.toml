@@ -1,0 +1,12 @@
+[package]
+name = "orange-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orange-pac.workspace = true
+orange-hal.workspace = true
+orange-boot.workspace = true
+critical-section.workspace = true
+heapless.workspace = true

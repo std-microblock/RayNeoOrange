@@ -1,0 +1,13 @@
+[package]
+name = "orange-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orange-display.workspace = true
+orange-gpu = { workspace = true }
+embedded-graphics.workspace = true
+embedded-graphics-core.workspace = true
+heapless.workspace = true
+libm.workspace = true

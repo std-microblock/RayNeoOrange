@@ -1,0 +1,15 @@
+[package]
+name = "orange-bt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orange-pac.workspace = true
+orange-hal.workspace = true
+cortex-m.workspace = true
+critical-section.workspace = true
+embassy-sync.workspace = true
+embassy-time.workspace = true
+embassy-futures.workspace = true
+heapless.workspace = true

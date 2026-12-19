@@ -1,0 +1,15 @@
+[package]
+name = "orange-hal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orange-pac.workspace = true
+cortex-m.workspace = true
+critical-section.workspace = true
+embassy-time.workspace = true
+embassy-time-driver.workspace = true
+embassy-time-queue-utils.workspace = true
+embassy-sync.workspace = true
+embedded-hal.workspace = true

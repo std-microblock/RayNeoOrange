@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/orange-pac",
+    "crates/orange-hal",
+    "crates/orange-boot",
+    "crates/orange-display",
+    "crates/orange-gpu",
+    "crates/orange-ui",
+    "crates/orange-bt",
+    "crates/orange-imu",
+    "crates/orange-sensors",
+    "crates/orange-storage",
+    "crates/orange-firmware",
+    "crates/orange-mux",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+cortex-m = { version = "0.7.10", features = ["critical-section-single-core"] }
+critical-section = "1.2.0"
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt"] }
+embassy-time = { version = "0.5.2", features = ["tick-hz-1_000_000"] }
+embassy-time-driver = { version = "0.2.3", features = ["tick-hz-1_000_000"] }
+embassy-time-queue-utils = "0.3.0"
+embassy-sync = "0.9.0"
+embassy-futures = "0.1.2"
+embedded-graphics = "0.8.2"
+embedded-graphics-core = "0.4.0"
+embedded-hal = "1.0.0"
+heapless = "0.9.4"
+libm = "0.2.16"
+
+orange-pac = { path = "crates/orange-pac" }
+orange-hal = { path = "crates/orange-hal" }
+orange-boot = { path = "crates/orange-boot" }
+orange-display = { path = "crates/orange-display" }
+orange-gpu = { path = "crates/orange-gpu" }
+orange-ui = { path = "crates/orange-ui" }
+orange-bt = { path = "crates/orange-bt" }
+orange-imu = { path = "crates/orange-imu" }
+orange-sensors = { path = "crates/orange-sensors" }
+orange-storage = { path = "crates/orange-storage" }
+
+[profile.dev]
+opt-level = "s"
+debug = 2
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = 2
+
+[profile.release.package.orange-gpu]
+opt-level = 3
