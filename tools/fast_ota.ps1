@@ -1,16 +1,20 @@
-<#
+﻿<#
 .SYNOPSIS
     Build, pack, and flash RayNeoOrange Rust firmware over 5-second BLE Fast OTA.
 
 .DESCRIPTION
     Compiles `orange-firmware` (external static BTRD radio, linked at 0x10A92000),
     packs the ~167 KiB `orange-payload.bin` with ORNG CRC-32 header, pushes it to
-    the connected Android companion phone, triggers `fast_ota`, and optionally
-    verifies the freshly rebooted glasses with `watch_orange`.
+    the connected Android companion phone (mirroring to both `com.rayneoorange.os`
+    and `/sdcard/Download/RayNeoOrange/` so either companion app can flash it directly),
+    triggers `fast_ota` on `-CompanionPkg`, and optionally verifies the freshly
+    rebooted glasses with `watch_orange`.
 
 .EXAMPLE
     .\tools\fast_ota.ps1
     .\tools\fast_ota.ps1 -Version "0.1.0-imu-test"
+    .\tools\fast_ota.ps1 -CompanionPkg com.rayneoorange.os
+    .\tools\fast_ota.ps1 -CompanionPkg com.rayneoorange.os -WatchOnly
     .\tools\fast_ota.ps1 -NoFlash
 #>
 [CmdletBinding()]
@@ -18,8 +22,11 @@ param(
     [string]$Version = "",
     [string]$Device = "",
     [string]$Target = "RayNeoOrange",
+    [ValidateSet("com.rayneoorange.companion", "com.rayneoorange.os")]
+    [string]$CompanionPkg = "com.rayneoorange.companion",
     [switch]$NoFlash,
-    [switch]$SkipVerify
+    [switch]$SkipVerify,
+    [switch]$WatchOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -34,6 +41,76 @@ function Resolve-Adb {
     $cmd = Get-Command adb -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     throw "adb.exe not found (checked $cand and PATH)"
+}
+
+function Get-PackagePid {
+    param(
+        [string]$Adb,
+        [string[]]$AdbArgs,
+        [string]$Pkg
+    )
+    $pidRaw = (& $Adb @AdbArgs shell "pidof $Pkg" 2>$null)
+    if (-not $pidRaw) { return $null }
+    $pidStr = ($pidRaw -join " ").Trim()
+    if (-not $pidStr) { return $null }
+    return ($pidStr -split '\s+')[0]
+}
+
+function Test-PackageInstalled {
+    param(
+        [string]$Adb,
+        [string[]]$AdbArgs,
+        [string]$Pkg
+    )
+    $out = (& $Adb @AdbArgs shell "pm path $Pkg" 2>$null)
+    if (-not $out) { return $false }
+    return (($out -join "`n") -match "package:")
+}
+
+function Invoke-WatchOrange {
+    param(
+        [string]$Adb,
+        [string[]]$AdbArgs,
+        [string]$Pkg,
+        [string]$TargetName,
+        [int]$TimeoutSeconds = 45
+    )
+    Write-Host "==> Running watch_orange verification via $Pkg -> '$TargetName'..." -ForegroundColor Cyan
+    & $Adb @AdbArgs logcat -c
+    & $Adb @AdbArgs shell "am start -n $Pkg/.MainActivity --es action watch_orange --es target $TargetName" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "am start watch_orange failed ($Pkg)" }
+
+    $verifyDeadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $watchLine = $null
+    while ((Get-Date) -lt $verifyDeadline) {
+        Start-Sleep -Milliseconds 1000
+        $pidFirst = Get-PackagePid -Adb $Adb -AdbArgs $AdbArgs -Pkg $Pkg
+        if (-not $pidFirst) { continue }
+        # Matches both legacy `RayNeoOrange:` (com.rayneoorange.companion) and `RayNeoOrangeOS:` (com.rayneoorange.os)
+        $lines = & $Adb @AdbArgs logcat -d --pid=$pidFirst | Select-String -Pattern "RayNeoOrange(?:OS)?:"
+        $done = $lines | Select-String "WATCH_ORANGE_RESULT:" | Select-Object -Last 1
+        if ($done) {
+            $watchLine = $done.Line
+            $lines | Select-String -Pattern "BootRecord:|BoardTelemetry:|WATCH_ORANGE_RESULT:" | ForEach-Object {
+                Write-Host $_.Line -ForegroundColor Green
+            }
+            break
+        }
+    }
+
+    if (-not $watchLine -or $watchLine -notmatch "WATCH_ORANGE_RESULT:\s*SUCCESS") {
+        throw "Post-OTA watch_orange verification did not succeed ($watchLine)"
+    }
+}
+
+if ($WatchOnly) {
+    $adb = Resolve-Adb
+    $adbArgs = @()
+    if ($Device -ne "") {
+        $adbArgs += @("-s", $Device)
+    }
+    Invoke-WatchOrange -Adb $adb -AdbArgs $adbArgs -Pkg $CompanionPkg -TargetName $Target
+    exit 0
 }
 
 Write-Host "==> [1/4] Building orange-firmware (external BTRD, 0x10A92000)..." -ForegroundColor Cyan
@@ -84,24 +161,47 @@ if ($Device -ne "") {
     $adbArgs += @("-s", $Device)
 }
 
-Write-Host "==> [3/4] Pushing orange-payload.bin to companion phone..." -ForegroundColor Cyan
-$remoteDir = "/sdcard/Android/data/com.rayneoorange.companion/files/ota"
+Write-Host "==> [3/4] Pushing orange-payload.bin to companion phone ($CompanionPkg)..." -ForegroundColor Cyan
+$remoteDir = "/sdcard/Android/data/$CompanionPkg/files/ota"
+$remoteFile = "$remoteDir/orange-payload.bin"
 & $adb @adbArgs shell "mkdir -p $remoteDir" | Out-Null
-& $adb @adbArgs push $PayloadPath "$remoteDir/orange-payload.bin"
-if ($LASTEXITCODE -ne 0) { throw "adb push failed" }
+& $adb @adbArgs push $PayloadPath $remoteFile
+if ($LASTEXITCODE -ne 0) { throw "adb push failed ($remoteFile)" }
 
-Write-Host "==> [4/4] Triggering Fast Rust BLE OTA -> '$Target'..." -ForegroundColor Cyan
+# Mirror-copy into com.rayneoorange.os external ota folder if installed (so tapping "推送 Fast Rust OTA" always uses the latest build)
+$osCompanionPkg = "com.rayneoorange.os"
+if ($CompanionPkg -ne $osCompanionPkg -and (Test-PackageInstalled -Adb $adb -AdbArgs $adbArgs -Pkg $osCompanionPkg)) {
+    $osMirrorDir = "/sdcard/Android/data/$osCompanionPkg/files/ota"
+    $osMirrorFile = "$osMirrorDir/orange-payload.bin"
+    Write-Host "    Mirroring -> $osMirrorFile" -ForegroundColor DarkCyan
+    & $adb @adbArgs shell "mkdir -p $osMirrorDir" | Out-Null
+    & $adb @adbArgs push $PayloadPath $osMirrorFile
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Mirror push to $osMirrorFile failed (exit $LASTEXITCODE); continuing."
+    }
+}
+
+# Mirror-copy into shared /sdcard/Download/RayNeoOrange/ (checked first by both companion apps)
+$dlMirrorDir = "/sdcard/Download/RayNeoOrange"
+$dlMirrorFile = "$dlMirrorDir/orange-payload.bin"
+Write-Host "    Mirroring -> $dlMirrorFile" -ForegroundColor DarkCyan
+& $adb @adbArgs shell "mkdir -p $dlMirrorDir" | Out-Null
+& $adb @adbArgs push $PayloadPath $dlMirrorFile
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning "Mirror push to $dlMirrorFile failed (exit $LASTEXITCODE); continuing."
+}
+
+Write-Host "==> [4/4] Triggering Fast Rust BLE OTA via $CompanionPkg -> '$Target'..." -ForegroundColor Cyan
 & $adb @adbArgs logcat -c
-& $adb @adbArgs shell "am start -n com.rayneoorange.companion/.MainActivity --es action fast_ota --es target $Target" | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "am start fast_ota failed" }
+& $adb @adbArgs shell "am start -n $CompanionPkg/.MainActivity --es action fast_ota --es target $Target --es file $remoteFile" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "am start fast_ota failed ($CompanionPkg)" }
 
 $deadline = (Get-Date).AddSeconds(60)
 $otaLine = $null
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 1000
-    $pidStr = (& $adb @adbArgs shell "pidof com.rayneoorange.companion").Trim()
-    if (-not $pidStr) { continue }
-    $pidFirst = ($pidStr -split '\s+')[0]
+    $pidFirst = Get-PackagePid -Adb $adb -AdbArgs $adbArgs -Pkg $CompanionPkg
+    if (-not $pidFirst) { continue }
     $match = & $adb @adbArgs logcat -d --pid=$pidFirst | Select-String "FAST_OTA_RESULT:" | Select-Object -Last 1
     if ($match) {
         $otaLine = $match.Line
@@ -123,25 +223,4 @@ if ($SkipVerify) {
 
 Write-Host "==> Waiting for ITCM NOR flash & warm reboot (5s)..." -ForegroundColor Cyan
 Start-Sleep -Seconds 5
-& $adb @adbArgs logcat -c
-& $adb @adbArgs shell "am start -n com.rayneoorange.companion/.MainActivity --es action watch_orange --es target $Target" | Out-Null
-
-$verifyDeadline = (Get-Date).AddSeconds(30)
-$watchLine = $null
-while ((Get-Date) -lt $verifyDeadline) {
-    Start-Sleep -Milliseconds 1000
-    $pidStr = (& $adb @adbArgs shell "pidof com.rayneoorange.companion").Trim()
-    if (-not $pidStr) { continue }
-    $pidFirst = ($pidStr -split '\s+')[0]
-    $lines = & $adb @adbArgs logcat -d --pid=$pidFirst | Select-String "RayNeoOrange:"
-    $done = $lines | Select-String "WATCH_ORANGE_RESULT:" | Select-Object -Last 1
-    if ($done) {
-        $watchLine = $done.Line
-        $lines | Select-String "BootRecord:|BoardTelemetry:|WATCH_ORANGE_RESULT:" | ForEach-Object { Write-Host $_.Line -ForegroundColor Green }
-        break
-    }
-}
-
-if (-not $watchLine -or $watchLine -notmatch "WATCH_ORANGE_RESULT:\s*SUCCESS") {
-    throw "Post-OTA watch_orange verification did not succeed ($watchLine)"
-}
+Invoke-WatchOrange -Adb $adb -AdbArgs $adbArgs -Pkg $CompanionPkg -TargetName $Target
