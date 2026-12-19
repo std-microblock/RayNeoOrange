@@ -6,6 +6,9 @@ members = [
     "crates/orange-boot",
     "crates/orange-display",
     "crates/orange-gpu",
+    "crates/orange-anim",
+    "crates/orange-icons",
+    "crates/orange-protocol",
     "crates/orange-ui",
     "crates/orange-bt",
     "crates/orange-imu",
@@ -40,6 +43,9 @@ orange-hal = { path = "crates/orange-hal" }
 orange-boot = { path = "crates/orange-boot" }
 orange-display = { path = "crates/orange-display" }
 orange-gpu = { path = "crates/orange-gpu" }
+orange-anim = { path = "crates/orange-anim" }
+orange-icons = { path = "crates/orange-icons" }
+orange-protocol = { path = "crates/orange-protocol" }
 orange-ui = { path = "crates/orange-ui" }
 orange-bt = { path = "crates/orange-bt" }
 orange-imu = { path = "crates/orange-imu" }

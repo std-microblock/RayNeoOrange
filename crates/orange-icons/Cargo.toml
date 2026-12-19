@@ -1,0 +1,10 @@
+[package]
+name = "orange-icons"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Minimalist 24x24 normalized no_std vector icon set for RayNeoOrange AR waveguide HUDs"
+
+[dependencies]
+libm = "0.2.16"
+
