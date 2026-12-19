@@ -6,7 +6,7 @@ license.workspace = true
 description = "Vivante GC265 hardware RenderBackend adapter bridging orange-ui, orange-icons, and orange-font to orange-gpu"
 
 [dependencies]
-orange-gpu = { workspace = true }
+orange-gpu = { workspace = true, default-features = false }
 orange-font = { workspace = true }
 orange-icons = { workspace = true }
 orange-ui = { path = "../orange-ui", default-features = false }
