@@ -1,58 +1,201 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <group
-        android:scaleX="0.65"
-        android:scaleY="0.65"
-        android:translateX="12.4"
-        android:translateY="18.25">
-        <!-- Minimalist tangerine & leaf (Orange) -->
-        <path
-            android:pathData="M40,55 A24,21 0 0,1 88,55"
-            android:strokeColor="#FF8A3D"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:strokeWidth="6.5" />
-        <path
-            android:pathData="M64,34 C64,25 60,19 54,16"
-            android:strokeColor="#FF8A3D"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:strokeWidth="6.5" />
-        <path
-            android:pathData="M64,28 C71,18 83,18 87,25 C80,31 70,31 64,28 Z"
-            android:strokeColor="#FF8A3D"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:strokeWidth="6.5" />
 
-        <!-- Minimalist waveguide smart glasses (RayNeo IO) -->
+    <group
+        android:scaleX="0.165"
+        android:scaleY="0.165"
+        android:translateX="11.76"
+        android:translateY="11.6">
+
+        <!-- Ground shadow under orange -->
         <path
-            android:pathData="M25,66 H45 A9,9 0 0,1 54,75 V85 A9,9 0 0,1 45,94 H25 A9,9 0 0,1 16,85 V75 A9,9 0 0,1 25,66 Z"
-            android:strokeColor="#3DDC84"
+            android:fillColor="#73000000"
+            android:pathData="M162,434 A94,14 0 1,0 350,434 A94,14 0 1,0 162,434 Z" />
+
+        <!-- Waveguide green leaf -->
+        <path android:pathData="M252,164 C254,114 296,84 346,92 C340,140 298,170 252,164 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="346"
+                    android:endY="92"
+                    android:startX="252"
+                    android:startY="164"
+                    android:type="linear">
+                    <item android:color="#FF059669" android:offset="0.0" />
+                    <item android:color="#FF22C55E" android:offset="0.55" />
+                    <item android:color="#FF86EFAC" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Subtle leaf vein highlight -->
+        <path
+            android:pathData="M262,155 C282,135 307,117 332,104"
+            android:strokeColor="#8CD1FAE5"
             android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:strokeWidth="6.5" />
+            android:strokeWidth="4" />
+
+        <!-- Short organic stem -->
         <path
-            android:pathData="M83,66 H103 A9,9 0 0,1 112,75 V85 A9,9 0 0,1 103,94 H83 A9,9 0 0,1 74,85 V75 A9,9 0 0,1 83,66 Z"
-            android:strokeColor="#3DDC84"
+            android:pathData="M254,176 C250,148 240,130 224,120"
+            android:strokeColor="#FF8C5332"
             android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:strokeWidth="6.5" />
+            android:strokeWidth="11" />
+
+        <!-- Tangerine body -->
+        <path android:pathData="M116,296 A140,128 0 1,0 396,296 A140,128 0 1,0 116,296 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:centerX="222"
+                    android:centerY="240"
+                    android:gradientRadius="208"
+                    android:type="radial">
+                    <item android:color="#FFFFD46B" android:offset="0.0" />
+                    <item android:color="#FFFF8C24" android:offset="0.32" />
+                    <item android:color="#FFEE5410" android:offset="0.76" />
+                    <item android:color="#FFBA3306" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Soft top specular sheen on orange -->
+        <group
+            android:pivotX="216"
+            android:pivotY="220"
+            android:rotation="-18">
+            <path android:pathData="M146,220 A70,34 0 1,0 286,220 A70,34 0 1,0 146,220 Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient
+                        android:endX="250"
+                        android:endY="254"
+                        android:startX="190"
+                        android:startY="186"
+                        android:type="linear">
+                        <item android:color="#66FFF5D6" android:offset="0.0" />
+                        <item android:color="#00FFF5D6" android:offset="1.0" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </group>
+
+        <!-- Glasses cast shadow clipped to the tangerine silhouette -->
+        <group>
+            <clip-path android:pathData="M116,296 A140,128 0 1,0 396,296 A140,128 0 1,0 116,296 Z" />
+            <path
+                android:fillColor="#575A1802"
+                android:pathData="M102,272 C102,255 118,248 138,248 L374,248 C394,248 410,255 410,272 L410,300 C410,324 390,338 364,338 L296,338 C278,338 268,314 256,314 C244,314 234,338 216,338 L148,338 C122,338 102,324 102,300 Z" />
+        </group>
+
+        <!-- Sleek obsidian AR smart glasses frame -->
         <path
-            android:pathData="M54,76 C58,70 70,70 74,76"
-            android:strokeColor="#3DDC84"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:strokeWidth="6.5" />
+            android:pathData="M102,260 C102,243 118,236 138,236 L374,236 C394,236 410,243 410,260 L410,288 C410,312 390,326 364,326 L296,326 C278,326 268,302 256,302 C244,302 234,326 216,326 L148,326 C122,326 102,312 102,288 Z"
+            android:strokeColor="#29FFFFFF"
+            android:strokeWidth="3">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="256"
+                    android:endY="326"
+                    android:startX="256"
+                    android:startY="236"
+                    android:type="linear">
+                    <item android:color="#FF323846" android:offset="0.0" />
+                    <item android:color="#FF1B1F28" android:offset="0.45" />
+                    <item android:color="#FF0E1015" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Left waveguide lens -->
         <path
-            android:fillColor="#3DDC84"
-            android:pathData="M31.5,80 A3.5,3.5 0 1,0 38.5,80 A3.5,3.5 0 1,0 31.5,80 Z" />
+            android:pathData="M138,248 H214 A20,20 0 0,1 234,268 V290 A20,20 0 0,1 214,310 H138 A20,20 0 0,1 118,290 V268 A20,20 0 0,1 138,248 Z"
+            android:strokeColor="#5234D399"
+            android:strokeWidth="2.5">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="234"
+                    android:endY="310"
+                    android:startX="118"
+                    android:startY="248"
+                    android:type="linear">
+                    <item android:color="#FF0D2219" android:offset="0.0" />
+                    <item android:color="#FF07120D" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Right waveguide lens -->
         <path
-            android:fillColor="#3DDC84"
-            android:pathData="M89.5,80 A3.5,3.5 0 1,0 96.5,80 A3.5,3.5 0 1,0 89.5,80 Z" />
+            android:pathData="M298,248 H374 A20,20 0 0,1 394,268 V290 A20,20 0 0,1 374,310 H298 A20,20 0 0,1 278,290 V268 A20,20 0 0,1 298,248 Z"
+            android:strokeColor="#5234D399"
+            android:strokeWidth="2.5">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="394"
+                    android:endY="310"
+                    android:startX="278"
+                    android:startY="248"
+                    android:type="linear">
+                    <item android:color="#FF0D2219" android:offset="0.0" />
+                    <item android:color="#FF07120D" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Left lens MicroLED green optical glint -->
+        <group>
+            <clip-path android:pathData="M138,248 H214 A20,20 0 0,1 234,268 V290 A20,20 0 0,1 214,310 H138 A20,20 0 0,1 118,290 V268 A20,20 0 0,1 138,248 Z" />
+            <path android:pathData="M144,240 L176,240 L144,318 L112,318 Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient
+                        android:endX="176"
+                        android:endY="318"
+                        android:startX="112"
+                        android:startY="240"
+                        android:type="linear">
+                        <item android:color="#F2A7F3D0" android:offset="0.0" />
+                        <item android:color="#CC34D399" android:offset="0.48" />
+                        <item android:color="#2910B981" android:offset="1.0" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+            <path
+                android:fillColor="#616EE7B7"
+                android:pathData="M188,240 L204,240 L172,318 L156,318 Z" />
+        </group>
+
+        <!-- Right lens MicroLED green optical glint -->
+        <group>
+            <clip-path android:pathData="M298,248 H374 A20,20 0 0,1 394,268 V290 A20,20 0 0,1 374,310 H298 A20,20 0 0,1 278,290 V268 A20,20 0 0,1 298,248 Z" />
+            <path android:pathData="M304,240 L336,240 L304,318 L272,318 Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient
+                        android:endX="336"
+                        android:endY="318"
+                        android:startX="272"
+                        android:startY="240"
+                        android:type="linear">
+                        <item android:color="#F2A7F3D0" android:offset="0.0" />
+                        <item android:color="#CC34D399" android:offset="0.48" />
+                        <item android:color="#2910B981" android:offset="1.0" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+            <path
+                android:fillColor="#616EE7B7"
+                android:pathData="M348,240 L364,240 L332,318 L316,318 Z" />
+        </group>
+
+        <!-- Subtle orange temple accents -->
+        <path
+            android:fillColor="#E0FF8C24"
+            android:pathData="M109,266 A3,3 0 0,1 112,269 V281 A3,3 0 0,1 106,281 V269 A3,3 0 0,1 109,266 Z" />
+        <path
+            android:fillColor="#E0FF8C24"
+            android:pathData="M403,266 A3,3 0 0,1 406,269 V281 A3,3 0 0,1 400,281 V269 A3,3 0 0,1 403,266 Z" />
     </group>
 </vector>

@@ -1,10 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#0B100D"
-        android:pathData="M0,0h108v108h-108z" />
+
+    <!-- Deep obsidian background with subtle warm radial center -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="44"
+                android:gradientRadius="72"
+                android:type="radial">
+                <item android:color="#FF2A201B" android:offset="0.0" />
+                <item android:color="#FF15161B" android:offset="0.55" />
+                <item android:color="#FF0B0C10" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft warm ambient orange halo behind foreground -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="58"
+                android:gradientRadius="36"
+                android:type="radial">
+                <item android:color="#3DFF7A1A" android:offset="0.0" />
+                <item android:color="#00FF7A1A" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
 </vector>

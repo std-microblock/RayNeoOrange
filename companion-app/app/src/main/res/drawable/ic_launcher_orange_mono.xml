@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <group
+        android:scaleX="0.165"
+        android:scaleY="0.165"
+        android:translateX="11.76"
+        android:translateY="11.6">
+
+        <!-- Leaf -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M252,164 C254,114 296,84 346,92 C340,140 298,170 252,164 Z" />
+
+        <!-- Stem -->
+        <path
+            android:pathData="M254,176 C250,148 240,130 224,120"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="12" />
+
+        <!-- Tangerine + Glasses with lens cutouts via evenOdd -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M116,296 A140,128 0 1,0 396,296 A140,128 0 1,0 116,296 Z M138,248 H214 A20,20 0 0,1 234,268 V290 A20,20 0 0,1 214,310 H138 A20,20 0 0,1 118,290 V268 A20,20 0 0,1 138,248 Z M298,248 H374 A20,20 0 0,1 394,268 V290 A20,20 0 0,1 374,310 H298 A20,20 0 0,1 278,290 V268 A20,20 0 0,1 298,248 Z" />
+    </group>
+</vector>
