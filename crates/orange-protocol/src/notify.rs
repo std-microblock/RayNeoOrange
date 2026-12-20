@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Message tags:
-//! - `0x01`: [`NotificationToast`] (max 181 bytes)
+//! - `0x01`: [`NotificationToast`] (max 214 bytes including optional 16x16 1-bit app icon)
 //! - `0x02`: [`NotificationDismiss`] (6 bytes)
 
 use heapless::String;
@@ -57,6 +57,9 @@ impl NotifyAppKind {
     }
 }
 
+/// Byte length of an optional 16×16 1-bit MSB-first monochrome app icon bitmap.
+pub const NOTIFY_ICON_16X16_BYTES: usize = 32;
+
 /// Incoming phone notification banner (`tag = 0x01`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationToast {
@@ -65,6 +68,13 @@ pub struct NotificationToast {
     pub ttl_ms: u16,
     pub sender: String<40>,
     pub preview: String<128>,
+    /// Optional 16×16 1-bit row-major MSB-first monochrome app icon extracted from Android.
+    ///
+    /// Wire format (backward-compatible trailing optional field after `preview`):
+    /// - When `None`: omitted on the wire (100% compatible with legacy packets).
+    /// - When `Some(bits)`: `[0x01][32 raw bytes]` (row `y` in `0..16`, col `x` in `0..16` ->
+    ///   `(bits[y * 2 + (x >> 3)] >> (7 - (x & 7))) & 1 != 0`).
+    pub icon_16x16: Option<[u8; NOTIFY_ICON_16X16_BYTES]>,
 }
 
 /// Dismiss an active notification banner by ID (`tag = 0x02`).
@@ -94,6 +104,10 @@ impl NotifyMessage {
                 w.write_u16(m.ttl_ms)?;
                 w.write_str(&m.sender)?;
                 w.write_str(&m.preview)?;
+                if let Some(ref bits) = m.icon_16x16 {
+                    w.write_u8(1)?;
+                    w.write_raw(bits)?;
+                }
             }
             Self::Dismiss(m) => {
                 w.write_u8(TAG_DISMISS)?;
@@ -112,13 +126,35 @@ impl NotifyMessage {
         }
         let tag = r.read_u8()?;
         match tag {
-            TAG_TOAST => Ok(Self::Toast(NotificationToast {
-                id: r.read_u32()?,
-                app: NotifyAppKind::from_u8(r.read_u8()?)?,
-                ttl_ms: r.read_u16()?,
-                sender: r.read_str()?,
-                preview: r.read_str()?,
-            })),
+            TAG_TOAST => {
+                let id = r.read_u32()?;
+                let app = NotifyAppKind::from_u8(r.read_u8()?)?;
+                let ttl_ms = r.read_u16()?;
+                let sender = r.read_str()?;
+                let preview = r.read_str()?;
+                let icon_16x16 = if r.is_empty() {
+                    None
+                } else {
+                    match r.read_u8()? {
+                        0 => None,
+                        1 => {
+                            let raw = r.read_exact(NOTIFY_ICON_16X16_BYTES)?;
+                            let mut bits = [0u8; NOTIFY_ICON_16X16_BYTES];
+                            bits.copy_from_slice(raw);
+                            Some(bits)
+                        }
+                        _ => return Err(ProtoError::InvalidTag),
+                    }
+                };
+                Ok(Self::Toast(NotificationToast {
+                    id,
+                    app,
+                    ttl_ms,
+                    sender,
+                    preview,
+                    icon_16x16,
+                }))
+            }
             TAG_DISMISS => Ok(Self::Dismiss(NotificationDismiss { id: r.read_u32()? })),
             _ => Err(ProtoError::InvalidTag),
         }

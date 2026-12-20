@@ -10,6 +10,7 @@
 //! - `0x02`: [`MusicLyricLine`] (Phone -> Glasses, max 302 bytes)
 //! - `0x03`: `MusicMessage::ClearLyrics` (Phone -> Glasses, 3 bytes)
 //! - `0x04`: [`MusicControl`] (Glasses -> Phone, 4–5 bytes)
+//! - `0x05`: [`MusicStyleConfig`] (Phone -> Glasses, 5 bytes)
 
 use heapless::{String, Vec};
 
@@ -24,6 +25,12 @@ pub const TAG_META: u8 = 0x01;
 pub const TAG_LYRIC_LINE: u8 = 0x02;
 pub const TAG_CLEAR_LYRICS: u8 = 0x03;
 pub const TAG_CONTROL: u8 = 0x04;
+pub const TAG_STYLE_CONFIG: u8 = 0x05;
+
+/// `MusicStyleConfig` wire flag bits.
+pub const STYLE_FLAG_BOLD_FONT: u8 = 0x01;
+pub const STYLE_FLAG_SHOW_CONTROLS: u8 = 0x02;
+pub const STYLE_FLAG_SHOW_HEADER: u8 = 0x04;
 
 /// `MusicControl` sub-tags (follows `TAG_CONTROL`).
 pub const CTRL_TOGGLE_PLAY: u8 = 0x01;
@@ -75,6 +82,85 @@ pub enum MusicControl {
     VolumeDelta(i8),
 }
 
+/// Visual layout mode for the Music lyrics view (`msg_tag = 0x05`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MusicLayoutMode {
+    /// Classic centered 3-line synchronized lyrics.
+    #[default]
+    Centered = 0,
+    /// Left-aligned lyrics with clean left margin.
+    LeftAligned = 1,
+    /// Minimal low-distraction single-line active lyric only.
+    MinimalSingleLine = 2,
+}
+
+impl MusicLayoutMode {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Result<Self, ProtoError> {
+        match v {
+            0 => Ok(Self::Centered),
+            1 => Ok(Self::LeftAligned),
+            2 => Ok(Self::MinimalSingleLine),
+            _ => Err(ProtoError::InvalidTag),
+        }
+    }
+}
+
+/// Configurable lyrics presentation style synced from Companion App (`msg_tag = 0x05`).
+///
+/// Wire format (5 bytes total): `[0x01, 0x02, 0x05, layout_mode: u8, flags: u8]`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MusicStyleConfig {
+    pub layout_mode: MusicLayoutMode,
+    pub bold_font: bool,
+    pub show_controls: bool,
+    pub show_header: bool,
+}
+
+impl Default for MusicStyleConfig {
+    fn default() -> Self {
+        Self {
+            layout_mode: MusicLayoutMode::Centered,
+            bold_font: false,
+            show_controls: true,
+            show_header: true,
+        }
+    }
+}
+
+impl MusicStyleConfig {
+    #[inline]
+    pub const fn to_flags(self) -> u8 {
+        let mut f = 0u8;
+        if self.bold_font {
+            f |= STYLE_FLAG_BOLD_FONT;
+        }
+        if self.show_controls {
+            f |= STYLE_FLAG_SHOW_CONTROLS;
+        }
+        if self.show_header {
+            f |= STYLE_FLAG_SHOW_HEADER;
+        }
+        f
+    }
+
+    #[inline]
+    pub const fn from_parts(layout_mode: MusicLayoutMode, flags: u8) -> Self {
+        Self {
+            layout_mode,
+            bold_font: (flags & STYLE_FLAG_BOLD_FONT) != 0,
+            show_controls: (flags & STYLE_FLAG_SHOW_CONTROLS) != 0,
+            show_header: (flags & STYLE_FLAG_SHOW_HEADER) != 0,
+        }
+    }
+}
+
 /// Music message enum (`CHANNEL_APP = 0xF1`, `APP_TAG_MUSIC = 0x02`).
 #[allow(clippy::large_enum_variant)] // `no_std` crate without `alloc`; inline fixed-capacity buffers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +169,7 @@ pub enum MusicMessage {
     LyricLine(MusicLyricLine),
     ClearLyrics,
     Control(MusicControl),
+    StyleConfig(MusicStyleConfig),
 }
 
 impl MusicMessage {
@@ -150,6 +237,11 @@ impl MusicMessage {
                     }
                 }
             }
+            Self::StyleConfig(cfg) => {
+                w.write_u8(TAG_STYLE_CONFIG)?;
+                w.write_u8(cfg.layout_mode.to_u8())?;
+                w.write_u8(cfg.to_flags())?;
+            }
         }
         Ok(())
     }
@@ -204,6 +296,14 @@ impl MusicMessage {
                     _ => return Err(ProtoError::InvalidTag),
                 };
                 Ok(Self::Control(ctrl))
+            }
+            TAG_STYLE_CONFIG => {
+                let layout_mode = MusicLayoutMode::from_u8(r.read_u8()?)?;
+                let flags = r.read_u8()?;
+                Ok(Self::StyleConfig(MusicStyleConfig::from_parts(
+                    layout_mode,
+                    flags,
+                )))
             }
             _ => Err(ProtoError::InvalidTag),
         }

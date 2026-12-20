@@ -594,6 +594,7 @@ impl LiveSimulator {
                 ttl_ms: 4500,
                 sender: hstr("微信 · 林晓"),
                 preview: hstr("在复兴中路全家便利店门口等你，到了说一声！"),
+                icon_16x16: None,
             },
             1 => NotificationToast {
                 id,
@@ -601,6 +602,7 @@ impl LiveSimulator {
                 ttl_ms: 4500,
                 sender: hstr("飞书 · 光学固件组"),
                 preview: hstr("RayNeoOrange OS v0.9 实机功耗评审 19:00 开始"),
+                icon_16x16: None,
             },
             _ => NotificationToast {
                 id,
@@ -608,6 +610,7 @@ impl LiveSimulator {
                 ttl_ms: 4500,
                 sender: hstr("日程提醒 · 10分钟后"),
                 preview: hstr("新天地北里咖啡厅 · 产品实景测试"),
+                icon_16x16: None,
             },
         }
     }

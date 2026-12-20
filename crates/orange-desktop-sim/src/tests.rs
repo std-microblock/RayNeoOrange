@@ -150,6 +150,7 @@ fn sample_toast(id: u32, ttl_ms: u16) -> NotificationToast {
         ttl_ms,
         sender: hstr("微信 · 林晓"),
         preview: hstr("测试消息到达通知"),
+        icon_16x16: None,
     }
 }
 

@@ -588,6 +588,7 @@ pub fn dump_all_scenes(
             ttl_ms: 4500,
             sender: hstr("微信 · 林晓"),
             preview: hstr("在复兴中路全家便利店门口等你，到了说一声！"),
+            icon_16x16: None,
         }));
         warmup_frames(&mut shell, &mut apps, backend, 36, FRAME_DT_S);
         render_mono(&mut shell, &mut apps, backend);

@@ -22,7 +22,7 @@
 //!
 //! ## Sub-app tags on `CHANNEL_APP` (`0xF1`)
 //! - [`APP_TAG_NAV`] = `0x01` (`nav::NavMessage`: `0x01` Summary, `0x02` VectorFrame, `0x03` Stop)
-//! - [`APP_TAG_MUSIC`] = `0x02` (`music::MusicMessage`: `0x01` Meta, `0x02` LyricLine, `0x03` ClearLyrics, `0x04` Control)
+//! - [`APP_TAG_MUSIC`] = `0x02` (`music::MusicMessage`: `0x01` Meta, `0x02` LyricLine, `0x03` ClearLyrics, `0x04` Control, `0x05` StyleConfig)
 //! - [`APP_TAG_READER`] = `0x03` (`reader::ReaderMessage`: `0x01` Meta, `0x02` Chunk, `0x03` Progress, `0x04` RequestChunk)
 
 #![cfg_attr(not(test), no_std)]
@@ -46,15 +46,16 @@ pub const MAX_PAYLOAD_BYTES: usize = 480;
 pub const CHANNEL_APP: u8 = 0xF1;
 
 pub use music::{
-    APP_TAG_MUSIC, LyricSyllable, MAX_LYRIC_SYLLABLES, MusicControl, MusicLyricLine, MusicMessage,
-    MusicMeta,
+    APP_TAG_MUSIC, LyricSyllable, MAX_LYRIC_SYLLABLES, MusicControl, MusicLayoutMode,
+    MusicLyricLine, MusicMessage, MusicMeta, MusicStyleConfig,
 };
 pub use nav::{
     APP_TAG_NAV, BuildingFootprint, MAX_BUILDINGS, MAX_POIS, MAX_ROUTE_POINTS, Maneuver,
     NavDisplayMode, NavMessage, NavSummary, NavVectorFrame, PoiLabel, RoutePoint,
 };
 pub use notify::{
-    CHANNEL_NOTIFY, NotificationDismiss, NotificationToast, NotifyAppKind, NotifyMessage,
+    CHANNEL_NOTIFY, NOTIFY_ICON_16X16_BYTES, NotificationDismiss, NotificationToast, NotifyAppKind,
+    NotifyMessage,
 };
 pub use reader::{APP_TAG_READER, BookMeta, BookTextChunk, ReaderMessage, ReaderProgress};
 pub use system::{
@@ -375,6 +376,7 @@ mod tests {
                 ttl_ms: 4500,
                 sender: hs("微信 · 张三"),
                 preview: hs("在复兴中路全家便利店门口等你，到了说一声！"),
+                icon_16x16: None,
             });
             let n = toast.encode(&mut buf).unwrap();
             assert!(n <= MAX_PAYLOAD_BYTES);
@@ -387,18 +389,42 @@ mod tests {
         assert_eq!(&buf[..n], &[0x01, 0x02, 0x78, 0x56, 0x34, 0x12]);
         assert_eq!(NotifyMessage::decode(&buf[..n]).unwrap(), dismiss);
 
-        // Max-capacity toast stays well below 480 B
+        // Max-capacity toast without icon stays 181 B (legacy compatible)
         let max_toast = NotifyMessage::Toast(NotificationToast {
             id: u32::MAX,
             app: NotifyAppKind::WeChat,
             ttl_ms: u16::MAX,
             sender: hs(&"A".repeat(40)),
             preview: hs(&"B".repeat(128)),
+            icon_16x16: None,
         });
         let max_n = max_toast.encode(&mut buf).unwrap();
         assert_eq!(max_n, 181);
         assert!(max_n <= MAX_PAYLOAD_BYTES);
         assert_eq!(NotifyMessage::decode(&buf[..max_n]).unwrap(), max_toast);
+
+        // Max-capacity toast WITH 16x16 1-bit app icon roundtrip (181 + 33 = 214 B)
+        let mut icon_bits = [0u8; NOTIFY_ICON_16X16_BYTES];
+        for (idx, b) in icon_bits.iter_mut().enumerate() {
+            *b = (idx as u8).wrapping_mul(0x35) ^ 0xA5;
+        }
+        let icon_toast = NotifyMessage::Toast(NotificationToast {
+            id: 777,
+            app: NotifyAppKind::Generic,
+            ttl_ms: 5000,
+            sender: hs(&"A".repeat(40)),
+            preview: hs(&"B".repeat(128)),
+            icon_16x16: Some(icon_bits),
+        });
+        let icon_n = icon_toast.encode(&mut buf).unwrap();
+        assert_eq!(icon_n, 214);
+        assert!(icon_n <= MAX_PAYLOAD_BYTES);
+        assert_eq!(NotifyMessage::decode(&buf[..icon_n]).unwrap(), icon_toast);
+        // Truncated icon payload fails cleanly
+        assert_eq!(
+            NotifyMessage::decode(&buf[..icon_n - 1]),
+            Err(ProtoError::UnexpectedEof)
+        );
 
         // Error checks
         assert_eq!(
@@ -673,6 +699,45 @@ mod tests {
             .encode(&mut buf)
             .unwrap();
         assert_eq!(&buf[..n], &[0x01, 0x02, 0x04, 0x04, (-5i8) as u8]);
+
+        // All MusicStyleConfig combinations roundtrip + golden bytes
+        let styles = [
+            MusicStyleConfig::default(),
+            MusicStyleConfig {
+                layout_mode: MusicLayoutMode::LeftAligned,
+                bold_font: true,
+                show_controls: false,
+                show_header: true,
+            },
+            MusicStyleConfig {
+                layout_mode: MusicLayoutMode::MinimalSingleLine,
+                bold_font: true,
+                show_controls: false,
+                show_header: false,
+            },
+        ];
+        for style in styles {
+            let msg = MusicMessage::StyleConfig(style);
+            let n = msg.encode(&mut buf).unwrap();
+            assert_eq!(n, 5);
+            assert_eq!(
+                AppPayload::decode(&buf[..n]).unwrap(),
+                AppPayload::Music(msg)
+            );
+        }
+        let n = MusicMessage::StyleConfig(MusicStyleConfig {
+            layout_mode: MusicLayoutMode::LeftAligned,
+            bold_font: true,
+            show_controls: false,
+            show_header: true,
+        })
+        .encode(&mut buf)
+        .unwrap();
+        assert_eq!(&buf[..n], &[0x01, 0x02, 0x05, 0x01, 0x05]);
+        assert_eq!(
+            MusicMessage::decode(&[0x01, 0x02, 0x05, 0x09, 0x00]),
+            Err(ProtoError::InvalidTag)
+        );
     }
 
     // -------------------------------------------------------------------------
