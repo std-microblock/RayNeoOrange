@@ -6,6 +6,10 @@ import android.os.PowerManager
 import android.util.Log
 import com.rayneoorange.os.ble.GlassesBleClient
 import com.rayneoorange.os.ble.SafeOtaValidator
+import com.rayneoorange.os.ota.GithubOtaManager
+import com.rayneoorange.os.ota.GlassesOsDetector
+import com.rayneoorange.os.ota.GlassesOsKind
+import com.rayneoorange.os.ota.ReleaseManifest
 import com.rayneoorange.os.handoff.EarTouchDetector
 import com.rayneoorange.os.handoff.HandoffAction
 import com.rayneoorange.os.handoff.HandoffLifecycleController
@@ -73,6 +77,14 @@ class OrangeApplication : Application() {
         private set
     lateinit var earTouchDetector: EarTouchDetector
         private set
+    lateinit var githubOta: GithubOtaManager
+        private set
+
+    private val _detectedOsKind = MutableStateFlow(GlassesOsKind.UNKNOWN)
+    val detectedOsKind: StateFlow<GlassesOsKind> = _detectedOsKind.asStateFlow()
+
+    private val _detectedPreflight = MutableStateFlow<GlassesBleClient.PreflightResult?>(null)
+    val detectedPreflight: StateFlow<GlassesBleClient.PreflightResult?> = _detectedPreflight.asStateFlow()
 
     val handoffLifecycle = HandoffLifecycleController()
 
@@ -131,6 +143,11 @@ class OrangeApplication : Application() {
             rssiFlow = bleClient.rssiDbm,
             scope = appScope,
             onHandoffTriggered = { performContextualHandoff(autoSleep = settingsStore.state.value.earTouchAutoSleepPhone) },
+            onLog = { line -> appendLog(line) },
+        )
+        githubOta = GithubOtaManager(
+            context = this,
+            currentAppVersion = BuildConfig.VERSION_NAME,
             onLog = { line -> appendLog(line) },
         )
 
@@ -215,6 +232,75 @@ class OrangeApplication : Application() {
 
     fun setLastOtaValidation(report: SafeOtaValidator.ValidationReport?) {
         _lastOtaValidation.value = report
+    }
+
+    suspend fun detectConnectedGlassesOs(): GlassesOsKind {
+        if (!bleClient.isConnected()) {
+            _detectedOsKind.value = GlassesOsKind.UNKNOWN
+            return GlassesOsKind.UNKNOWN
+        }
+        val devName = bleClient.connectedDevice.value?.name
+        val boot = runCatching {
+            queryBootRecordAndUpdate()
+            parsedBootStatus.value
+        }.getOrNull()
+        if (boot != null) {
+            val kind = GlassesOsDetector.classify(devName, boot, null)
+            _detectedOsKind.value = kind
+            appendLog("OS Detect: $kind (0xF3 os='${boot.os}', fastOta=${boot.fastOta})")
+            return kind
+        }
+        val preflight = runCatching { bleClient.runReadOnlyPreflight(dryCheckSizeBytes = 10_895_360) }.getOrNull()
+        if (preflight != null) {
+            _detectedPreflight.value = preflight
+        }
+        val kind = GlassesOsDetector.classify(devName, null, preflight?.osVersion)
+        _detectedOsKind.value = kind
+        appendLog("OS Detect: $kind (name='$devName', preflightOs='${preflight?.osVersion}', bat=${preflight?.batteryLevel}%)")
+        return kind
+    }
+
+    suspend fun checkGithubUpdates(): Result<ReleaseManifest> {
+        val localFw = parsedBootStatus.value?.os?.takeIf { it.isNotBlank() }
+        val mirror = settingsStore.state.value.otaMirrorPrefix
+        return githubOta.checkForUpdates(localFirmwareVersion = localFw, mirrorPrefix = mirror)
+    }
+
+    suspend fun downloadAndFlashFastOta(manifest: ReleaseManifest): Result<String> {
+        val mirror = settingsStore.state.value.otaMirrorPrefix
+        val validated = githubOta.downloadFastPayload(manifest, mirror).getOrElse {
+            return Result.failure(it)
+        }
+        return try {
+            val file = java.io.File(validated.filePath)
+            val result = bleClient.pushFastRustOta(file) { p -> setOtaProgress(p) }
+            appendLog("GITHUB_FAST_OTA_RESULT: SUCCESS | $result")
+            Result.success(result)
+        } catch (e: Exception) {
+            appendLog("[ERR] GitHub Fast OTA failed: ${e.message}")
+            Result.failure(e)
+        } finally {
+            setOtaProgress(null)
+        }
+    }
+
+    suspend fun downloadAndFlashDualOta(manifest: ReleaseManifest): Result<String> {
+        val mirror = settingsStore.state.value.otaMirrorPrefix
+        val report = githubOta.downloadDualBundle(manifest, mirror).getOrElse {
+            return Result.failure(it)
+        }
+        setLastOtaValidation(report)
+        return try {
+            val dir = githubOta.otaDirectory()
+            val result = bleClient.pushApOnlyTrialOta(dir, safetyUnlocked = true) { p -> setOtaProgress(p) }
+            appendLog("GITHUB_DUAL_OTA_RESULT: SUCCESS | $result")
+            Result.success(result)
+        } catch (e: Exception) {
+            appendLog("[ERR] GitHub Dual OTA failed: ${e.message}")
+            Result.failure(e)
+        } finally {
+            setOtaProgress(null)
+        }
     }
 
     private fun publishLifecycleState(state: HandoffLifecycleState) {

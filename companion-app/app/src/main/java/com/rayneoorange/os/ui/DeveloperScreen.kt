@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import com.rayneoorange.os.OrangeApplication
 import com.rayneoorange.os.ble.GlassesBleClient
 import com.rayneoorange.os.ble.SafeOtaValidator
+import com.rayneoorange.os.ota.OtaCheckState
 import com.rayneoorange.os.handoff.EarTouchFusionEngine
 import com.rayneoorange.os.handoff.HandoffLifecycleState
 import com.rayneoorange.os.handoff.ProjectionKind
@@ -117,6 +118,7 @@ fun DeveloperScreen(
     onFetchRamLog: () -> Unit,
     onRequestEndTrial: () -> Unit,
     onSaveLogToFile: () -> Unit,
+    onOpenOobe: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val uiScope = rememberCoroutineScope()
@@ -127,6 +129,8 @@ fun DeveloperScreen(
     val gs by app.bleClient.glassesStatus.collectAsState()
     val prefs by app.settingsStore.state.collectAsState()
     val otaProgress by app.otaProgress.collectAsState()
+    val otaCheckState by app.githubOta.checkState.collectAsState()
+    val otaDownloadState by app.githubOta.downloadState.collectAsState()
     val preflightSummary by app.lastPreflightSummary.collectAsState()
     val validationReport by app.lastOtaValidation.collectAsState()
     val diagOutput by app.lastDiagOutput.collectAsState()
@@ -414,6 +418,160 @@ fun DeveloperScreen(
                 cornerRadius = 22.dp,
                 contentPadding = PaddingValues(16.dp),
             ) {
+                // GitHub Cloud OTA (releases/latest/download/manifest.json)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "GitHub 云端更新",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = OrangeColors.InkPrimary,
+                        )
+                        val checkBadge = when (val st = otaCheckState) {
+                            OtaCheckState.Idle -> "未检查"
+                            OtaCheckState.Checking -> "检查中..."
+                            is OtaCheckState.Available -> if (st.firmwareUpdateAvailable) "有新版 ${st.manifest.tag}" else "已最新 ${st.manifest.tag}"
+                            is OtaCheckState.Error -> "检查失败"
+                        }
+                        Text(
+                            text = checkBadge,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = when (otaCheckState) {
+                                is OtaCheckState.Available -> OrangeColors.Emerald
+                                is OtaCheckState.Error -> OrangeColors.Crimson
+                                else -> OrangeColors.InkTertiary
+                            },
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val useMirror = prefs.otaMirrorPrefix.isNotBlank()
+                        DevActionPill(
+                            label = if (useMirror) "镜像: ghfast.top" else "直连 GitHub",
+                            enabled = !otaDownloadState.active,
+                            onClick = {
+                                app.settingsStore.setOtaMirrorPrefix(if (useMirror) "" else "https://ghfast.top/")
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        DevActionPill(
+                            label = "检查云端版本",
+                            enabled = otaCheckState !is OtaCheckState.Checking && !otaDownloadState.active,
+                            accent = true,
+                            onClick = {
+                                uiScope.launch {
+                                    app.checkGithubUpdates()
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    when (val st = otaCheckState) {
+                        is OtaCheckState.Available -> {
+                            val m = st.manifest
+                            Text(
+                                text = buildString {
+                                    append("${m.tag}")
+                                    if (m.changelog.isNotBlank()) append(" · ${m.changelog}")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OrangeColors.InkSecondary,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                DevActionPill(
+                                    label = "下载并刷入 Fast OTA",
+                                    enabled = isConnected && m.fastPayload != null && !otaDownloadState.active && otaProgress == null,
+                                    accent = true,
+                                    onClick = {
+                                        uiScope.launch {
+                                            val res = app.downloadAndFlashFastOta(m)
+                                            onInspectOtaFolders()
+                                            Toast.makeText(
+                                                context,
+                                                res.fold(
+                                                    onSuccess = { "Fast OTA 完成，眼镜重启中" },
+                                                    onFailure = { "Fast OTA 失败: ${it.message}" },
+                                                ),
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                DevActionPill(
+                                    label = "下载双系统包",
+                                    enabled = m.dualBundle != null && !otaDownloadState.active && otaProgress == null,
+                                    onClick = {
+                                        uiScope.launch {
+                                            val res = app.githubOta.downloadDualBundle(m, prefs.otaMirrorPrefix)
+                                            onInspectOtaFolders()
+                                            Toast.makeText(
+                                                context,
+                                                res.fold(
+                                                    onSuccess = { "双系统包已下载并校验通过" },
+                                                    onFailure = { "下载失败: ${it.message}" },
+                                                ),
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                        is OtaCheckState.Error -> {
+                            Text(
+                                text = st.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OrangeColors.Crimson,
+                            )
+                        }
+                        else -> Unit
+                    }
+
+                    if (otaDownloadState.active || otaDownloadState.statusText.isNotBlank()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = otaDownloadState.statusText,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = if (otaDownloadState.error != null) OrangeColors.Crimson else OrangeColors.Emerald,
+                            )
+                            if (otaDownloadState.active) {
+                                LinearProgressIndicator(
+                                    progress = { otaDownloadState.fraction },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(2.5.dp)
+                                        .clip(RoundedCornerShape(2.dp)),
+                                    color = OrangeColors.Emerald,
+                                    trackColor = OrangeColors.SurfaceRaised,
+                                )
+                            }
+                        }
+                    }
+
+                    DevActionPill(
+                        label = "重新打开新手引导 (OOBE)",
+                        enabled = otaProgress == null && !otaDownloadState.active,
+                        onClick = onOpenOobe,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                Spacer(Modifier.height(16.dp))
+                HairlineDivider()
+                Spacer(Modifier.height(16.dp))
+
                 // Fast Rust OTA
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(

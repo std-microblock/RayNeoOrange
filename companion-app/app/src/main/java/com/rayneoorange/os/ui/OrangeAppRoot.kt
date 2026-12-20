@@ -91,6 +91,7 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 private sealed interface RootScreen {
+    data object Oobe : RootScreen
     data object MainTabs : RootScreen
     data class Detail(val route: AppDetailRoute) : RootScreen
     data object Developer : RootScreen
@@ -123,9 +124,11 @@ fun OrangeAppRoot(
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = 眼镜, 1 = 探索
     var activeDetailRoute by remember { mutableStateOf<AppDetailRoute?>(null) }
     var showDeveloperScreen by remember { mutableStateOf(false) }
+    var forceShowOobe by remember { mutableStateOf(false) }
     var showScanSheet by remember { mutableStateOf(false) }
     var showAllDevices by remember { mutableStateOf(false) }
 
+    val appPrefs by app.settingsStore.state.collectAsState()
     val otaProgress by app.otaProgress.collectAsState()
     val scannedDevices by app.bleClient.scannedDevices.collectAsState()
     val connState by app.bleClient.connectionState.collectAsState()
@@ -176,6 +179,7 @@ fun OrangeAppRoot(
 
     val detailRoute = activeDetailRoute
     val currentScreen: RootScreen = when {
+        forceShowOobe || !appPrefs.oobeCompleted -> RootScreen.Oobe
         showDeveloperScreen -> RootScreen.Developer
         detailRoute != null -> RootScreen.Detail(detailRoute)
         else -> RootScreen.MainTabs
@@ -203,6 +207,17 @@ fun OrangeAppRoot(
         label = "rootNavigation",
     ) { screen ->
         when (screen) {
+            is RootScreen.Oobe -> {
+                OobeScreen(
+                    app = app,
+                    hasBlePermissions = hasBlePermissions,
+                    onRequestBlePermissions = onRequestPermissions,
+                    onCompleteOobe = {
+                        app.settingsStore.setOobeCompleted(true)
+                        forceShowOobe = false
+                    },
+                )
+            }
             is RootScreen.Developer -> {
                 DeveloperScreen(
                     app = app,
@@ -218,6 +233,10 @@ fun OrangeAppRoot(
                     onFetchRamLog = onFetchRamLog,
                     onRequestEndTrial = onRequestEndTrial,
                     onSaveLogToFile = onSaveLogToFile,
+                    onOpenOobe = {
+                        showDeveloperScreen = false
+                        forceShowOobe = true
+                    },
                 )
             }
             is RootScreen.Detail -> {

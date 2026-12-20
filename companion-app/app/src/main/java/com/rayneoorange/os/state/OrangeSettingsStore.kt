@@ -309,6 +309,8 @@ data class AppPreferences(
     val navDisplayMode: OrangeProtocol.NavDisplayMode = OrangeProtocol.NavDisplayMode.IMMERSIVE_3D,
     val notifyWhitelist: List<NotifyWhitelistEntry> = DEFAULT_WHITELIST,
     val notifyAllowedPackages: Set<String> = DEFAULT_ALLOWED_PACKAGES,
+    val oobeCompleted: Boolean = false,
+    val otaMirrorPrefix: String = "",
 ) {
     /** Convenience mirror of [settingsSync.debugHud] (persisted under key `"debug_hud"`). */
     val debugHud: Boolean
@@ -332,6 +334,8 @@ class OrangeSettingsStore(context: Context) {
         private const val KEY_MUSIC_STYLE_BOLD = "music_style_bold"
         private const val KEY_MUSIC_STYLE_CONTROLS = "music_style_controls"
         private const val KEY_MUSIC_STYLE_HEADER = "music_style_header"
+        private const val KEY_OOBE_COMPLETED = "oobe_completed"
+        private const val KEY_OTA_MIRROR_PREFIX = "ota_mirror_prefix"
 
         fun readPersistedWhitelist(context: Context): List<NotifyWhitelistEntry> {
             val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -458,7 +462,20 @@ class OrangeSettingsStore(context: Context) {
             navDisplayMode = navMode,
             notifyWhitelist = syncedWhitelist,
             notifyAllowedPackages = allowedPackages,
+            oobeCompleted = prefs.getBoolean(KEY_OOBE_COMPLETED, false),
+            otaMirrorPrefix = prefs.getString(KEY_OTA_MIRROR_PREFIX, "") ?: "",
         )
+    }
+
+    fun setOobeCompleted(completed: Boolean) {
+        _state.value = _state.value.copy(oobeCompleted = completed)
+        prefs.edit().putBoolean(KEY_OOBE_COMPLETED, completed).apply()
+    }
+
+    fun setOtaMirrorPrefix(prefix: String) {
+        val cleaned = prefix.trim()
+        _state.value = _state.value.copy(otaMirrorPrefix = cleaned)
+        prefs.edit().putString(KEY_OTA_MIRROR_PREFIX, cleaned).apply()
     }
 
     fun updateSettingsSync(transform: (OrangeProtocol.SettingsSync) -> OrangeProtocol.SettingsSync): OrangeProtocol.SettingsSync {
