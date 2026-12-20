@@ -15,9 +15,12 @@
 //! - O(1) open-addressing hash lookup by `(ch, size_px, font_id)` with backward-shift
 //!   deletion (zero tombstones) and per-bucket O(1) amortized Clock (Second-Chance) LRU.
 
+use core::cell::Cell;
+
 use libm::{ceilf, floorf};
 
 use crate::fallback::{fallback_advance_x, rasterize_fallback};
+use crate::layout::line_height;
 use crate::raster::{RasterScratch, rasterize_glyph_with_header};
 use crate::source::FontData;
 use crate::ttf::{GlyphHeader, TtfFont};
@@ -39,6 +42,15 @@ const SLOT_REFERENCED: u8 = 0x02;
 
 /// Internal `font_id` reserved for built-in fallback rendering when no TTF is mounted.
 const FALLBACK_FONT_ID: u8 = 7;
+
+/// Direct-mapped size-independent horizontal advance cache entries (`512 × 8 B = 4 KiB`).
+///
+/// Caches `(font_id, char) -> (ttf_hit, advance_units)` so `measure_text` and whitespace layout
+/// never re-read `cmap`/`hmtx` from SPI NAND on subsequent frames at any font size.
+const ADV_CACHE_SLOTS: usize = 512;
+const ADV_CACHE_MASK: usize = ADV_CACHE_SLOTS - 1;
+const ADV_SLOT_VALID: u64 = 1 << 48;
+const ADV_SLOT_TTF_HIT: u64 = 1 << 49;
 
 /// Placement and typographic metrics for a single cached glyph inside [`GlyphAtlas`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -172,6 +184,8 @@ pub struct GlyphAtlas<const W: usize, const H: usize, const SLOTS: usize> {
     slots: [CacheSlot; SLOTS],
     /// Open-addressing hash table: `0` = empty, `idx + 1` = slot index in `self.slots`.
     hash_table: [u16; SLOTS],
+    /// Direct-mapped size-independent `(font_id, char) -> advance_units` cache (`4 KiB`).
+    adv_cache: [Cell<u64>; ADV_CACHE_SLOTS],
     small_hand: usize,
     large_hand: usize,
     dirty_generation: u32,
@@ -196,6 +210,7 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
             pixels: [[0u8; W]; H],
             slots: [CacheSlot::EMPTY; SLOTS],
             hash_table: [0u16; SLOTS],
+            adv_cache: [const { Cell::new(0u64) }; ADV_CACHE_SLOTS],
             small_hand: 0,
             large_hand: 0,
             dirty_generation: 0,
@@ -280,12 +295,78 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
         self.pixels.as_flattened_mut().fill(0);
         self.slots.fill(CacheSlot::EMPTY);
         self.hash_table.fill(0);
+        for slot in &self.adv_cache {
+            slot.set(0);
+        }
         self.small_hand = 0;
         self.large_hand = 0;
         self.hits = 0;
         self.misses = 0;
         self.evictions = 0;
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
+    }
+
+    /// Compute the horizontal advance of `ch` at `size_px`, consulting the size-independent
+    /// `(font_id, ch) -> advance_units` cache before reading `cmap`/`hmtx` from `data`.
+    #[inline]
+    pub fn char_advance_font<D: FontData + ?Sized>(
+        &self,
+        font_id: u8,
+        font: Option<&TtfFont>,
+        data: Option<&D>,
+        ch: char,
+        size_px: u8,
+    ) -> f32 {
+        if ch == '\r' || ch == '\n' {
+            return 0.0;
+        }
+        let size_px = size_px.max(1);
+        let (Some(f), Some(d)) = (font, data) else {
+            return fallback_advance_x(ch, size_px);
+        };
+        let eff_id = font_id % FALLBACK_FONT_ID;
+        let adv_key = pack_adv_key(ch, eff_id);
+        let idx = hash_u32(adv_key) & ADV_CACHE_MASK;
+        let raw = self.adv_cache[idx].get();
+        if (raw & ADV_SLOT_VALID) != 0 && (raw as u32) == adv_key {
+            if (raw & ADV_SLOT_TTF_HIT) != 0 {
+                let adv_units = ((raw >> 32) & 0xFFFF) as u16;
+                return adv_units as f32 * f.scale_for_px(size_px as f32);
+            }
+            return fallback_advance_x(ch, size_px);
+        }
+
+        if let Some(gid) = f.glyph_id(d, ch) {
+            let (adv_units, _) = f.hmetrics(d, gid);
+            let packed = (adv_key as u64)
+                | ((adv_units as u64) << 32)
+                | ADV_SLOT_VALID
+                | ADV_SLOT_TTF_HIT;
+            self.adv_cache[idx].set(packed);
+            adv_units as f32 * f.scale_for_px(size_px as f32)
+        } else {
+            let packed = (adv_key as u64) | ADV_SLOT_VALID;
+            self.adv_cache[idx].set(packed);
+            fallback_advance_x(ch, size_px)
+        }
+    }
+
+    /// Measure a single line of UTF-8 text using the atlas's cached glyph advance table,
+    /// returning `(width_px, line_height_px)` with zero repeated `cmap`/`hmtx` I/O on hits.
+    #[inline]
+    pub fn measure_line_font<D: FontData + ?Sized>(
+        &self,
+        font_id: u8,
+        font: Option<&TtfFont>,
+        data: Option<&D>,
+        text: &str,
+        size_px: u8,
+    ) -> (f32, f32) {
+        let mut width = 0.0f32;
+        for ch in text.chars() {
+            width += self.char_advance_font(font_id, font, data, ch, size_px);
+        }
+        (width, line_height(font, size_px))
     }
 
     /// Look up `(ch, size_px)` in the atlas, or rasterize and cache it on demand.
@@ -343,6 +424,10 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
         {
             let scale = f.scale_for_px(size_px as f32);
             let (adv_units, _) = f.hmetrics(d, gid);
+            let adv_key = pack_adv_key(ch, effective_font_id);
+            self.adv_cache[hash_u32(adv_key) & ADV_CACHE_MASK].set(
+                (adv_key as u64) | ((adv_units as u64) << 32) | ADV_SLOT_VALID | ADV_SLOT_TTF_HIT,
+            );
             let advance_x = adv_units as f32 * scale;
 
             match f.glyph_header(d, gid) {
@@ -632,6 +717,12 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
 #[inline]
 const fn pack_key(ch: char, size_px: u8, font_id: u8) -> u32 {
     (((font_id & 0x07) as u32) << 29) | ((size_px as u32) << 21) | ((ch as u32) & 0x1F_FFFF)
+}
+
+/// Losslessly pack size-independent `(ch: 21 bits, font_id: 3 bits)` into a `u32`.
+#[inline]
+const fn pack_adv_key(ch: char, font_id: u8) -> u32 {
+    (((font_id & 0x07) as u32) << 21) | ((ch as u32) & 0x1F_FFFF)
 }
 
 #[inline]

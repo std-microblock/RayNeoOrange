@@ -4,7 +4,7 @@
 //! streaming TrueType `A8` atlases, and pre-baked `L8` radial dimming / edge fade overlays
 //! directly onto [`orange_gpu::Gpu25DRecorder`] with zero heap allocation.
 
-use orange_font::{FontData, GlyphAtlas, TtfFont, char_advance, fallback_line_height, measure_line};
+use orange_font::{FontData, GlyphAtlas, TtfFont, fallback_line_height};
 use orange_gpu::fpu::{ceilf, fabsf, floorf, roundf};
 use orange_gpu::{
     A8GlyphQuad, BlendMode, FillRule, FilterMode, GPU_CMD_WORDS, GPU_GRAD_SLOTS, Gpu25DRecorder,
@@ -713,7 +713,10 @@ impl<
                 continue;
             }
             if ch == ' ' || ch == '\u{00A0}' || ch == '\u{3000}' {
-                pen_x += char_advance(self.font, self.font_data, ch, raster_px) * blit_scale;
+                pen_x += self
+                    .atlas
+                    .char_advance_font(self.font_id, self.font, self.font_data, ch, raster_px)
+                    * blit_scale;
                 continue;
             }
             let entry = self.atlas.get_or_rasterize_font(
@@ -888,7 +891,10 @@ impl<
                 continue;
             }
             if ch == ' ' || ch == '\u{00A0}' || ch == '\u{3000}' {
-                pen_x += char_advance(self.font, self.font_data, ch, raster_px) * blit_scale;
+                pen_x += self
+                    .atlas
+                    .char_advance_font(self.font_id, self.font, self.font_data, ch, raster_px)
+                    * blit_scale;
                 continue;
             }
             let entry = self.atlas.get_or_rasterize_font(
@@ -1076,7 +1082,8 @@ impl<
         if size_px == 0 {
             return (0.0, 0.0);
         }
-        measure_line(self.font, self.font_data, text, size_px)
+        self.atlas
+            .measure_line_font(self.font_id, self.font, self.font_data, text, size_px)
     }
 
     fn apply_radial_dim(&mut self, cx: f32, cy: f32, outer_r: f32, inner_factor: f32, alpha: u8) {

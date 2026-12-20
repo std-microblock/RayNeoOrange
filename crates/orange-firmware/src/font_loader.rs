@@ -61,9 +61,9 @@ const PSRAM_YIELD_INTERVAL_BYTES: usize = 64 * 1024;
 /// Single page-cache slot size for direct SPI NAND streaming fallback (matches 2 KiB NAND page).
 const NAND_STREAM_CACHE_BYTES: usize = 2048;
 
-/// Number of 2 KiB LRU page-cache slots for direct SPI NAND streaming fallback (`8 × 2 KiB = 16 KiB`).
+/// Number of 2 KiB LRU page-cache slots for direct SPI NAND streaming fallback (`16 × 2 KiB = 32 KiB`).
 /// Keeps `cmap`, `hmtx`, `loca`, and `glyf` pages simultaneously hot without thrashing.
-const NAND_STREAM_CACHE_SLOTS: usize = 8;
+const NAND_STREAM_CACHE_SLOTS: usize = 16;
 
 /// Maximum byte length of a dynamically discovered `.ttf` filename stored in static `.bss`.
 const MAX_FONT_NAME_BYTES: usize = 64;

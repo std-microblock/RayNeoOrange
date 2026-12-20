@@ -1192,3 +1192,38 @@ fn short_read_paged_source_and_rasterizer_edge_safety() {
         }
     }
 }
+
+#[test]
+fn atlas_advance_cache_zero_io_after_warmup_across_sizes() {
+    let sh_bytes = load_font_bytes(r"fonts\SourceHanSansCN_Regular.ttf");
+    let flash = PagedFlashSource::new(sh_bytes.as_slice(), 2048);
+    let sh = TtfFont::parse(&flash).expect("parse SourceHanSansCN");
+    let mut atlas = Box::new(GlyphAtlas::<512, 256, 256>::new());
+
+    let phrase = "复兴中路 全家便利店 18:47";
+    let (w16_first, h16) = atlas.measure_line_font(0, Some(&sh), Some(&flash), phrase, 16);
+    let (w16_ref, h16_ref) = measure_line(Some(&sh), Some(sh_bytes.as_slice()), phrase, 16);
+    assert!((w16_first - w16_ref).abs() < 1e-4);
+    assert!((h16 - h16_ref).abs() < 1e-4);
+
+    let calls_after_warmup = flash.calls();
+    assert!(calls_after_warmup > 0);
+
+    // Re-measuring the same characters at ANY font size (16px, 24px, 44px) must perform ZERO I/O!
+    for &sz in &[16u8, 24, 44] {
+        let (w_cached, h_cached) = atlas.measure_line_font(0, Some(&sh), Some(&flash), phrase, sz);
+        let (w_ref, h_ref) = measure_line(Some(&sh), Some(sh_bytes.as_slice()), phrase, sz);
+        assert!((w_cached - w_ref).abs() < 1e-4, "size {sz}: {w_cached} vs {w_ref}");
+        assert!((h_cached - h_ref).abs() < 1e-4, "size {sz}: {h_cached} vs {h_ref}");
+    }
+    assert_eq!(
+        flash.calls(),
+        calls_after_warmup,
+        "size-independent adv_cache must avoid all repeated FontData I/O"
+    );
+
+    // clear() invalidates adv_cache cleanly.
+    atlas.clear();
+    let _ = atlas.measure_line_font(0, Some(&sh), Some(&flash), "复", 16);
+    assert!(flash.calls() > calls_after_warmup);
+}

@@ -26,8 +26,12 @@ const REG_RX_FIFO: u32 = 0x10;
 const REG_TIMING: u32 = 0x14;
 const REG_FIFO_CLR: u32 = 0x18;
 const REG_DMACTRL: u32 = 0x1C;
+const REG_HIGH_ADDR: u32 = 0x30;
 const REG_BUS_CFG: u32 = 0x34;
 const REG_ADDR_CFG: u32 = 0x44;
+
+const ADDR_CFG_3BYTE: u32 = 0x00; // 3-byte row address (0x13 PAGE_READ, 0x10 PROG_EXEC, 0xD8 ERASE)
+const ADDR_CFG_2BYTE: u32 = 0x04; // 2-byte column address (0x03/0x0B READ_CACHE, 0x02 PROG_LOAD)
 
 const STATUS_BUSY: u32 = 1 << 0;
 const STATUS_RX_EMPTY: u32 = 1 << 3;
@@ -49,7 +53,7 @@ const OP_WREN: u8 = 0x06;
 const OP_RDID: u8 = 0x9F;
 const OP_GET_FEATURE: u8 = 0x0F;
 const OP_PAGE_READ: u8 = 0x13;
-const OP_READ_CACHE: u8 = 0x03;
+const OP_READ_CACHE_FAST: u8 = 0x0B;
 const OP_PROGRAM_LOAD: u8 = 0x02;
 const OP_PROGRAM_EXEC: u8 = 0x10;
 const OP_BLOCK_ERASE: u8 = 0xD8;
@@ -219,7 +223,10 @@ fn get_feature_inner(feature_addr: u8) -> Result<u8, StorageError> {
     let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
     unsafe {
         write32(base::NAND_CTRL + REG_FIFO_CLR, FIFO_CLR_RX | FIFO_CLR_TX);
-        write8(base::NAND_CTRL + REG_TX_FIFO, feature_addr);
+    }
+    wait_ctrl_idle()?;
+    write_tx_byte(feature_addr)?;
+    unsafe {
         let ext_cfg = (cfg & !(CONFIG_COUNT_MASK << CONFIG_COUNT_SHIFT))
             | (1u32 << CONFIG_COUNT_SHIFT)
             | CONFIG_EXT_CMD;
@@ -229,11 +236,16 @@ fn get_feature_inner(feature_addr: u8) -> Result<u8, StorageError> {
             (OP_GET_FEATURE as u32) | CMD_EXT_RX_EN | (1u32 << CMD_EXT_COUNT_SHIFT),
         );
     }
-    let res = wait_ctrl_idle().and_then(|()| read_rx_byte());
+    let byte = read_rx_byte();
+    let idle = wait_ctrl_idle();
     unsafe {
         write32(base::NAND_CTRL + REG_CONFIG, cfg & !CONFIG_EXT_CMD);
     }
-    res
+    match (byte, idle) {
+        (Ok(b), Ok(())) => Ok(b),
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+    }
 }
 
 fn wait_oip_clear() -> Result<u8, StorageError> {
@@ -253,6 +265,12 @@ fn load_page_to_cache_inner(page_idx: u32) -> Result<(), StorageError> {
     let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
     unsafe {
         write32(base::NAND_CTRL + REG_FIFO_CLR, FIFO_CLR_RX | FIFO_CLR_TX);
+    }
+    wait_ctrl_idle()?;
+    unsafe {
+        // GD5F1GQ5x 0x13 PAGE_READ takes a 24-bit (3-byte) row address (`REG_ADDR_CFG = 0x00`).
+        write32(base::NAND_CTRL + REG_ADDR_CFG, ADDR_CFG_3BYTE);
+        write32(base::NAND_CTRL + REG_HIGH_ADDR, 0);
         write32(
             base::NAND_CTRL + REG_CONFIG,
             cfg & !(CONFIG_COUNT_MASK << CONFIG_COUNT_SHIFT) & !CONFIG_EXT_CMD,
@@ -276,12 +294,18 @@ fn read_from_cache_inner(col: u16, out: &mut [u8]) -> Result<(), StorageError> {
     let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
     unsafe {
         write32(base::NAND_CTRL + REG_FIFO_CLR, FIFO_CLR_RX);
+    }
+    wait_ctrl_idle()?;
+    unsafe {
+        // GD5F1GQ5x 0x0B FAST READ FROM CACHE takes a 16-bit (2-byte) column address + 8 dummy clocks.
+        write32(base::NAND_CTRL + REG_ADDR_CFG, ADDR_CFG_2BYTE);
+        write32(base::NAND_CTRL + REG_HIGH_ADDR, 0);
         let read_cfg = (cfg & !(CONFIG_COUNT_MASK << CONFIG_COUNT_SHIFT) & !CONFIG_EXT_CMD)
             | (count << CONFIG_COUNT_SHIFT);
         write32(base::NAND_CTRL + REG_CONFIG, read_cfg);
         write32(
             base::NAND_CTRL + REG_CMD,
-            (OP_READ_CACHE as u32) | (((col as u32) & 0x0FFF) << 8),
+            (OP_READ_CACHE_FAST as u32) | (((col as u32) & 0x0FFF) << 8),
         );
     }
     let mut res = Ok(());
@@ -524,6 +548,8 @@ impl NandFlash<RescueWritable> {
             }
             wait_ctrl_idle()?;
             unsafe {
+                write32(base::NAND_CTRL + REG_ADDR_CFG, ADDR_CFG_3BYTE);
+                write32(base::NAND_CTRL + REG_HIGH_ADDR, 0);
                 write32(
                     base::NAND_CTRL + REG_CMD,
                     (OP_BLOCK_ERASE as u32) | ((first_page & 0xFFFF) << 8),
@@ -562,6 +588,11 @@ impl NandFlash<RescueWritable> {
             let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
             unsafe {
                 write32(base::NAND_CTRL + REG_FIFO_CLR, FIFO_CLR_RX | FIFO_CLR_TX);
+            }
+            wait_ctrl_idle()?;
+            unsafe {
+                write32(base::NAND_CTRL + REG_ADDR_CFG, ADDR_CFG_2BYTE);
+                write32(base::NAND_CTRL + REG_HIGH_ADDR, 0);
                 let load_cfg = (cfg & !(CONFIG_COUNT_MASK << CONFIG_COUNT_SHIFT) & !CONFIG_EXT_CMD)
                     | ((PAGE_SIZE as u32) << CONFIG_COUNT_SHIFT);
                 write32(base::NAND_CTRL + REG_CONFIG, load_cfg);
@@ -582,6 +613,8 @@ impl NandFlash<RescueWritable> {
             }
             wait_ctrl_idle()?;
             unsafe {
+                write32(base::NAND_CTRL + REG_ADDR_CFG, ADDR_CFG_3BYTE);
+                write32(base::NAND_CTRL + REG_HIGH_ADDR, 0);
                 write32(
                     base::NAND_CTRL + REG_CMD,
                     (OP_PROGRAM_EXEC as u32) | ((page_idx & 0xFFFF) << 8),
