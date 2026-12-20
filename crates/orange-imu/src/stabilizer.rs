@@ -292,15 +292,39 @@ impl SpatialStabilizer {
         // 1. Rotate raw sensor sample into aligned head/optical body frame.
         let rotated = self.config.mount_matrix.apply_sample(sample);
         let accel = rotated.accel_vec();
+        let accel_norm = sqrtf(
+            accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2],
+        );
+
+        // Seed initial pitch/roll directly from gravity on the VERY FIRST valid sample
+        // (`0.5g < |accel| < 1.8g`) so tilted startups (e.g. -60° on a desk) settle
+        // immediately instead of exponentially ramping from 0° over 3 seconds.
+        if !self.initialized {
+            if accel_norm > 0.5 && accel_norm < 1.8 {
+                let horiz = sqrtf(accel[0] * accel[0] + accel[2] * accel[2]);
+                let acc_pitch = atan2f(accel[1], horiz) * RAD_TO_DEG;
+                let acc_roll = if horiz > 0.1 {
+                    atan2f(-accel[0], accel[2]) * RAD_TO_DEG
+                } else {
+                    0.0
+                };
+                let gyro_corr = self.bias.update(accel, rotated.gyro_vec(), dt);
+                self.last_body_sample =
+                    RawImuSample::from_vectors(accel, gyro_corr, sample.timestamp_us);
+                self.attitude.pitch_deg = acc_pitch.clamp(-90.0, 90.0);
+                self.attitude.roll_deg = wrap_deg_180(acc_roll);
+                self.attitude.yaw_deg = 0.0;
+                self.initialized = true;
+            }
+            return (self.attitude, self.hud_offset);
+        }
+
         let gyro_corr = self.bias.update(accel, rotated.gyro_vec(), dt);
 
         self.last_body_sample =
             RawImuSample::from_vectors(accel, gyro_corr, sample.timestamp_us);
 
         // 2. Update 3DoF attitude via shock-gated complementary filter.
-        let accel_norm = sqrtf(
-            accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2],
-        );
         let accel_trust = accel_trust_weight(accel_norm);
         let (acc_pitch, acc_roll) = if accel_norm > 0.1 {
             let horiz = sqrtf(accel[0] * accel[0] + accel[2] * accel[2]);
@@ -315,16 +339,6 @@ impl SpatialStabilizer {
         } else {
             (self.attitude.pitch_deg, self.attitude.roll_deg)
         };
-
-        if !self.initialized {
-            if accel_norm > 0.5 && accel_norm < 1.5 {
-                self.attitude.pitch_deg = acc_pitch.clamp(-90.0, 90.0);
-                self.attitude.roll_deg = wrap_deg_180(acc_roll);
-            }
-            self.attitude.yaw_deg = 0.0;
-            self.initialized = true;
-            return (self.attitude, self.hud_offset);
-        }
 
         if dt <= 0.0 {
             return (self.attitude, self.hud_offset);
@@ -400,6 +414,12 @@ impl SpatialStabilizer {
         };
 
         (self.attitude, self.hud_offset)
+    }
+
+    /// Whether the stabilizer has received its first valid gravity sample (`0.5g..1.8g`).
+    #[inline]
+    pub const fn is_initialized(&self) -> bool {
+        self.initialized
     }
 
     /// Most recent estimated 3DoF attitude.
@@ -670,6 +690,92 @@ mod tests {
             fabsf(att.yaw_deg - (-135.0)) < 0.02,
             "expected -135.0° after +225° turn, got {}°",
             att.yaw_deg
+        );
+    }
+
+    #[test]
+    fn initial_gravity_alignment_settles_immediately_on_tilted_boot() {
+        // -60° pitch, +15° roll gravity vector (|accel| = 1.0g).
+        let pitch_rad = -60.0_f32 * PI / 180.0;
+        let roll_rad = 15.0_f32 * PI / 180.0;
+        let horiz = libm::cosf(pitch_rad);
+        let tilted_sample = RawImuSample {
+            ax_g: -horiz * libm::sinf(roll_rad),
+            ay_g: libm::sinf(pitch_rad),
+            az_g: horiz * libm::cosf(roll_rad),
+            gx_dps: 0.0,
+            gy_dps: 0.0,
+            gz_dps: 0.0,
+            timestamp_us: 10_000,
+        };
+
+        // 1. Direct tilted first sample settles immediately with zero ramp.
+        let mut stab = SpatialStabilizer::default();
+        assert!(!stab.is_initialized());
+        let (att0, _) = stab.update(tilted_sample, 0.005);
+        assert!(stab.is_initialized());
+        assert!(
+            fabsf(att0.pitch_deg - (-60.0)) < 0.05,
+            "expected immediate -60.0° pitch on first sample, got {}°",
+            att0.pitch_deg
+        );
+        assert!(
+            fabsf(att0.roll_deg - 15.0) < 0.05,
+            "expected immediate +15.0° roll on first sample, got {}°",
+            att0.roll_deg
+        );
+        assert_eq!(att0.yaw_deg, 0.0);
+
+        // Subsequent stationary tilted samples stay rock-steady at (-60°, +15°) with zero drift/ramp.
+        for i in 1..=200 {
+            let mut s = tilted_sample;
+            s.timestamp_us = 10_000 + i * 5_000;
+            let (att, _) = stab.update(s, 0.005);
+            assert!(
+                fabsf(att.pitch_deg - (-60.0)) < 0.05,
+                "pitch drifted during stationary hold at step {i}: {}°",
+                att.pitch_deg
+            );
+            assert!(
+                fabsf(att.roll_deg - 15.0) < 0.05,
+                "roll drifted during stationary hold at step {i}: {}°",
+                att.roll_deg
+            );
+        }
+
+        // 2. Leading invalid startup samples (0.0g zeros or 2.2g shock) must NOT lock 0°;
+        //    the very first valid sample within (0.5g..1.8g) (including 1.65g) seeds immediately!
+        let mut stab2 = SpatialStabilizer::default();
+        let zero_sample = RawImuSample::default();
+        let shock_sample = RawImuSample {
+            ax_g: 0.0,
+            ay_g: -2.2,
+            az_g: 0.0,
+            ..RawImuSample::default()
+        };
+        let _ = stab2.update(zero_sample, 0.005);
+        assert!(!stab2.is_initialized(), "0.0g startup sample must not initialize attitude");
+        let _ = stab2.update(shock_sample, 0.005);
+        assert!(!stab2.is_initialized(), "2.2g shock sample must not initialize attitude");
+
+        // Slightly elevated 1.65g tilted sample (inside 0.5g..1.8g) seeds immediately to -60°!
+        let scaled_tilted = RawImuSample {
+            ax_g: tilted_sample.ax_g * 1.65,
+            ay_g: tilted_sample.ay_g * 1.65,
+            az_g: tilted_sample.az_g * 1.65,
+            ..tilted_sample
+        };
+        let (att_init, _) = stab2.update(scaled_tilted, 0.005);
+        assert!(stab2.is_initialized());
+        assert!(
+            fabsf(att_init.pitch_deg - (-60.0)) < 0.05,
+            "expected immediate -60.0° seed on first valid 1.65g sample, got {}°",
+            att_init.pitch_deg
+        );
+        assert!(
+            fabsf(att_init.roll_deg - 15.0) < 0.05,
+            "expected immediate +15.0° roll seed, got {}°",
+            att_init.roll_deg
         );
     }
 }

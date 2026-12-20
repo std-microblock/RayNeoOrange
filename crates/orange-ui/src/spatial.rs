@@ -179,8 +179,19 @@ impl SpatialCamera {
         if updated {
             let dyaw = wrap_deg_180(fyaw - self.yaw_origin_deg);
             let dpitch = fpitch - self.pitch_origin_deg;
-            let (tx, ty) =
-                self.clamp_world(dyaw * self.yaw_px_per_deg, dpitch * self.pitch_px_per_deg);
+            let un_x = dyaw * self.yaw_px_per_deg;
+            let un_y = dpitch * self.pitch_px_per_deg;
+            let (tx, ty) = self.clamp_world(un_x, un_y);
+            // Edge-clamped dynamic re-anchoring ("撞边即贴锚，回头即动"):
+            // When head rotation overshoots a virtual-canvas boundary, slide the IMU origin
+            // right up against that edge so reversing head motion immediately pans back off
+            // the wall with zero dead-zone backlash.
+            if tx != un_x && self.yaw_px_per_deg > 0.0 {
+                self.yaw_origin_deg = wrap_deg_180(fyaw - tx / self.yaw_px_per_deg);
+            }
+            if ty != un_y && self.pitch_px_per_deg > 0.0 {
+                self.pitch_origin_deg = fpitch - ty / self.pitch_px_per_deg;
+            }
             self.pan.set_target(tx, ty);
         }
         self.pan.step(dt)

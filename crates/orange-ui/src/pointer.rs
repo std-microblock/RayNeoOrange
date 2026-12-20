@@ -587,10 +587,21 @@ impl ImuPointer {
         let (raw_x, raw_y) = if updated {
             let dyaw = wrap_deg_180(fyaw - self.yaw_origin_deg);
             let dpitch = fpitch - self.pitch_origin_deg;
-            (
-                VIEWPORT_CX + dyaw * self.yaw_px_per_deg,
-                VIEWPORT_CY + dpitch * self.pitch_px_per_deg,
-            )
+            let un_x = VIEWPORT_CX + dyaw * self.yaw_px_per_deg;
+            let un_y = VIEWPORT_CY + dpitch * self.pitch_px_per_deg;
+            let (cx, cy) = self.clamp_to_viewport(un_x, un_y);
+            // Edge-clamped dynamic re-anchoring ("撞边即贴锚，回头即动"):
+            // When head rotation overshoots any viewport edge, slide the IMU origin along with
+            // the head so reversing direction immediately moves the pointer back into the
+            // viewport with zero dead-zone backlash.
+            if cx != un_x && self.yaw_px_per_deg > 0.0 {
+                self.yaw_origin_deg =
+                    wrap_deg_180(fyaw - (cx - VIEWPORT_CX) / self.yaw_px_per_deg);
+            }
+            if cy != un_y && self.pitch_px_per_deg > 0.0 {
+                self.pitch_origin_deg = fpitch - (cy - VIEWPORT_CY) / self.pitch_px_per_deg;
+            }
+            (cx, cy)
         } else {
             self.raw_pos
         };

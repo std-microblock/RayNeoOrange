@@ -105,8 +105,9 @@ pub const HUB_NODES: [HubNode; HUB_NODE_COUNT] = [
 
 // --- Spatial camera & magnetic focus tuning ---
 
-/// World-space pan bounds giving comfortable elastic margin past the outermost icons.
-const CAMERA_BOUNDS: RectF = RectF::new(-188.0, -82.0, 376.0, 164.0);
+/// World-space pan bounds with a crisp ~1.1° elastic margin past the outermost icons so
+/// edge-clamped re-anchoring responds immediately when reversing off any border.
+const CAMERA_BOUNDS: RectF = RectF::new(-164.0, -66.0, 328.0, 132.0);
 /// Tightened optical focus proximity radius so adjacent vertical icons (100 px apart) stay crisp.
 const CAMERA_FOCUS_RADIUS: f32 = 96.0;
 /// Head angular speed (deg/s) below which gentle magnetic snap locks cleanly onto a nearby node.

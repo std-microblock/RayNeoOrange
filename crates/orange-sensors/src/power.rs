@@ -5,11 +5,12 @@
 //! - 3.3 V optical sensor supply rail (`vsensor`, module 13, PMU regs `0x08` / `0x85..0x87`
 //!   with EFUSE word `0x19` trim calibration on PMU type 6).
 //!
-//! MAX17335 register scaling verified against `emulator/platform/BoardI2cDevices.cs`:
+//! MAX17335 register scaling verified against Maxim MAX17335 datasheet & `emulator/platform/BoardI2cDevices.cs`:
 //! - All registers are 16-bit little-endian words (`read_reg_u16_le`).
 //! - `0x06` (`RepSOC`): 1/256 % per LSB -> `soc_pct = (val >> 8).min(100) as u8`.
-//! - `0x08` (`Temp`): signed 1/256 °C per LSB -> `temp_c = ((val as i16) >> 8) as i8`.
-//! - `0x09` (`VCell`): `78.125 uV/LSB` (`5/64 mV/LSB`) -> `vcell_mv = ((val as u64) * 78_125 / 1_000_000) as u16`.
+//! - `0x1A` (`VCell`): `78.125 uV/LSB` (`5/64 mV/LSB`) -> `vcell_mv = ((val as u64) * 78_125 / 1_000_000) as u16`.
+//! - `0x1B` (`Temp`): signed 1/256 °C per LSB -> `temp_c = ((val as i16) >> 8) as i8`
+//!   (falls back to `0x08` if `0x1B == 0` for Renode `BoardI2cDevices.cs` compatibility).
 //! - `0xDB` (`PCKP` PackV): `1.25 mV/LSB` -> `pack_mv = ((val as u32) * 5 / 4) as u16`.
 
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -20,8 +21,9 @@ use orange_pac::{base, cmu, i2c_addr, modify32, read32, write32};
 
 // MAX17335 volatile register addresses (word-indexed, 16-bit LE).
 const MAX17335_REG_REP_SOC: u8 = 0x06;
-const MAX17335_REG_TEMP: u8 = 0x08;
-const MAX17335_REG_VCELL: u8 = 0x09;
+const MAX17335_REG_TEMP_FALLBACK: u8 = 0x08;
+const MAX17335_REG_VCELL: u8 = 0x1A;
+const MAX17335_REG_TEMP: u8 = 0x1B;
 const MAX17335_REG_PACK_V: u8 = 0xDB;
 
 // SC8315 charger registers (7-bit address 0x6B).
@@ -341,7 +343,7 @@ pub fn set_vsensor_power(on: bool) -> Result<(), PmuError> {
 pub struct BatteryReading {
     /// State of charge percentage (`0..=100`).
     pub soc_pct: u8,
-    /// Cell voltage in millivolts (from `VCell` `0x09`, falling back to `PackV` `0xDB`).
+    /// Cell voltage in millivolts (from `VCell` `0x1A`, falling back to `PackV` `0xDB`).
     pub voltage_mv: u16,
     /// Pack voltage in millivolts (from `PCKP` `0xDB`, `1.25 mV/LSB`).
     pub pack_voltage_mv: u16,
@@ -417,7 +419,7 @@ impl DualBatteryStatus {
     }
 }
 
-/// Convert raw MAX17335 `VCell` (`0x09`, 78.125 uV/LSB) to millivolts without 32-bit overflow.
+/// Convert raw MAX17335 `VCell` (`0x1A`, 78.125 uV/LSB) to millivolts without 32-bit overflow.
 #[inline]
 pub const fn vcell_raw_to_mv(raw: u16) -> u16 {
     (((raw as u64) * 78_125) / 1_000_000) as u16
@@ -429,12 +431,22 @@ pub const fn pack_raw_to_mv(raw: u16) -> u16 {
     (((raw as u32) * 5) / 4) as u16
 }
 
-/// Read a single `MAX17335` fuel gauge at `addr` (`0x36` left or `0x76` right) on `I2cBus::Bus0`.
-pub fn read_fuel_gauge(i2c: &BesI2c, addr: u8) -> Result<BatteryReading, I2cError> {
-    let raw_soc = i2c.read_reg_u16_le(addr, MAX17335_REG_REP_SOC)?;
-    let raw_temp = i2c.read_reg_u16_le(addr, MAX17335_REG_TEMP)?;
-    let raw_vcell = i2c.read_reg_u16_le(addr, MAX17335_REG_VCELL)?;
-    let raw_pack = i2c.read_reg_u16_le(addr, MAX17335_REG_PACK_V)?;
+/// Read a single `MAX17335` fuel gauge via an abstract 16-bit LE register reader.
+///
+/// Reads `RepSOC` (`0x06`), `Temp` (`0x1B`, falling back to `0x08` when `0x1B == 0` for
+/// Renode `BoardI2cDevices.cs` compatibility), `VCell` (`0x1A`), and `PCKP` (`0xDB`).
+fn read_fuel_gauge_with<E>(
+    mut read_word: impl FnMut(u8) -> Result<u16, E>,
+) -> Result<BatteryReading, E> {
+    let raw_soc = read_word(MAX17335_REG_REP_SOC)?;
+    let raw_temp_1b = read_word(MAX17335_REG_TEMP)?;
+    let raw_temp = if raw_temp_1b != 0 {
+        raw_temp_1b
+    } else {
+        read_word(MAX17335_REG_TEMP_FALLBACK)?
+    };
+    let raw_vcell = read_word(MAX17335_REG_VCELL)?;
+    let raw_pack = read_word(MAX17335_REG_PACK_V)?;
 
     let soc_pct = (raw_soc >> 8).min(100) as u8;
     let temp_c = ((raw_temp as i16) >> 8) as i8;
@@ -449,6 +461,11 @@ pub fn read_fuel_gauge(i2c: &BesI2c, addr: u8) -> Result<BatteryReading, I2cErro
         temp_c,
         present: true,
     })
+}
+
+/// Read a single `MAX17335` fuel gauge at `addr` (`0x36` left or `0x76` right) on `I2cBus::Bus0`.
+pub fn read_fuel_gauge(i2c: &BesI2c, addr: u8) -> Result<BatteryReading, I2cError> {
+    read_fuel_gauge_with(|reg| i2c.read_reg_u16_le(addr, reg))
 }
 
 /// Read both left (`0x36`) and right (`0x76`) MAX17335 fuel gauges on `i2c0`,
@@ -540,5 +557,94 @@ impl ChargerDriver {
             raw_status,
             raw_fault,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max17335_reads_0x1a_vcell_and_0x1b_temp_on_real_silicon() {
+        // Real MAX17335 register map:
+        // - 0x06 RepSOC = 87%
+        // - 0x08 MaxMinVolt (garbage if read as Temp, e.g. -30C = 0xE200)
+        // - 0x09 MaxMinCurr (garbage if read as VCell, e.g. 9228 -> 721 mV)
+        // - 0x1A VCell = 52480 -> 4100 mV
+        // - 0x1B Temp = 29°C
+        // - 0xDB PCKP = 3280 -> 4100 mV
+        let mut fallback_read = false;
+        let reading = read_fuel_gauge_with(|reg| -> Result<u16, ()> {
+            Ok(match reg {
+                0x06 => 87u16 << 8,
+                0x08 => {
+                    fallback_read = true;
+                    (-30i16 as u16) << 8
+                }
+                0x09 => 9228,
+                0x1A => 52_480,
+                0x1B => 29u16 << 8,
+                0xDB => 3_280,
+                _ => 0,
+            })
+        })
+        .expect("real silicon read succeeds");
+
+        assert!(!fallback_read, "0x08 fallback must not be read when 0x1B is non-zero");
+        assert!(reading.present);
+        assert_eq!(reading.soc_pct, 87);
+        assert_eq!(reading.voltage_mv, 4100);
+        assert_eq!(reading.pack_voltage_mv, 4100);
+        assert_eq!(reading.temp_c, 29);
+
+        // Verify signed negative temperatures in 0x1B decode cleanly (-5°C = 0xFB00).
+        let cold = read_fuel_gauge_with(|reg| -> Result<u16, ()> {
+            Ok(match reg {
+                0x06 => 50u16 << 8,
+                0x1A => 49_920, // 3900 mV
+                0x1B => ((-5i8) as u8 as u16) << 8,
+                0xDB => 3_120,
+                _ => 0,
+            })
+        })
+        .expect("cold temp read succeeds");
+        assert_eq!(cold.temp_c, -5);
+        assert_eq!(cold.voltage_mv, 3900);
+    }
+
+    #[test]
+    fn max17335_falls_back_to_0x08_temp_when_0x1b_is_zero_for_renode() {
+        // Matches `emulator/platform/BoardI2cDevices.cs`:
+        // 0x06 = 82<<8, 0x08 = 25<<8, 0x1A = 51200 (4000 mV), 0x1B = 0, 0xDB = 3200 (4000 mV).
+        let reading = read_fuel_gauge_with(|reg| -> Result<u16, ()> {
+            Ok(match reg {
+                0x06 => 82u16 << 8,
+                0x08 => 25u16 << 8,
+                0x1A => 51_200,
+                0x1B => 0,
+                0xDB => 3_200,
+                _ => 0,
+            })
+        })
+        .expect("renode fallback read succeeds");
+
+        assert_eq!(reading.soc_pct, 82);
+        assert_eq!(reading.voltage_mv, 4000);
+        assert_eq!(reading.pack_voltage_mv, 4000);
+        assert_eq!(reading.temp_c, 25);
+
+        // If 0x1A VCell is 0, fall back to 0xDB PackV.
+        let pack_fallback = read_fuel_gauge_with(|reg| -> Result<u16, ()> {
+            Ok(match reg {
+                0x06 => 75u16 << 8,
+                0x1A => 0,
+                0x1B => 26u16 << 8,
+                0xDB => 3_100, // 3875 mV
+                _ => 0,
+            })
+        })
+        .expect("pack fallback read succeeds");
+        assert_eq!(pack_fallback.voltage_mv, 3875);
+        assert_eq!(pack_fallback.pack_voltage_mv, 3875);
     }
 }

@@ -925,3 +925,57 @@ fn clock_colon_stays_crisp_and_uniform_without_frozen_dimming_and_focus_glow_ren
         "focused app should display subtle minimal focus glow dot"
     );
 }
+
+#[test]
+fn hub_virtual_screen_wall_reanchoring_moves_back_immediately() {
+    let mut hub = HubApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    hub.on_enter(&sys);
+
+    // Slam head hard left (-70°) far past the left Hub boundary (-164 px).
+    for deg in 1..=70 {
+        hub.on_input(
+            AppInput::ImuMotion {
+                yaw_deg: -(deg as f32),
+                pitch_deg: -4.0,
+                roll_deg: 0.0,
+                yaw_rate_dps: -45.0,
+                pitch_rate_dps: 0.0,
+                dt_s: 1.0 / 60.0,
+            },
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        hub.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
+    assert_eq!(hub.focused_app(), Some(AppId::Nav));
+    let (wall_tx, _) = hub.camera().target();
+    assert!(wall_tx <= -147.0, "expected camera clamped near Nav/left wall, got {wall_tx}");
+
+    // Immediately turn head right by +5° (-70° -> -65°): camera MUST move substantially right
+    // off Nav toward Center Clock instead of staying stuck until returning near 0°!
+    for step in 1..=5 {
+        hub.on_input(
+            AppInput::ImuMotion {
+                yaw_deg: -70.0 + (step as f32),
+                pitch_deg: -4.0,
+                roll_deg: 0.0,
+                yaw_rate_dps: 35.0,
+                pitch_rate_dps: 0.0,
+                dt_s: 1.0 / 60.0,
+            },
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        hub.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
+    let (rev_tx, _) = hub.camera().target();
+    assert!(
+        rev_tx > -115.0,
+        "reversing +5° right off left wall must immediately pan right off Nav, got rev_tx={rev_tx}"
+    );
+}
