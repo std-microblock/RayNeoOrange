@@ -361,6 +361,7 @@ fn sample_toast(id: u32, app: NotifyAppKind, ttl_ms: u16) -> NotificationToast {
         ttl_ms,
         sender: hs("微信 · 张三"),
         preview: hs("在复兴中路路口等你，到了发消息！"),
+        icon_16x16: None,
     }
 }
 
@@ -1969,4 +1970,233 @@ fn long_press_and_close_app_return_to_hub_invokes_on_enter_hub() {
     assert_eq!(shell.active_app(), AppId::Hub);
     assert_eq!(reg.exited, vec![AppId::Settings]);
     assert_eq!(reg.entered, vec![AppId::Hub]);
+}
+
+#[test]
+fn toast_countdown_progress_bar_animates_smoothly_at_60hz_then_returns_to_idle() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new_active(&mut reg);
+    let mut backend = RecordingBackend::default();
+
+    // Settle initial wake transition on static Hub -> zero idle redraws
+    step_and_render(&mut shell, &mut reg, &mut backend, 30, 1.0 / 60.0);
+    assert!(!shell.has_active_animations());
+    assert!(!shell.needs_render(&reg));
+    assert_eq!(shell.recommended_sleep_ms(), DirtyTracker::MAX_IDLE_SLEEP_MS);
+
+    // Push a 2.0 s notification toast and let its slide-in spring settle completely at TOAST_VISIBLE_Y
+    shell.on_notify_message(NotifyMessage::Toast(sample_toast(
+        301,
+        NotifyAppKind::WeChat,
+        2000,
+    )));
+    step_and_render(&mut shell, &mut reg, &mut backend, 50, 1.0 / 60.0);
+
+    assert!(shell.toast().is_presenting());
+    assert!(
+        (shell.toast().current_y() - TOAST_VISIBLE_Y).abs() < 1e-3,
+        "slide-in spring should already be settled at TOAST_VISIBLE_Y, got {}",
+        shell.toast().current_y()
+    );
+    assert!(shell.toast().remaining_s() > 1.0);
+
+    // Even AFTER the slide-in spring has settled, the bottom countdown hairline MUST keep
+    // animation active, mutate the fine-grained state hash every 60 Hz frame, stay at <=16 ms
+    // sleep cadence, and shrink smoothly on every frame!
+    let mut prev_hash = shell.compute_state_hash(&reg);
+    let mut prev_bar_w = f32::INFINITY;
+    for frame in 0..20 {
+        shell.tick(1.0 / 60.0, &mut reg);
+        assert!(
+            shell.toast().is_animating(),
+            "toast must report is_animating() == true while visibly counting down (frame {frame})"
+        );
+        assert!(
+            shell.has_active_animations(),
+            "shell must report has_active_animations() == true during countdown (frame {frame})"
+        );
+        let cur_hash = shell.compute_state_hash(&reg);
+        assert_ne!(
+            cur_hash, prev_hash,
+            "state hash must invalidate on every 60 Hz frame as bar_w_q4 shrinks (frame {frame})"
+        );
+        prev_hash = cur_hash;
+        assert!(
+            shell.needs_render(&reg),
+            "needs_render() must be true on every 60 Hz countdown frame (frame {frame})"
+        );
+        assert!(
+            shell.recommended_sleep_ms() <= DirtyTracker::DEFAULT_ACTIVE_FRAME_MS,
+            "recommended_sleep_ms() must stay at 60 Hz (<=16 ms) during countdown, got {}",
+            shell.recommended_sleep_ms()
+        );
+
+        backend.stroke_lines.clear();
+        {
+            let mut painter = StereoPainter::new(&mut backend);
+            shell.render(&mut painter, &mut reg);
+        }
+        // After rendering, recommended_sleep_ms() must stay at 16 ms (~60 Hz) for smooth pacing.
+        assert_eq!(
+            shell.recommended_sleep_ms(),
+            DirtyTracker::DEFAULT_ACTIVE_FRAME_MS
+        );
+        // Bottom countdown hairline is drawn at y = TOAST_VISIBLE_Y + TOAST_H - 1.5 with luma::DIM
+        let bar_line = backend
+            .stroke_lines
+            .iter()
+            .find(|l| {
+                (l.y0 - (TOAST_VISIBLE_Y + TOAST_H - 1.5)).abs() < 0.2
+                    && l.luma == luma::DIM
+                    && (l.depth - depth::ELEVATED).abs() < 1e-3
+            })
+            .expect("bottom TTL countdown hairline must be rendered");
+        let bar_w = bar_line.x1 - bar_line.x0;
+        assert!(
+            bar_w < prev_bar_w - 0.5,
+            "countdown hairline must shrink smoothly each frame (prev={prev_bar_w}, cur={bar_w})"
+        );
+        prev_bar_w = bar_w;
+    }
+
+    // Advance through remaining TTL + slide-out until hidden, then confirm clean return to idle!
+    step_and_render(&mut shell, &mut reg, &mut backend, 140, 1.0 / 60.0);
+    assert!(!shell.toast().is_visible());
+    assert!(!shell.toast().is_presenting());
+    assert!(!shell.toast().is_animating());
+    assert!(!shell.has_active_animations());
+    assert!(!shell.needs_render(&reg));
+    assert_eq!(shell.recommended_sleep_ms(), DirtyTracker::MAX_IDLE_SLEEP_MS);
+}
+
+#[test]
+fn toast_renders_merged_16x16_bitmap_icon_and_falls_back_when_none_or_empty() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new_active(&mut reg);
+    let mut backend = RecordingBackend::default();
+
+    step_and_render(&mut shell, &mut reg, &mut backend, 30, 1.0 / 60.0);
+
+    // 1. Real 16x16 MSB-first monochrome bitmap with known horizontal runs:
+    //    - Row 0:  0b1111_0000_0000_1111 -> 2 merged runs: [0..4), [12..16)
+    //    - Row 5:  0b0011_1111_1111_1100 -> 1 merged run:  [2..14)
+    //    - Row 15: 0b1000_0000_0000_0001 -> 2 single runs: [0..1), [15..16)
+    //    Total: 5 merged `fill_rect` calls (instead of 22 individual pixel rects) and 0 `draw_icon`.
+    let mut bits = [0u8; 32];
+    bits[0] = 0xF0;
+    bits[1] = 0x0F;
+    bits[5 * 2] = 0x3F;
+    bits[5 * 2 + 1] = 0xFC;
+    bits[15 * 2] = 0x80;
+    bits[15 * 2 + 1] = 0x01;
+
+    let mut toast_with_bmp = sample_toast(401, NotifyAppKind::WeChat, 4500);
+    toast_with_bmp.icon_16x16 = Some(bits);
+    shell.on_notify_message(NotifyMessage::Toast(toast_with_bmp));
+    step_and_render(&mut shell, &mut reg, &mut backend, 50, 1.0 / 60.0);
+    assert!((shell.toast().current_y() - TOAST_VISIBLE_Y).abs() < 1e-3);
+
+    backend.fill_rects.clear();
+    backend.icon_draws.clear();
+    {
+        let mut painter = StereoPainter::new(&mut backend);
+        shell.render(&mut painter, &mut reg);
+    }
+
+    assert!(
+        backend.icon_draws.is_empty(),
+        "real 16x16 bitmap icon must NOT invoke NotifyAppKind vector icon fallback"
+    );
+
+    let bmp_rects: std::vec::Vec<RectF> = backend
+        .fill_rects
+        .iter()
+        .filter_map(|&(r, rad, lu, alpha, d)| {
+            if lu == luma::BRIGHT
+                && alpha == 255
+                && rad.abs() < 1e-4
+                && (d - depth::ELEVATED).abs() < 1e-3
+            {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let pitch = TOAST_ICON_PIXEL_PITCH;
+    let rect_x = VIEWPORT_CX - TOAST_W * 0.5;
+    let icon_cx = rect_x + 24.0;
+    let icon_cy = TOAST_VISIBLE_Y + TOAST_H * 0.5;
+    let ox = icon_cx - 8.0 * pitch;
+    let oy = icon_cy - 8.0 * pitch;
+
+    let expected = [
+        RectF::new(ox + 0.0 * pitch, oy + 0.0 * pitch, 4.0 * pitch, pitch),
+        RectF::new(ox + 12.0 * pitch, oy + 0.0 * pitch, 4.0 * pitch, pitch),
+        RectF::new(ox + 2.0 * pitch, oy + 5.0 * pitch, 12.0 * pitch, pitch),
+        RectF::new(ox + 0.0 * pitch, oy + 15.0 * pitch, 1.0 * pitch, pitch),
+        RectF::new(ox + 15.0 * pitch, oy + 15.0 * pitch, 1.0 * pitch, pitch),
+    ];
+    assert_eq!(
+        bmp_rects.len(),
+        expected.len(),
+        "expected exactly 5 merged horizontal fill_rect runs, got {bmp_rects:?}"
+    );
+    for (got, exp) in bmp_rects.iter().zip(expected.iter()) {
+        assert!((got.x - exp.x).abs() < 1e-3 && (got.y - exp.y).abs() < 1e-3);
+        assert!((got.w - exp.w).abs() < 1e-3 && (got.h - exp.h).abs() < 1e-3);
+    }
+
+    // Mutating the 16x16 bitmap invalidates state_hash cleanly
+    let hash_a = shell.compute_state_hash(&reg);
+    let mut bits_b = bits;
+    bits_b[2] = 0xFF;
+    let mut toast_b = sample_toast(401, NotifyAppKind::WeChat, 4500);
+    toast_b.icon_16x16 = Some(bits_b);
+    shell.on_notify_message(NotifyMessage::Toast(toast_b));
+    let hash_b = shell.compute_state_hash(&reg);
+    assert_ne!(hash_a, hash_b, "changing icon_16x16 bytes must invalidate state hash");
+
+    // 2. `icon_16x16: None` cleanly falls back to NotifyAppKind vector icon (`Icon::WeChat`)
+    shell.on_notify_message(NotifyMessage::Toast(sample_toast(
+        402,
+        NotifyAppKind::WeChat,
+        4500,
+    )));
+    step_and_render(&mut shell, &mut reg, &mut backend, 50, 1.0 / 60.0);
+
+    backend.fill_rects.clear();
+    backend.icon_draws.clear();
+    {
+        let mut painter = StereoPainter::new(&mut backend);
+        shell.render(&mut painter, &mut reg);
+    }
+    assert!(
+        backend.icon_draws.iter().any(|&(ic, ..)| ic == Icon::WeChat),
+        "icon_16x16: None must fall back to NotifyAppKind vector icon"
+    );
+    assert!(
+        !backend
+            .fill_rects
+            .iter()
+            .any(|&(_, rad, lu, _, d)| lu == luma::BRIGHT && rad.abs() < 1e-4 && (d - depth::ELEVATED).abs() < 1e-3),
+        "fallback vector path must not emit bitmap pixel fill_rects"
+    );
+
+    // 3. All-zero `Some([0u8; 32])` bitmap also falls back gracefully instead of drawing a blank hole
+    let mut empty_bmp_toast = sample_toast(403, NotifyAppKind::Lark, 4500);
+    empty_bmp_toast.icon_16x16 = Some([0u8; 32]);
+    shell.on_notify_message(NotifyMessage::Toast(empty_bmp_toast));
+    step_and_render(&mut shell, &mut reg, &mut backend, 50, 1.0 / 60.0);
+
+    backend.icon_draws.clear();
+    {
+        let mut painter = StereoPainter::new(&mut backend);
+        shell.render(&mut painter, &mut reg);
+    }
+    assert!(
+        backend.icon_draws.iter().any(|&(ic, ..)| ic == Icon::Message),
+        "all-zero icon_16x16 bitmap must fall back cleanly to NotifyAppKind vector icon"
+    );
 }

@@ -29,6 +29,15 @@ pub const DEFAULT_TOAST_TTL_S: f32 = 4.5;
 pub const TOAST_W: f32 = 388.0;
 pub const TOAST_H: f32 = 44.0;
 
+/// Logical pixel pitch for each 1-bit pixel of a 16×16 monochrome app icon (`16 × 1.5 = 24 px`).
+pub const TOAST_ICON_PIXEL_PITCH: f32 = 1.5;
+
+/// Side length (in source pixels) of an incoming 1-bit monochrome app icon bitmap.
+const TOAST_ICON_GRID: usize = 16;
+
+/// Horizontal inset (from each side of the toast pill) for the bottom TTL progress hairline.
+const PROGRESS_LINE_INSET_X: f32 = 16.0;
+
 /// Top-layer notification banner overlay with spring drop-in and automatic TTL dismissal.
 #[derive(Debug, Clone)]
 pub struct ToastOverlay {
@@ -110,7 +119,12 @@ impl ToastOverlay {
     pub fn start_hide(&mut self) {
         self.presenting = false;
         self.remaining_s = 0.0;
-        self.y_spring.set_target(TOAST_HIDDEN_Y);
+        if self.y_spring.value() <= TOAST_HIDDEN_Y + 0.5 {
+            self.y_spring.snap(TOAST_HIDDEN_Y);
+            self.active = None;
+        } else {
+            self.y_spring.set_target(TOAST_HIDDEN_Y);
+        }
     }
 
     /// Immediately clear and hide any toast with zero animation (`ShakeSleep` / hard power cut).
@@ -133,7 +147,10 @@ impl ToastOverlay {
             }
         }
         self.y_spring.step(dt_s);
-        if self.y_spring.is_settled(Spring1D::DEFAULT_EPS) {
+        if !self.presenting && self.y_spring.value() <= TOAST_HIDDEN_Y + 0.5 {
+            self.y_spring.snap(TOAST_HIDDEN_Y);
+            self.active = None;
+        } else if self.y_spring.is_settled(Spring1D::DEFAULT_EPS) {
             self.y_spring.snap(self.y_spring.target());
             if !self.presenting {
                 self.active = None;
@@ -164,10 +181,28 @@ impl ToastOverlay {
         self.remaining_s
     }
 
-    /// Returns `true` while the vertical slide spring is still moving.
+    /// Current logical pixel width of the bottom remaining-TTL countdown hairline.
+    #[inline]
+    pub fn progress_bar_width(&self) -> f32 {
+        if !self.presenting || self.total_ttl_s <= 0.0 || self.remaining_s <= 0.0 {
+            return 0.0;
+        }
+        let frac = clamp01(self.remaining_s / self.total_ttl_s);
+        lerp(0.0, TOAST_W - PROGRESS_LINE_INSET_X * 2.0, frac)
+    }
+
+    /// Returns `true` while the toast is visibly moving (slide-in / slide-out spring) OR
+    /// actively counting down its bottom TTL progress hairline.
+    ///
+    /// Returns `false` the instant the toast is hidden (`!self.is_visible()`), allowing the
+    /// shell to immediately return to zero-power clock-gated idle.
     #[inline]
     pub fn is_animating(&self) -> bool {
+        if !self.is_visible() {
+            return false;
+        }
         !self.y_spring.is_settled(Spring1D::DEFAULT_EPS)
+            || (self.presenting && self.total_ttl_s > 0.0 && self.remaining_s > 0.0)
     }
 
     /// Current vertical top coordinate `y` (`-58.0..=6.0`).
@@ -203,14 +238,20 @@ impl ToastOverlay {
             h.write_u8(t.app.to_u8());
             h.write_str(t.sender.as_str());
             h.write_str(t.preview.as_str());
+            if let Some(ref bits) = t.icon_16x16 {
+                h.write_bool(true);
+                h.write_bytes(bits);
+            } else {
+                h.write_bool(false);
+            }
         } else {
             h.write_u32(0);
         }
         h.write_f32_quantized(self.y_spring.value(), 0.25);
         if self.presenting && self.total_ttl_s > 0.0 {
-            // Quantize TTL hairline smoothly (~12 steps across lifetime to avoid idle churn,
-            // or crisp updates while visible).
-            h.write_f32_quantized(self.remaining_s / self.total_ttl_s, 0.05);
+            // Quarter-pixel quantization (`bar_w_q4`) so every 60 Hz shrink step of the
+            // bottom countdown progress hairline triggers a crisp redraw.
+            h.write_f32_quantized(self.progress_bar_width(), 0.25);
         }
     }
 
@@ -264,11 +305,27 @@ impl ToastOverlay {
                 145,
             );
 
-            // Source app vector icon on left
-            let icon = notify_kind_icon(toast.app);
+            // Source app icon on left: render real 16×16 monochrome app bitmap using merged
+            // horizontal `fill_rect` runs when available (and non-empty), else fall back to
+            // the built-in `NotifyAppKind` vector icon.
             let icon_cx = rect.x + 24.0;
             let icon_cy = rect.y + rect.h * 0.5;
-            p.draw_icon(icon, icon_cx, icon_cy, 19.0, 0.0, luma::BRIGHT, 255);
+            if let Some(ref bits) = toast.icon_16x16
+                && bits.iter().any(|&b| b != 0)
+            {
+                draw_bitmap_icon_16x16(
+                    p,
+                    bits,
+                    icon_cx,
+                    icon_cy,
+                    TOAST_ICON_PIXEL_PITCH,
+                    luma::BRIGHT,
+                    255,
+                );
+            } else {
+                let icon = notify_kind_icon(toast.app);
+                p.draw_icon(icon, icon_cx, icon_cy, 19.0, 0.0, luma::BRIGHT, 255);
+            }
 
             // Sender (top row) + 1-line preview (bottom row)
             let text_x = rect.x + 44.0;
@@ -299,9 +356,7 @@ impl ToastOverlay {
             // Minimal remaining-TTL progress hairline along bottom edge (whisper-soft alpha so it
             // stays gracefully separated from Quick Panel's top icon row).
             if self.presenting && self.total_ttl_s > 0.0 {
-                let frac = clamp01(self.remaining_s / self.total_ttl_s);
-                let line_max_w = rect.w - 32.0;
-                let cur_w = lerp(0.0, line_max_w, frac);
+                let cur_w = self.progress_bar_width();
                 if cur_w > 1.0 {
                     let cx = rect.x + rect.w * 0.5;
                     let ly = rect.bottom() - 1.5;
@@ -318,6 +373,50 @@ impl ToastOverlay {
                 }
             }
         });
+    }
+}
+
+/// Render a 16×16 1-bit row-major MSB-first monochrome app icon bitmap centered at `(cx, cy)`
+/// using merged horizontal `fill_rect` runs (zero texture/atlas overhead).
+fn draw_bitmap_icon_16x16<B: RenderBackend>(
+    painter: &mut StereoPainter<'_, B>,
+    bits: &[u8; 32],
+    cx: f32,
+    cy: f32,
+    pitch: f32,
+    luma_val: u8,
+    alpha: u8,
+) {
+    let side = (TOAST_ICON_GRID as f32) * pitch;
+    let origin_x = cx - side * 0.5;
+    let origin_y = cy - side * 0.5;
+
+    for y in 0..TOAST_ICON_GRID {
+        let row_bits = u16::from_be_bytes([bits[y * 2], bits[y * 2 + 1]]);
+        if row_bits == 0 {
+            continue;
+        }
+        let ry = origin_y + (y as f32) * pitch;
+        let mut x = 0usize;
+        while x < TOAST_ICON_GRID {
+            while x < TOAST_ICON_GRID && (row_bits & (0x8000u16 >> x)) == 0 {
+                x += 1;
+            }
+            if x >= TOAST_ICON_GRID {
+                break;
+            }
+            let x0 = x;
+            while x < TOAST_ICON_GRID && (row_bits & (0x8000u16 >> x)) != 0 {
+                x += 1;
+            }
+            let run_rect = RectF::new(
+                origin_x + (x0 as f32) * pitch,
+                ry,
+                ((x - x0) as f32) * pitch,
+                pitch,
+            );
+            painter.fill_rect(run_rect, 0.0, luma_val, alpha);
+        }
     }
 }
 

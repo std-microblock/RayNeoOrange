@@ -57,7 +57,10 @@ pub use quick_panel::{
     BRIGHTNESS_HIGH_95, BRIGHTNESS_LOW_40, BRIGHTNESS_MID_70, QUICK_GRID_RECT, QuickAction,
     QuickPanel, QuickPanelOutcome, next_brightness_preset,
 };
-pub use toast::{DEFAULT_TOAST_TTL_S, TOAST_H, TOAST_HIDDEN_Y, TOAST_VISIBLE_Y, TOAST_W, ToastOverlay};
+pub use toast::{
+    DEFAULT_TOAST_TTL_S, TOAST_H, TOAST_HIDDEN_Y, TOAST_ICON_PIXEL_PITCH, TOAST_VISIBLE_Y, TOAST_W,
+    ToastOverlay,
+};
 pub use transition::{
     CLOSE_APP_DURATION_S, OPEN_APP_DURATION_S, SHAKE_SLEEP_DURATION_S, SLEEP_COLLAPSE_DURATION_S,
     SWITCH_APP_DURATION_S, ShellTransitionMode, TransitionDirector, WAKE_ACTIVE_DURATION_S,
@@ -972,12 +975,8 @@ impl OrangeShell {
             return 0;
         }
         let mut sleep_ms = base;
-        if self.toast.is_presenting() {
-            let rem_ms = libm::ceilf(self.toast.remaining_s() * 1000.0) as u32;
-            let toast_cap = rem_ms.clamp(DirtyTracker::DEFAULT_ACTIVE_FRAME_MS, 100);
-            if toast_cap < sleep_ms {
-                sleep_ms = toast_cap;
-            }
+        if self.toast.is_animating() && DirtyTracker::DEFAULT_ACTIVE_FRAME_MS < sleep_ms {
+            sleep_ms = DirtyTracker::DEFAULT_ACTIVE_FRAME_MS;
         }
         if self.power_state == PowerState::Glance && sleep_ms > 100 {
             let rem_ms = libm::ceilf(self.glance.remaining_idle_s() * 1000.0) as u32;
