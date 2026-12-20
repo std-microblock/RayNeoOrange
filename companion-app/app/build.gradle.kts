@@ -1,8 +1,35 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val keystoreProps = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.exists()) {
+        f.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(propKey: String, envKey: String): String? =
+    keystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(envKey)?.takeIf { it.isNotBlank() }
+
+val releaseStoreFilePath = signingProp("storeFile", "ANDROID_KEYSTORE_PATH")
+val releaseStorePassword = signingProp("storePassword", "ANDROID_KEYSTORE_PASSWORD")
+val releaseKeyAlias = signingProp("keyAlias", "ANDROID_KEY_ALIAS")
+val releaseKeyPassword = signingProp("keyPassword", "ANDROID_KEY_PASSWORD")
+val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
+
+val appVersionName = (project.findProperty("versionName") as String?)?.trim()?.removePrefix("v")?.ifBlank { null }
+    ?: "0.1.0"
+val appVersionCode = (project.findProperty("versionCode") as String?)?.trim()?.toIntOrNull()
+    ?: 1
 
 android {
     namespace = "com.rayneoorange.os"
@@ -13,8 +40,20 @@ android {
         applicationId = "com.rayneoorange.os"
         minSdk = 31
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.2.0-orange-os"
+        versionCode = appVersionCode
+        versionName = appVersionName
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                val f = file(releaseStoreFilePath!!)
+                storeFile = if (f.isAbsolute) f else rootProject.file(releaseStoreFilePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
@@ -23,6 +62,9 @@ android {
         }
         release {
             isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

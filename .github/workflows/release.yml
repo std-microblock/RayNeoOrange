@@ -1,0 +1,112 @@
+name: Release Build & Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.1)'
+        required: true
+        type: string
+      changelog:
+        description: 'Short changelog for manifest.json'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            CHANGELOG="${{ inputs.changelog }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            CHANGELOG="RayNeoOrange ${TAG} automated release"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "changelog=${CHANGELOG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust toolchain (thumbv8m.main-none-eabihf)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv8m.main-none-eabihf
+          components: llvm-tools
+
+      - name: Build RayNeoOrange Rust firmware (Fast OTA payload)
+        working-directory: firmware
+        run: |
+          RUSTFLAGS="-C link-arg=-Tlink-mux-10813.ld" \
+            cargo build --release -p orange-firmware --target thumbv8m.main-none-eabihf
+          mkdir -p ../dist
+          python3 tools/pack_dual_10813.py \
+            --fast-only \
+            --orange-elf target/thumbv8m.main-none-eabihf/release/orange-firmware \
+            --out-dir ../dist
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Decode Android release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > companion-app/release-keystore.jks
+            echo "ANDROID_KEYSTORE_PATH=${GITHUB_WORKSPACE}/companion-app/release-keystore.jks" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build signed Companion App Release APK
+        working-directory: companion-app
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease \
+            -PversionName="${{ steps.meta.outputs.version }}" \
+            -PversionCode="${{ github.run_number }}" \
+            --no-daemon
+          cp app/build/outputs/apk/release/app-release*.apk ../dist/RayNeoOrange-companion.apk
+
+      - name: Generate manifest.json
+        run: |
+          python3 firmware/tools/generate_manifest.py \
+            --repo "${{ github.repository }}" \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --changelog "${{ steps.meta.outputs.changelog }}" \
+            --fast-payload dist/orange-payload.bin \
+            --fast-json dist/orange-payload.json \
+            --companion-apk dist/RayNeoOrange-companion.apk \
+            --out dist/manifest.json
+          cat dist/manifest.json
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: RayNeoOrange ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/orange-payload.bin
+            dist/orange-payload.json
+            dist/RayNeoOrange-companion.apk
+            dist/manifest.json

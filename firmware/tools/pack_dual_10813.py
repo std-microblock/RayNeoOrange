@@ -72,10 +72,12 @@ def find_objcopy() -> str:
     ):
         if cand and Path(cand).exists():
             return str(cand)
-    # Fallback to rustup's bundled llvm-objcopy
+    # Fallback to rustup's bundled llvm-objcopy (Windows .exe or Linux/macOS binary)
     sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
-    for p in Path(sysroot).rglob("llvm-objcopy.exe"):
-        return str(p)
+    for name in ("llvm-objcopy.exe", "llvm-objcopy"):
+        for p in Path(sysroot).rglob(name):
+            if p.is_file():
+                return str(p)
     raise FileNotFoundError("llvm-objcopy not found")
 
 
