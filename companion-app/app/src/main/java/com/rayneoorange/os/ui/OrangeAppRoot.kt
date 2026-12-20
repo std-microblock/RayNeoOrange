@@ -482,7 +482,7 @@ fun OrangeAppRoot(
             DevicePickerSheetContent(
                 hasBlePermissions = hasBlePermissions,
                 isConnected = isConnected,
-                connectedDeviceName = connectedInfo?.name?.takeIf { it.isNotBlank() } ?: "RayNeo X3",
+                connectedDeviceName = connectedInfo?.name?.takeIf { it.isNotBlank() } ?: "雷鸟 IO",
                 isScanning = connState == GlassesBleClient.ConnectionState.SCANNING,
                 scannedDevices = scannedDevices,
                 showAllDevices = showAllDevices,
@@ -777,7 +777,7 @@ private fun DevicePickerSheetContent(
                     color = OrangeColors.InkPrimary,
                 )
                 Text(
-                    text = "展开 RayNeo X3 镜腿即可被附近蓝牙发现",
+                    text = "展开雷鸟 IO 镜腿即可被附近蓝牙发现",
                     style = MaterialTheme.typography.bodySmall,
                     color = OrangeColors.InkSecondary,
                 )
@@ -924,7 +924,7 @@ private fun DevicePickerSheetContent(
                             )
                             val sub = when {
                                 dev.isBonded -> "已配对 · 点击连接"
-                                dev.isHighlighted -> "RayNeo X3 附近设备"
+                                dev.isHighlighted -> "雷鸟 IO 附近设备"
                                 else -> dev.address
                             }
                             Text(

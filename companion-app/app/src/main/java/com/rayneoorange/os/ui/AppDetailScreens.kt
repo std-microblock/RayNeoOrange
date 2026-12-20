@@ -1476,7 +1476,7 @@ fun NotificationsDetailScreen(
                                 id = id,
                                 app = sampleKind,
                                 ttlMs = 5_000,
-                                sender = "$sampleLabel · RayNeo X3",
+                                sender = "$sampleLabel · 雷鸟 IO",
                                 preview = "通知转发与真实应用图标同步测试",
                                 icon16x16 = iconBytes,
                             )

@@ -143,9 +143,9 @@ fun GlassesTab(
 
     val deviceTitle = remember(connectedInfo, isConnected) {
         if (isConnected) {
-            connectedInfo?.name?.takeIf { it.isNotBlank() } ?: "RayNeo X3"
+            connectedInfo?.name?.takeIf { it.isNotBlank() } ?: "雷鸟 IO"
         } else {
-            "RayNeo X3"
+            "雷鸟 IO"
         }
     }
 
@@ -632,7 +632,7 @@ private fun HeroGlassesShowcaseCard(
         // Studio 3D RayNeo X3 Product Render with Soft Seamless Edge Feathering
         Image(
             painter = painterResource(id = R.drawable.hero_rayneo_x3),
-            contentDescription = "RayNeo X3 智能眼镜",
+            contentDescription = "雷鸟 IO 智能眼镜",
             contentScale = ContentScale.Fit,
             modifier = Modifier
                 .fillMaxWidth()
@@ -1103,7 +1103,7 @@ private fun OpticalDisplaySheetContent(
         )
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "实时调节 RayNeo X3 光波导成像焦距与视差深度",
+            text = "实时调节 雷鸟 IO 光波导成像焦距与视差深度",
             style = MaterialTheme.typography.bodySmall,
             color = OrangeColors.InkSecondary,
         )

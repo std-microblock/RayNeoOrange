@@ -150,7 +150,7 @@ fun TuningTab(
     }
 
     val connectedName = remember(connectedInfo) {
-        connectedInfo?.name?.takeIf { it.isNotBlank() } ?: "RayNeo X3"
+        connectedInfo?.name?.takeIf { it.isNotBlank() } ?: "雷鸟 IO"
     }
 
     Column(
@@ -372,7 +372,7 @@ fun TuningTab(
                             id = id,
                             app = OrangeProtocol.NotifyAppKind.WECHAT,
                             ttlMs = 5_000,
-                            sender = "RayNeo X3",
+                            sender = "雷鸟 IO",
                             preview = "通知链路畅通，消息轻提示工作正常。",
                         )
                         app.bleClient.sendNotify(OrangeProtocol.NotifyMessage.Toast(toast))
@@ -491,7 +491,7 @@ private fun ExploreGestureGuideSheetContent() {
         )
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "掌握 RayNeo X3 表冠与头部姿态的自然交互方式",
+            text = "掌握雷鸟 IO 表冠与头部姿态的自然交互方式",
             style = MaterialTheme.typography.bodySmall,
             color = OrangeColors.InkSecondary,
         )

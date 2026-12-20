@@ -278,7 +278,7 @@ fun OobeScreen(
                     OobeStep.DETECT_AND_UPDATE -> {
                         val useMirror = prefs.otaMirrorPrefix.isNotBlank()
                         OobeDetectAndUpdateStep(
-                            deviceName = connectedInfo?.name ?: "RayNeo X3",
+                            deviceName = connectedInfo?.name ?: "雷鸟 IO",
                             probingOs = probingOs,
                             detectedOs = detectedOs,
                             bootOsVersion = bootStatus?.os,
@@ -380,7 +380,7 @@ private fun OobeWelcomeStep(
         ) {
             Image(
                 painter = painterResource(id = R.drawable.hero_rayneo_x3),
-                contentDescription = "RayNeo X3",
+                contentDescription = "雷鸟 IO",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -394,7 +394,7 @@ private fun OobeWelcomeStep(
                 color = OrangeColors.InkPrimary,
             )
             Text(
-                text = "专为 RayNeo X3 打造的裸机 Rust 光波导系统与伴侣应用。请先授予必要权限，随后配对眼镜并自动检测固件状态。",
+                text = "专为雷鸟 IO 打造的第三方 Rust 光波导固件与伴侣应用。请先授予必要权限，随后配对眼镜并自动检测固件状态。",
                 style = MaterialTheme.typography.bodySmall,
                 color = OrangeColors.InkSecondary,
                 lineHeight = 20.sp,
@@ -409,7 +409,7 @@ private fun OobeWelcomeStep(
                 PermissionRow(
                     icon = Icons.Rounded.Bluetooth,
                     title = "蓝牙与附近设备",
-                    subtitle = "必需 · 用于发现并连接 RayNeo X3 及推送 OTA",
+                    subtitle = "必需 · 用于发现并连接雷鸟 IO 及推送 OTA",
                     granted = hasBlePermissions,
                     onGrant = onRequestBle,
                 )
@@ -435,7 +435,7 @@ private fun OobeWelcomeStep(
         Spacer(Modifier.weight(1f))
 
         PrimaryPillButton(
-            label = if (hasBlePermissions) "下一步：连接 RayNeo X3" else "一键授予蓝牙权限",
+            label = if (hasBlePermissions) "下一步：连接雷鸟 IO" else "一键授予蓝牙权限",
             onClick = onContinue,
             modifier = Modifier
                 .fillMaxWidth()
@@ -503,7 +503,7 @@ private fun OobeConnectStep(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
-                text = "搜索并连接 RayNeo X3",
+                text = "搜索并连接雷鸟 IO",
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.SemiBold,
                 color = OrangeColors.InkPrimary,
