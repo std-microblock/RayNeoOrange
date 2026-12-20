@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.65"
+        android:scaleY="0.65"
+        android:translateX="12.4"
+        android:translateY="18.25">
+        <!-- Minimalist tangerine & leaf (Orange) -->
+        <path
+            android:pathData="M40,55 A24,21 0 0,1 88,55"
+            android:strokeColor="#FF8A3D"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="6.5" />
+        <path
+            android:pathData="M64,34 C64,25 60,19 54,16"
+            android:strokeColor="#FF8A3D"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="6.5" />
+        <path
+            android:pathData="M64,28 C71,18 83,18 87,25 C80,31 70,31 64,28 Z"
+            android:strokeColor="#FF8A3D"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="6.5" />
+
+        <!-- Minimalist waveguide smart glasses (RayNeo IO) -->
+        <path
+            android:pathData="M25,66 H45 A9,9 0 0,1 54,75 V85 A9,9 0 0,1 45,94 H25 A9,9 0 0,1 16,85 V75 A9,9 0 0,1 25,66 Z"
+            android:strokeColor="#3DDC84"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="6.5" />
+        <path
+            android:pathData="M83,66 H103 A9,9 0 0,1 112,75 V85 A9,9 0 0,1 103,94 H83 A9,9 0 0,1 74,85 V75 A9,9 0 0,1 83,66 Z"
+            android:strokeColor="#3DDC84"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="6.5" />
+        <path
+            android:pathData="M54,76 C58,70 70,70 74,76"
+            android:strokeColor="#3DDC84"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="6.5" />
+        <path
+            android:fillColor="#3DDC84"
+            android:pathData="M31.5,80 A3.5,3.5 0 1,0 38.5,80 A3.5,3.5 0 1,0 31.5,80 Z" />
+        <path
+            android:fillColor="#3DDC84"
+            android:pathData="M89.5,80 A3.5,3.5 0 1,0 96.5,80 A3.5,3.5 0 1,0 89.5,80 Z" />
+    </group>
+</vector>
