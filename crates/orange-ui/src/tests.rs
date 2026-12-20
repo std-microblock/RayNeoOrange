@@ -809,9 +809,10 @@ fn spatial_camera_projection_imu_snap_and_reticle() {
     assert!(!clipped.is_visible());
     assert!(approx(clipped.opacity, 0.0, 1e-5));
 
-    // IMU pan moves smoothly and respects bounds
+    // IMU pan moves smoothly and respects bounds:
+    // Right-handed silicon gaze: head right (-10° yaw) -> +140 px, head up (+4° pitch) -> -40 px.
     for _ in 0..90 {
-        cam.update_from_imu(10.0, -4.0, 1.0 / 60.0);
+        cam.update_from_imu(-10.0, 4.0, 1.0 / 60.0);
     }
     let (px, py) = cam.pan();
     assert!(approx(px, 140.0, 0.5), "expected ~140.0, got {px}");
@@ -998,7 +999,7 @@ fn wrap_deg_180_and_imu_seam_continuity() {
     assert!(approx(wrap_deg_180(f32::NAN), 0.0, 1e-5));
     assert!(approx(wrap_deg_180(f32::INFINITY), 0.0, 1e-5));
 
-    // ImuPointer across ±180° yaw seam: origin 179° -> yaw -179° is +2° right, not -358° left!
+    // ImuPointer across ±180° yaw seam: origin 179° -> yaw -179° is +2° left (-36 px), not -358° right!
     let mut ptr = ImuPointer::new();
     let hits: HitTable<4> = HitTable::new();
     ptr.set_enabled(true);
@@ -1006,20 +1007,20 @@ fn wrap_deg_180_and_imu_seam_continuity() {
     for _ in 0..45 {
         ptr.update_from_imu(-179.0, 0.0, 1.0 / 60.0, &hits);
     }
-    let expected_x = VIEWPORT_CX + 2.0 * ImuPointer::DEFAULT_YAW_PX_PER_DEG;
+    let expected_x = VIEWPORT_CX - 2.0 * ImuPointer::DEFAULT_YAW_PX_PER_DEG;
     assert!(
         approx(ptr.position().0, expected_x, 0.5),
         "expected ~{expected_x}, got {}",
         ptr.position().0
     );
 
-    // SpatialCamera across ±180° yaw seam: origin 179° -> yaw -179° is +2° right (+28 px)!
+    // SpatialCamera across ±180° yaw seam: origin 179° -> yaw -179° is +2° left (-28 px)!
     let mut cam = SpatialCamera::new();
     cam.recenter_imu(179.0, 0.0);
     for _ in 0..90 {
         cam.update_from_imu(-179.0, 0.0, 1.0 / 60.0);
     }
-    let expected_pan = 2.0 * SpatialCamera::DEFAULT_YAW_PX_PER_DEG;
+    let expected_pan = -2.0 * SpatialCamera::DEFAULT_YAW_PX_PER_DEG;
     assert!(
         approx(cam.pan().0, expected_pan, 0.5),
         "expected ~{expected_pan}, got {}",
@@ -1044,15 +1045,15 @@ fn imu_deadzone_hysteresis_and_set_anchor_pos() {
     assert!(approx(ptr.position().0, VIEWPORT_CX, 1e-4));
     assert!(approx(ptr.position().1, VIEWPORT_CY, 1e-4));
 
-    // 2. Breakout past 0.28° enters fine-tracking mode down to 0.06°
+    // 2. Breakout past 0.28° (+yaw = head left -> cursor moves left) enters fine-tracking mode down to 0.06°
     ptr.update_from_imu(10.5, -2.0, 1.0 / 60.0, &hits);
     assert!(ptr.is_imu_moving());
     let after_breakout_raw = ptr.raw_position().0;
-    assert!(after_breakout_raw > VIEWPORT_CX + 5.0);
+    assert!(after_breakout_raw < VIEWPORT_CX - 5.0);
 
-    // Fine +0.10° delta while moving tracks smoothly
+    // Fine +0.10° left delta while moving tracks smoothly further left
     ptr.update_from_imu(10.6, -2.0, 1.0 / 60.0, &hits);
-    assert!(ptr.raw_position().0 > after_breakout_raw + 1.0);
+    assert!(ptr.raw_position().0 < after_breakout_raw - 1.0);
     let after_fine_raw = ptr.raw_position().0;
 
     // Sub-0.06° noise for 300 ms does NOT move raw_pos and re-enters stationary deadzone
@@ -1077,11 +1078,11 @@ fn imu_deadzone_hysteresis_and_set_anchor_pos() {
     ptr.update_from_imu(179.15, -5.05, 0.016, &hits);
     assert!(approx(ptr.raw_position().0, 120.0, 1e-4));
     assert!(approx(ptr.raw_position().1, 76.5, 1e-4));
-    // Deliberate +2° turn across ±180° glides smoothly from (120.0, 76.5)
+    // Deliberate +2° left turn across ±180° glides smoothly left from (120.0, 76.5)
     ptr.update_from_imu(-179.0, -5.0, 0.016, &hits);
     assert!(approx(
         ptr.raw_position().0,
-        120.0 + 2.0 * ImuPointer::DEFAULT_YAW_PX_PER_DEG,
+        120.0 - 2.0 * ImuPointer::DEFAULT_YAW_PX_PER_DEG,
         0.1
     ));
     assert!(approx(ptr.raw_position().1, 76.5, 0.1));
@@ -1098,10 +1099,15 @@ fn imu_deadzone_hysteresis_and_set_anchor_pos() {
     assert!(!cam.is_active());
     assert!(approx(cam.pan().0, 0.0, 1e-4));
 
+    // +1.0° yaw (head left) pans camera left (-DEFAULT_YAW_PX_PER_DEG)
     cam.update_from_imu(6.0, 1.0, 0.0);
     cam.step(0.016);
     assert!(cam.is_imu_moving());
-    assert!(approx(cam.target().0, SpatialCamera::DEFAULT_YAW_PX_PER_DEG, 0.1));
+    assert!(approx(
+        cam.target().0,
+        -SpatialCamera::DEFAULT_YAW_PX_PER_DEG,
+        0.1
+    ));
 
     // Settle back to stationary over 300ms using dt=0 + step(0.016)
     for _ in 0..settle_steps {
@@ -1116,12 +1122,12 @@ fn edge_clamped_dynamic_reanchoring_pointer_and_spatial_camera() {
     const MARGIN: f32 = 12.0;
     let hits: HitTable<4> = HitTable::new();
 
-    // 1. ImuPointer: slam hard left to -60° (far past left margin), then reverse +2° to -58°.
+    // 1. ImuPointer: slam hard LEFT (+60° yaw, far past left margin), then reverse -2° RIGHT to +58°.
     // Expected: pointer immediately moves right off the left edge with zero backlash!
     let mut ptr = ImuPointer::new();
     ptr.set_enabled(true);
     ptr.recenter(0.0, 0.0);
-    for deg in (1..=60).map(|d| -(d as f32)) {
+    for deg in (1..=60).map(|d| d as f32) {
         ptr.update_from_imu(deg, 0.0, 1.0 / 60.0, &hits);
     }
     assert!(
@@ -1130,64 +1136,82 @@ fn edge_clamped_dynamic_reanchoring_pointer_and_spatial_camera() {
         MARGIN,
         ptr.raw_position().0
     );
-    ptr.update_from_imu(-58.0, 0.0, 1.0 / 60.0, &hits);
+    ptr.update_from_imu(58.0, 0.0, 1.0 / 60.0, &hits);
     let expected_right_x = MARGIN + 2.0 * ImuPointer::DEFAULT_YAW_PX_PER_DEG;
     assert!(
         approx(ptr.raw_position().0, expected_right_x, 0.5),
-        "reversing +2° off left edge must immediately move right to ~{expected_right_x}, got {}",
+        "reversing -2° right off left edge must immediately move right to ~{expected_right_x}, got {}",
         ptr.raw_position().0
     );
 
-    // Slam hard right across the ±180° yaw seam (160° -> 179° -> -179° -> -160°), then reverse -2°.
-    ptr.recenter(160.0, 0.0);
+    // Slam hard RIGHT across the ±180° yaw seam (-160° -> -179° -> +179° -> +160°), then reverse +2° LEFT.
+    ptr.recenter(-160.0, 0.0);
     for step in 1..=40 {
-        let yaw = wrap_deg_180(160.0 + step as f32);
+        let yaw = wrap_deg_180(-160.0 - step as f32);
         ptr.update_from_imu(yaw, 0.0, 1.0 / 60.0, &hits);
     }
     let right_edge = VIEWPORT_W - MARGIN;
     assert!(approx(ptr.raw_position().0, right_edge, 0.05));
-    // Reverse -2° from -160° -> -162°: must move left immediately!
-    ptr.update_from_imu(-162.0, 0.0, 1.0 / 60.0, &hits);
+    // Reverse +2° left from +160° -> +162°: must move left immediately!
+    ptr.update_from_imu(162.0, 0.0, 1.0 / 60.0, &hits);
     let expected_left_x = right_edge - 2.0 * ImuPointer::DEFAULT_YAW_PX_PER_DEG;
     assert!(
         approx(ptr.raw_position().0, expected_left_x, 0.5),
-        "reversing -2° off right edge across ±180° must move left to ~{expected_left_x}, got {}",
+        "reversing +2° left off right edge across ±180° must move left to ~{expected_left_x}, got {}",
         ptr.raw_position().0
     );
 
-    // Slam pitch past top/bottom edges (-40° and +40°), reversing 2° immediately detaches!
+    // Slam pitch past top edge (+40° up -> MARGIN), reversing -2° down immediately detaches!
     ptr.recenter(0.0, 0.0);
-    for deg in (1..=40).map(|d| -(d as f32)) {
+    for deg in (1..=40).map(|d| d as f32) {
         ptr.update_from_imu(0.0, deg, 1.0 / 60.0, &hits);
     }
     assert!(approx(ptr.raw_position().1, MARGIN, 0.05));
-    ptr.update_from_imu(0.0, -38.0, 1.0 / 60.0, &hits);
+    ptr.update_from_imu(0.0, 38.0, 1.0 / 60.0, &hits);
     assert!(
         approx(
             ptr.raw_position().1,
             MARGIN + 2.0 * ImuPointer::DEFAULT_PITCH_PX_PER_DEG,
             0.5
         ),
-        "reversing +2° pitch off top edge must move down immediately, got {}",
+        "reversing -2° pitch down off top edge must move down immediately, got {}",
         ptr.raw_position().1
     );
 
-    // 2. SpatialCamera: bounded virtual screen [-164..164, -66..66], slam hard left to -60°
-    // and top to -35°, then reverse +2°/+2° -> target immediately detaches from both walls!
+    // Slam pitch past bottom edge (-40° down -> VIEWPORT_H - MARGIN), reversing +2° up immediately detaches!
+    ptr.recenter(0.0, 0.0);
+    for deg in (1..=40).map(|d| -(d as f32)) {
+        ptr.update_from_imu(0.0, deg, 1.0 / 60.0, &hits);
+    }
+    let bottom_edge = VIEWPORT_H - MARGIN;
+    assert!(approx(ptr.raw_position().1, bottom_edge, 0.05));
+    ptr.update_from_imu(0.0, -38.0, 1.0 / 60.0, &hits);
+    assert!(
+        approx(
+            ptr.raw_position().1,
+            bottom_edge - 2.0 * ImuPointer::DEFAULT_PITCH_PX_PER_DEG,
+            0.5
+        ),
+        "reversing +2° pitch up off bottom edge must move up immediately, got {}",
+        ptr.raw_position().1
+    );
+
+    // 2. SpatialCamera: bounded virtual screen [-164..164, -66..66], slam hard LEFT (+60°)
+    // and UP (+36°), then reverse -2° right / -2° down -> target immediately detaches from both walls!
     let mut cam = SpatialCamera::new();
     cam.set_bounds(Some(RectF::new(-164.0, -66.0, 328.0, 132.0)));
     cam.recenter_imu(0.0, 0.0);
     for step in 1..=60 {
-        let yaw = -(step as f32);
-        let pitch = -((step as f32) * 0.6);
+        let yaw = step as f32;
+        let pitch = (step as f32) * 0.6;
         cam.update_from_imu(yaw, pitch, 0.0);
         cam.step(1.0 / 60.0);
     }
     assert!(approx(cam.target().0, -164.0, 0.05));
     assert!(approx(cam.target().1, -66.0, 0.05));
 
-    // Immediate +2° yaw / +2° pitch reversal detaches off both boundaries with zero dead-zone!
-    cam.update_from_imu(-58.0, -34.0, 0.0);
+    // Immediate -2° yaw (right) / -2° pitch (down) reversal detaches off both boundaries with zero dead-zone!
+    cam.update_from_imu(58.0, 34.0, 0.0);
     let expected_cam_x = -164.0 + 2.0 * SpatialCamera::DEFAULT_YAW_PX_PER_DEG;
     let expected_cam_y = -66.0 + 2.0 * SpatialCamera::DEFAULT_PITCH_PX_PER_DEG;
     assert!(
@@ -1198,6 +1222,31 @@ fn edge_clamped_dynamic_reanchoring_pointer_and_spatial_camera() {
     assert!(
         approx(cam.target().1, expected_cam_y, 0.5),
         "SpatialCamera Y must move off top wall immediately to ~{expected_cam_y}, got {}",
+        cam.target().1
+    );
+
+    // Slam hard RIGHT (-60°) and DOWN (-36°) to (+164, +66), then reverse +2° left / +2° up!
+    cam.recenter_imu(0.0, 0.0);
+    for step in 1..=60 {
+        let yaw = -(step as f32);
+        let pitch = -((step as f32) * 0.6);
+        cam.update_from_imu(yaw, pitch, 0.0);
+        cam.step(1.0 / 60.0);
+    }
+    assert!(approx(cam.target().0, 164.0, 0.05));
+    assert!(approx(cam.target().1, 66.0, 0.05));
+
+    cam.update_from_imu(-58.0, -34.0, 0.0);
+    let expected_cam_rx = 164.0 - 2.0 * SpatialCamera::DEFAULT_YAW_PX_PER_DEG;
+    let expected_cam_by = 66.0 - 2.0 * SpatialCamera::DEFAULT_PITCH_PX_PER_DEG;
+    assert!(
+        approx(cam.target().0, expected_cam_rx, 0.5),
+        "SpatialCamera X must move off right wall immediately to ~{expected_cam_rx}, got {}",
+        cam.target().0
+    );
+    assert!(
+        approx(cam.target().1, expected_cam_by, 0.5),
+        "SpatialCamera Y must move off bottom wall immediately to ~{expected_cam_by}, got {}",
         cam.target().1
     );
 }

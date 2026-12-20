@@ -558,10 +558,10 @@ fn quick_panel_enables_imu_pointer_hover_parallax_and_temple_tap_actions() {
     assert!(shell.quick_panel().is_open());
     assert!(shell.pointer().enabled);
 
-    // Aim head via IMU motion onto Brightness cell (center ~(120, 76.5) -> dyaw=-8.3 deg, dpitch=-3.0 deg)
+    // Aim head via IMU motion onto Brightness cell (center ~(120, 76.5) -> head left +8.3 deg, up +3.0 deg)
     let (bx, by) = QuickPanel::cell_center(QuickAction::Brightness);
-    let target_yaw = (bx - VIEWPORT_CX) / orange_ui::ImuPointer::DEFAULT_YAW_PX_PER_DEG;
-    let target_pitch = (by - VIEWPORT_CY) / orange_ui::ImuPointer::DEFAULT_PITCH_PX_PER_DEG;
+    let target_yaw = (VIEWPORT_CX - bx) / orange_ui::ImuPointer::DEFAULT_YAW_PX_PER_DEG;
+    let target_pitch = (VIEWPORT_CY - by) / orange_ui::ImuPointer::DEFAULT_PITCH_PX_PER_DEG;
 
     for _ in 0..20 {
         shell.handle_input(

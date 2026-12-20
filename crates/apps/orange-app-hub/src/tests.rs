@@ -499,16 +499,16 @@ fn imu_spatial_pan_and_magnetic_focus_snap() {
     let mut anim = DefaultAnimBank::new();
     let mut cmds = ShellCmdQueue::new();
 
-    // Pan head near Nav (-148, -48): yaw = -9.6 deg -> -134.4 px, pitch = -4.0 deg -> -40.0 px.
+    // Pan head near Nav (-148, -48): head left (+9.6° yaw -> -134.4 px), head up (+4.0° pitch -> -40.0 px).
     // First fast head swing, then head slows down -> magnetic snap locks to exact (-148, -48)!
     for _ in 0..12 {
         hub.on_input(
             AppInput::ImuMotion {
-                yaw_deg: -9.6,
-                pitch_deg: -4.0,
+                yaw_deg: 9.6,
+                pitch_deg: 4.0,
                 roll_deg: 0.0,
-                yaw_rate_dps: -32.0,
-                pitch_rate_dps: -10.0,
+                yaw_rate_dps: 32.0,
+                pitch_rate_dps: 10.0,
                 dt_s: 1.0 / 60.0,
             },
             &sys,
@@ -523,8 +523,8 @@ fn imu_spatial_pan_and_magnetic_focus_snap() {
     for _ in 0..130 {
         hub.on_input(
             AppInput::ImuMotion {
-                yaw_deg: -9.6,
-                pitch_deg: -4.0,
+                yaw_deg: 9.6,
+                pitch_deg: 4.0,
                 roll_deg: 0.0,
                 yaw_rate_dps: 1.5,
                 pitch_rate_dps: 0.5,
@@ -559,8 +559,8 @@ fn imu_spatial_pan_and_magnetic_focus_snap() {
     for _ in 0..130 {
         hub.on_input(
             AppInput::ImuMotion {
-                yaw_deg: -9.6,
-                pitch_deg: -4.0,
+                yaw_deg: 9.6,
+                pitch_deg: 4.0,
                 roll_deg: 0.0,
                 yaw_rate_dps: 0.2,
                 pitch_rate_dps: 0.1,
@@ -767,11 +767,11 @@ fn light_home_keeps_surrounding_icons_very_faint_until_crown_or_head_turn() {
     for _ in 0..90 {
         hub.on_input(
             AppInput::ImuMotion {
-                yaw_deg: -6.5,
-                pitch_deg: -2.0,
+                yaw_deg: 6.5,
+                pitch_deg: 2.0,
                 roll_deg: 0.0,
-                yaw_rate_dps: -18.0,
-                pitch_rate_dps: -4.0,
+                yaw_rate_dps: 18.0,
+                pitch_rate_dps: 4.0,
                 dt_s: 1.0 / 60.0,
             },
             &sys,
@@ -855,7 +855,8 @@ fn crown_hold_pose_wraps_yaw_across_180_deg_without_camera_jump() {
         "camera must not jump when yaw wraps across ±180°, got ({hold_x}, {hold_y})"
     );
 
-    // Intentional turn across ±180° (-2.5° from 179.8° -> 177.3°, or +2.5° -> -177.7°) pans smoothly!
+    // Intentional +2.5° left turn across ±180° (179.8° -> -177.7°) pans smoothly leftward off Music (+148)
+    // without jumping to either opposite wall!
     hub.on_input(
         AppInput::ImuMotion {
             yaw_deg: -177.7,
@@ -871,8 +872,8 @@ fn crown_hold_pose_wraps_yaw_across_180_deg_without_camera_jump() {
     );
     let (tx, _) = hub.camera().target();
     assert!(
-        tx > 140.0,
-        "post-breakout pan across ±180° must move smoothly rightward (not jump negative), got tx={tx}"
+        (105.0..140.0).contains(&tx),
+        "post-breakout +2.5° left pan across ±180° must move smoothly leftward off Music (~125), got tx={tx}"
     );
 }
 
@@ -934,14 +935,14 @@ fn hub_virtual_screen_wall_reanchoring_moves_back_immediately() {
     let mut cmds = ShellCmdQueue::new();
     hub.on_enter(&sys);
 
-    // Slam head hard left (-70°) far past the left Hub boundary (-164 px).
+    // Slam head hard LEFT (+70° yaw) and UP (+4° pitch) far past the left Hub boundary (-164 px).
     for deg in 1..=70 {
         hub.on_input(
             AppInput::ImuMotion {
-                yaw_deg: -(deg as f32),
-                pitch_deg: -4.0,
+                yaw_deg: deg as f32,
+                pitch_deg: 4.0,
                 roll_deg: 0.0,
-                yaw_rate_dps: -45.0,
+                yaw_rate_dps: 45.0,
                 pitch_rate_dps: 0.0,
                 dt_s: 1.0 / 60.0,
             },
@@ -955,15 +956,15 @@ fn hub_virtual_screen_wall_reanchoring_moves_back_immediately() {
     let (wall_tx, _) = hub.camera().target();
     assert!(wall_tx <= -147.0, "expected camera clamped near Nav/left wall, got {wall_tx}");
 
-    // Immediately turn head right by +5° (-70° -> -65°): camera MUST move substantially right
+    // Immediately turn head RIGHT by -5° (+70° -> +65°): camera MUST move substantially right
     // off Nav toward Center Clock instead of staying stuck until returning near 0°!
     for step in 1..=5 {
         hub.on_input(
             AppInput::ImuMotion {
-                yaw_deg: -70.0 + (step as f32),
-                pitch_deg: -4.0,
+                yaw_deg: 70.0 - (step as f32),
+                pitch_deg: 4.0,
                 roll_deg: 0.0,
-                yaw_rate_dps: 35.0,
+                yaw_rate_dps: -35.0,
                 pitch_rate_dps: 0.0,
                 dt_s: 1.0 / 60.0,
             },
@@ -976,7 +977,7 @@ fn hub_virtual_screen_wall_reanchoring_moves_back_immediately() {
     let (rev_tx, _) = hub.camera().target();
     assert!(
         rev_tx > -115.0,
-        "reversing +5° right off left wall must immediately pan right off Nav, got rev_tx={rev_tx}"
+        "reversing -5° right off left wall must immediately pan right off Nav, got rev_tx={rev_tx}"
     );
 }
 

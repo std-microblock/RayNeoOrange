@@ -159,10 +159,10 @@ impl SpatialCamera {
     pub fn recenter_imu(&mut self, yaw_deg: f32, pitch_deg: f32) {
         let (tx, ty) = self.pan.target();
         if yaw_deg.is_finite() && self.yaw_px_per_deg > 0.0 {
-            self.yaw_origin_deg = wrap_deg_180(yaw_deg - tx / self.yaw_px_per_deg);
+            self.yaw_origin_deg = wrap_deg_180(yaw_deg + tx / self.yaw_px_per_deg);
         }
         if pitch_deg.is_finite() && self.pitch_px_per_deg > 0.0 {
-            self.pitch_origin_deg = pitch_deg - ty / self.pitch_px_per_deg;
+            self.pitch_origin_deg = pitch_deg + ty / self.pitch_px_per_deg;
         }
         self.deadzone.reset(yaw_deg, pitch_deg);
         self.deadzone_ticked = false;
@@ -171,6 +171,9 @@ impl SpatialCamera {
     /// Update the camera pan target from IMU head orientation `(yaw_deg, pitch_deg)` (with
     /// ±180° yaw wrapping and a hysteretic angular micro-deadzone) and advance the 2D pan spring
     /// by `dt` seconds.
+    ///
+    /// Follows `orange-imu` right-handed head coordinates: `+yaw_deg` (head left) pans left (`-x`)
+    /// and `+pitch_deg` (head up) pans up (`-y`).
     pub fn update_from_imu(&mut self, yaw_deg: f32, pitch_deg: f32, dt: f32) -> (f32, f32) {
         let (fyaw, fpitch, updated) = self.deadzone.filter(yaw_deg, pitch_deg, dt);
         if updated || (dt.is_finite() && dt > 0.0) {
@@ -179,18 +182,18 @@ impl SpatialCamera {
         if updated {
             let dyaw = wrap_deg_180(fyaw - self.yaw_origin_deg);
             let dpitch = fpitch - self.pitch_origin_deg;
-            let un_x = dyaw * self.yaw_px_per_deg;
-            let un_y = dpitch * self.pitch_px_per_deg;
+            let un_x = -dyaw * self.yaw_px_per_deg;
+            let un_y = -dpitch * self.pitch_px_per_deg;
             let (tx, ty) = self.clamp_world(un_x, un_y);
             // Edge-clamped dynamic re-anchoring ("撞边即贴锚，回头即动"):
             // When head rotation overshoots a virtual-canvas boundary, slide the IMU origin
             // right up against that edge so reversing head motion immediately pans back off
             // the wall with zero dead-zone backlash.
             if tx != un_x && self.yaw_px_per_deg > 0.0 {
-                self.yaw_origin_deg = wrap_deg_180(fyaw - tx / self.yaw_px_per_deg);
+                self.yaw_origin_deg = wrap_deg_180(fyaw + tx / self.yaw_px_per_deg);
             }
             if ty != un_y && self.pitch_px_per_deg > 0.0 {
-                self.pitch_origin_deg = fpitch - ty / self.pitch_px_per_deg;
+                self.pitch_origin_deg = fpitch + ty / self.pitch_px_per_deg;
             }
             self.pan.set_target(tx, ty);
         }
