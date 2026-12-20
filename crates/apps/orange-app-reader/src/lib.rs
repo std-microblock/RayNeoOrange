@@ -1957,7 +1957,7 @@ impl OrangeApp for ReaderApp {
             AppInput::NodConfirm => {
                 self.cycle_font_size();
             }
-            AppInput::PointerClick(_) => {}
+            AppInput::PointerClick(_) | AppInput::PointerHover(_) => {}
         }
     }
 

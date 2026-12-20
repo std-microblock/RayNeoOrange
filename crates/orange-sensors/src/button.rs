@@ -408,6 +408,83 @@ impl ButtonInput {
     }
 }
 
+/// Tracks click/double-click suppression after a crown hold engages (e.g., when the
+/// shell charge ring starts at `220 ms`, earlier than [`SHORT_PRESS_MAX_MS`] = `600 ms`).
+///
+/// Unlike clearing a flag on `ButtonRelease` (which arrives `DOUBLE_CLICK_WINDOW_MS`
+/// *before* `ButtonClick`), this keeps suppression armed across `ButtonRelease` until the
+/// suppressed click/double-click is actually drained, or until a fresh press starts after
+/// the double-click window has elapsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldClickSuppressor {
+    suppress: bool,
+    hold_release_ms: Option<u64>,
+    double_click_window_ms: u64,
+}
+
+impl Default for HoldClickSuppressor {
+    fn default() -> Self {
+        Self::new(DOUBLE_CLICK_WINDOW_MS)
+    }
+}
+
+impl HoldClickSuppressor {
+    /// Construct a new idle [`HoldClickSuppressor`] using `double_click_window_ms`.
+    pub const fn new(double_click_window_ms: u64) -> Self {
+        Self {
+            suppress: false,
+            hold_release_ms: None,
+            double_click_window_ms,
+        }
+    }
+
+    /// Record that the current press has crossed into hold mode (or emitted `ButtonLongPress`).
+    pub fn mark_hold_engaged(&mut self) {
+        self.suppress = true;
+        self.hold_release_ms = None;
+    }
+
+    /// Record that the button was released at `now_ms`.
+    ///
+    /// Does **not** clear suppression, because `ButtonClick` is emitted after
+    /// `double_click_window_ms`.
+    pub fn mark_release(&mut self, now_ms: u64) {
+        if self.suppress && self.hold_release_ms.is_none() {
+            self.hold_release_ms = Some(now_ms);
+        }
+    }
+
+    /// Notify that a new press started at `now_ms`.
+    ///
+    /// Clears stale suppression only if the previous suppressed hold was released more than
+    /// `double_click_window_ms` ago (so a subsequent normal click is never eaten).
+    pub fn on_press_down(&mut self, now_ms: u64) {
+        if self.suppress
+            && let Some(rel_ms) = self.hold_release_ms
+            && now_ms.saturating_sub(rel_ms) > self.double_click_window_ms
+        {
+            self.suppress = false;
+            self.hold_release_ms = None;
+        }
+    }
+
+    /// Consume a `ButtonClick` if it belongs to a suppressed hold. Returns `true` if swallowed.
+    pub fn take_suppressed_click(&mut self) -> bool {
+        if self.suppress {
+            self.suppress = false;
+            self.hold_release_ms = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Consume a `ButtonDoubleClick` if it involves a suppressed hold. Returns `true` if swallowed.
+    pub fn take_suppressed_double_click(&mut self) -> bool {
+        self.take_suppressed_click()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +691,61 @@ mod tests {
             &[InputEvent::TempleOpened]
         );
         assert!(!btn.is_temple_folded());
+    }
+
+    #[test]
+    fn hold_suppressor_swallows_click_emitted_after_release() {
+        let mut sup = HoldClickSuppressor::default();
+        sup.on_press_down(0);
+        // Charge ring engages at 220 ms.
+        sup.mark_hold_engaged();
+        // Released early at 450 ms (< SHORT_PRESS_MAX_MS=600 ms).
+        sup.mark_release(450);
+        // ButtonClick arrives 350 ms later at 800 ms -> MUST be swallowed!
+        assert!(sup.take_suppressed_click());
+
+        // Subsequent normal click must NOT be swallowed.
+        sup.on_press_down(1_200);
+        sup.mark_release(1_300);
+        assert!(!sup.take_suppressed_click());
+    }
+
+    #[test]
+    fn hold_suppressor_does_not_eat_next_click_after_completed_long_press() {
+        let mut sup = HoldClickSuppressor::default();
+        sup.on_press_down(0);
+        sup.mark_hold_engaged();
+        // Long press finished & released at 1050 ms; ButtonInput emitted no click.
+        sup.mark_release(1_050);
+
+        // User starts a fresh normal click at 1600 ms (> 350 ms window).
+        sup.on_press_down(1_600);
+        sup.mark_release(1_700);
+        assert!(!sup.take_suppressed_click());
+    }
+
+    #[test]
+    fn hold_suppressor_swallows_double_click_within_window_after_hold() {
+        let mut sup = HoldClickSuppressor::default();
+        sup.on_press_down(0);
+        sup.mark_hold_engaged();
+        sup.mark_release(400);
+
+        // Second press within 350 ms double-click window.
+        sup.on_press_down(550);
+        sup.mark_release(650);
+        assert!(sup.take_suppressed_double_click());
+    }
+
+    #[test]
+    fn hold_suppressor_swallows_tap_then_hold_double_click() {
+        let mut sup = HoldClickSuppressor::default();
+        sup.on_press_down(0);
+        sup.mark_release(100);
+        // Second press inside window, then held past charge ring delay.
+        sup.on_press_down(250);
+        sup.mark_hold_engaged();
+        sup.mark_release(500);
+        assert!(sup.take_suppressed_double_click());
     }
 }

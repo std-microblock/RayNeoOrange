@@ -930,8 +930,11 @@ fn bidirectional_local_settings_sync_emits_without_echo_loop() {
     warmup_frames(&mut shell, &mut apps, &backend, 24, FRAME_DT_S);
     let _ = shell.drain_outbound();
 
-    // Navigate inside SettingsApp to SettingRow::LightHome (index 4) and toggle it!
-    shell.handle_input(ShellInput::CrownRotate(4), &mut apps);
+    // Hover SettingRow::LightHome inside the QuickPanel-style SettingsApp grid and toggle it!
+    let (lx, ly) = orange_app_settings::SettingsApp::cell_center(SettingRow::LightHome);
+    shell.set_pointer_screen_pos(lx, ly, FRAME_DT_S);
+    warmup_frames(&mut shell, &mut apps, &backend, 4, FRAME_DT_S);
+    assert_eq!(apps.settings.hovered_row(), Some(SettingRow::LightHome));
     assert_eq!(apps.settings.selected_row(), SettingRow::LightHome);
     assert!(!shell.system().light_home);
 
@@ -1016,13 +1019,42 @@ fn quick_panel_crown_rotate_reanchors_imu_against_stationary_jitter() {
     warmup_frames(&mut shell, &mut apps, &backend, 36, FRAME_DT_S);
     assert!(shell.quick_panel().is_open());
 
-    // Step off-center via CrownRotate (+2 detents: FocusDepth(1) -> WakeMode(2) -> LightHome(3)).
+    // Move pointer off-center to Brightness and rotate crown to adjust brightness directly
+    // while keeping hover anchored against stationary MEMS IMU jitter.
+    let (bx, by) = QuickPanel::cell_center(QuickAction::Brightness);
+    shell.set_pointer_screen_pos(bx, by, FRAME_DT_S);
+    shell.handle_input(
+        ShellInput::ImuMotion {
+            yaw_deg: base_yaw,
+            pitch_deg: base_pitch,
+            roll_deg: 0.0,
+            yaw_rate_dps: 0.0,
+            pitch_rate_dps: 0.0,
+            dt_s: FRAME_DT_S,
+        },
+        &mut apps,
+    );
+    let initial_b = shell.system().brightness;
     shell.handle_input(ShellInput::CrownRotate(1), &mut apps);
+    assert!(shell.system().brightness > initial_b);
     assert_eq!(
         shell.pointer().hovered(),
-        Some(QuickAction::WakeMode.widget_id())
+        Some(QuickAction::Brightness.widget_id())
     );
-    shell.handle_input(ShellInput::CrownRotate(1), &mut apps);
+    // Re-anchor pointer on LightHome using the same flow and verify stationary jitter holds it.
+    let (lx, ly) = QuickPanel::cell_center(QuickAction::LightHome);
+    shell.set_pointer_screen_pos(lx, ly, FRAME_DT_S);
+    shell.handle_input(
+        ShellInput::ImuMotion {
+            yaw_deg: base_yaw,
+            pitch_deg: base_pitch,
+            roll_deg: 0.0,
+            yaw_rate_dps: 0.0,
+            pitch_rate_dps: 0.0,
+            dt_s: FRAME_DT_S,
+        },
+        &mut apps,
+    );
     assert_eq!(
         shell.pointer().hovered(),
         Some(QuickAction::LightHome.widget_id())

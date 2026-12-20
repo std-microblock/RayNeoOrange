@@ -10,8 +10,9 @@ pub mod power;
 
 pub use ambient::{AmbientLightSensor, DEFAULT_FALLBACK_LUX, recommended_panel_brightness};
 pub use button::{
-    ButtonConfig, ButtonInput, InputEvent, PinIrqFlags, is_button_pressed, is_temple_folded,
-    is_temple_open, pin_irq_signal, take_pin_irq_flags, wait_pin_irq,
+    ButtonConfig, ButtonInput, DOUBLE_CLICK_WINDOW_MS, HoldClickSuppressor, InputEvent,
+    PinIrqFlags, is_button_pressed, is_temple_folded, is_temple_open, pin_irq_signal,
+    take_pin_irq_flags, wait_pin_irq,
 };
 pub use crown::{
     CROWN_RESET_PIN, CrownDriver, CrownResetStatus, CrownStep, DEFAULT_DETENT_THRESHOLD,

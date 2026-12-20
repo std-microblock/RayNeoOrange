@@ -142,6 +142,7 @@ struct WakePoint {
 #[derive(Debug, Clone, Copy)]
 pub struct GestureEngine {
     config: GestureConfig,
+    tap_enabled: bool,
     last_ts_us: Option<u64>,
 
     // Wake 3-sample sliding window
@@ -192,6 +193,7 @@ impl GestureEngine {
         };
         Self {
             config,
+            tap_enabled: true,
             last_ts_us: None,
 
             wake_window: [ZERO_PT; 3],
@@ -287,6 +289,22 @@ impl GestureEngine {
         } else {
             None
         }
+    }
+
+    /// Enable or disable software `TempleTap` detection (disable when hardware APEX/Tap is active).
+    #[inline]
+    pub fn set_tap_enabled(&mut self, enabled: bool) {
+        self.tap_enabled = enabled;
+        if !enabled {
+            self.tap_active = false;
+            self.tap_suppressed_until_quiet = false;
+        }
+    }
+
+    /// Returns `true` if software `TempleTap` detection is enabled.
+    #[inline]
+    pub const fn tap_enabled(&self) -> bool {
+        self.tap_enabled
     }
 
     /// Current configuration.
@@ -524,6 +542,9 @@ impl GestureEngine {
     }
 
     fn update_tap(&mut self, accel_g: [f32; 3], gyro_dps: [f32; 3], dt_s: f32, ts: u64) -> bool {
+        if !self.tap_enabled {
+            return false;
+        }
         let gyro_norm = vec3_norm(gyro_dps);
 
         if !self.accel_initialized {

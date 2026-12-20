@@ -1148,12 +1148,20 @@ fn quick_panel_crown_step_and_dual_eye_stereo_render_with_charge_ring() {
     let mut shell = OrangeShell::new_active(&mut reg);
     let mut backend = RecordingBackend::default();
 
-    // Open QuickPanel and step via CrownRotate
+    // Open QuickPanel and verify CrownRotate adjusts hovered tile (or steps focus if none hovered)
     shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
+    let (bx, by) = QuickPanel::cell_center(QuickAction::Brightness);
+    shell.set_pointer_screen_pos(bx, by, 0.016);
+    let before_brightness = shell.system().brightness;
     shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
+    assert!(
+        shell.system().brightness > before_brightness,
+        "CrownRotate on hovered Brightness must increase brightness"
+    );
     assert_eq!(
         shell.pointer().hovered(),
-        Some(QuickAction::FocusDepth.widget_id())
+        Some(QuickAction::Brightness.widget_id()),
+        "CrownRotate on Brightness must keep Brightness hovered"
     );
 
     // Double-click again closes QuickPanel with spring animation
@@ -1322,14 +1330,16 @@ fn quick_panel_crown_rotate_anchors_imu_and_sleep_avoids_background_flash() {
     assert!(shell.quick_panel().open_progress() > 0.98);
 
     // At viewport center (270, 110), pointer hovers FocusDepth (index 1); rotating crown +1
-    // moves focus off-center to WakeMode (index 2) and re-anchors the IMU origin!
+    // adjusts FocusDepth directly (1 -> 2) without pulling hover off-target!
+    let before_dist = shell.system().distance_preset;
     shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
+    assert_eq!(shell.system().distance_preset, (before_dist + 1).min(2));
     assert_eq!(
         shell.pointer().hovered(),
-        Some(QuickAction::WakeMode.widget_id())
+        Some(QuickAction::FocusDepth.widget_id())
     );
 
-    // Subsequent ImuMotion at the original head pose (+ tiny noise) must NOT snap back to center!
+    // Subsequent ImuMotion at the original head pose (+ tiny noise) must keep FocusDepth hovered!
     for _ in 0..10 {
         shell.handle_input(
             ShellInput::ImuMotion {
@@ -1346,8 +1356,8 @@ fn quick_panel_crown_rotate_anchors_imu_and_sleep_avoids_background_flash() {
     }
     assert_eq!(
         shell.pointer().hovered(),
-        Some(QuickAction::WakeMode.widget_id()),
-        "ImuMotion must not overwrite Quick Panel CrownRotate focus"
+        Some(QuickAction::FocusDepth.widget_id()),
+        "ImuMotion must keep Quick Panel hover stable against stationary jitter"
     );
 
     // Activate QuickAction::SleepNow -> Quick Panel fades smoothly instead of close_immediate()
@@ -1970,6 +1980,49 @@ fn long_press_and_close_app_return_to_hub_invokes_on_enter_hub() {
     assert_eq!(shell.active_app(), AppId::Hub);
     assert_eq!(reg.exited, vec![AppId::Settings]);
     assert_eq!(reg.entered, vec![AppId::Hub]);
+}
+
+#[test]
+fn stray_discrete_inputs_are_consumed_during_active_long_press_hold() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new_active(&mut reg);
+
+    // Open Music so discrete inputs have a clear target.
+    reg.pending_cmd = Some(ShellCmd::OpenApp {
+        app: AppId::Music,
+        anchor: (200.0, 110.0),
+    });
+    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+    assert_eq!(shell.active_app(), AppId::Music);
+    reg.received_inputs.clear();
+
+    // Begin holding crown -> stray inputs while charging must be consumed.
+    shell.handle_input(ShellInput::CrownLongPressStart, &mut reg);
+    shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
+    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
+    shell.handle_input(ShellInput::TempleTap, &mut reg);
+    shell.handle_input(ShellInput::NodConfirm, &mut reg);
+    assert!(reg.received_inputs.is_empty());
+    assert!(!shell.quick_panel().is_open());
+
+    // Complete hold -> returns to Hub; stray inputs before release must still be consumed.
+    for _ in 0..60 {
+        shell.tick(0.016, &mut reg);
+    }
+    assert_eq!(shell.active_app(), AppId::Hub);
+    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
+    shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
+    assert!(reg.received_inputs.is_empty());
+    assert!(!shell.quick_panel().is_open());
+
+    // After releasing the hold, normal clicks are routed again.
+    shell.handle_input(ShellInput::CrownLongPressEnd, &mut reg);
+    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+    assert_eq!(reg.received_inputs.len(), 1);
+    assert_eq!(reg.received_inputs[0].0, AppId::Hub);
+    assert!(matches!(reg.received_inputs[0].1, AppInput::CrownPress));
 }
 
 #[test]

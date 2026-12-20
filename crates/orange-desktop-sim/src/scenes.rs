@@ -532,7 +532,7 @@ pub fn dump_all_scenes(
     }
 
     // ------------------------------------------------------------------------
-    // 08_settings.png — Virtual large-screen Settings list centered on 波导亮度
+    // 08_settings.png — QuickPanel-style 5×2 floating Settings grid hovering 波导亮度
     // ------------------------------------------------------------------------
     {
         let (mut shell, mut apps) = make_seeded_os(font_ready);
@@ -544,9 +544,14 @@ pub fn dump_all_scenes(
         shell.handle_input(ShellInput::CrownShortPress, &mut apps);
         assert_eq!(shell.active_app(), AppId::Settings);
         warmup_frames(&mut shell, &mut apps, backend, 30, FRAME_DT_S);
-        // Scroll 2 rows down to 波导亮度 so rows curve symmetrically above and below center.
-        shell.handle_input(ShellInput::CrownRotate(2), &mut apps);
-        warmup_frames(&mut shell, &mut apps, backend, 42, FRAME_DT_S);
+        // Aim pointer at 波导亮度 tile to showcase QuickPanel-style hover halo & meter.
+        let (bx, by) = orange_app_settings::SettingsApp::cell_center(
+            orange_app_settings::SettingRow::Brightness,
+        );
+        for _ in 0..32 {
+            shell.set_pointer_screen_pos(bx + 6.0, by - 4.0, FRAME_DT_S);
+            warmup_frames(&mut shell, &mut apps, backend, 1, FRAME_DT_S);
+        }
         render_mono(&mut shell, &mut apps, backend);
         reports.push(save_mono_scene(out_dir, "08_settings.png", backend, scale)?);
     }

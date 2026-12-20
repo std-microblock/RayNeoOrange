@@ -21,20 +21,79 @@ const ICM_REG_DATA_START: u8 = 0x00; // 0x00..=0x05 accel LE, 0x06..=0x0B gyro L
 const ICM_REG_PWR_MGMT0: u8 = 0x10;
 const ICM_REG_ACCEL_CONFIG0: u8 = 0x1B;
 const ICM_REG_GYRO_CONFIG0: u8 = 0x1C;
+const ICM_REG_DMP_EXT_SEN_ODR_CFG: u8 = 0x27;
+const ICM_REG_EDMP_APEX_EN0: u8 = 0x29;
+const ICM_REG_EDMP_APEX_EN1: u8 = 0x2A;
+const ICM_REG_INT_APEX_STATUS0: u8 = 0x3B;
 const ICM_REG_WHO_AM_I: u8 = 0x72;
+const ICM_REG_HOST_MSG: u8 = 0x73;
 const ICM_REG_IREG_ADDR_15_8: u8 = 0x7C; // Followed by 0x7D (IREG_ADDR_7_0) in burst writes
 const ICM_REG_IREG_DATA: u8 = 0x7E;
 const ICM_REG_MISC2: u8 = 0x7F;
 
+// Indirect registers (verified against tdk-invn-oss/motion.arduino.ICM45608 inv_imu_regmap_le.h)
+const ICM_IREG_EDMP_PRGRM_IRQ0_0: u16 = 0xA24F;
+const ICM_IREG_EDMP_SP_START_ADDR: u16 = 0xA255;
 const ICM_IPREG_TOP1_BASE: u16 = 0xA200;
 const ICM_IPREG_TOP1_SREG_CTRL_OFFSET: u16 = 0x0067;
 const ICM_IREG_SREG_CTRL: u16 = ICM_IPREG_TOP1_BASE + ICM_IPREG_TOP1_SREG_CTRL_OFFSET; // 0xA267
+const ICM_IREG_STATUS_MASK_PIN_0_7: u16 = 0xA271;
+const ICM_IREG_STATUS_MASK_PIN_8_15: u16 = 0xA272;
+const ICM_IREG_STATUS_MASK_PIN_16_23: u16 = 0xA273;
+const ICM_IREG_IPREG_MISC: u16 = 0xA297;
+const ICM_IREG_FIFO_SRAM_SLEEP: u16 = 0xA2A7;
+const ICM_IREG_IPREG_SYS2_REG_131: u16 = 0xA583;
 const ICM_SREG_DATA_ENDIAN_SEL: u8 = 1 << 1; // Bit 1: 0 = Little-Endian, 1 = Big-Endian
+
+// ICM-45608 eDMP ROM/SRAM & APEX Tap constants (inv_imu_edmp_defs.h / inv_imu_edmp_memmap.h)
+const ICM_EDMP_RAM_BASE: u16 = 0x0000;
+const ICM_EDMP_ROM_BASE: u16 = 0x4000;
+const ICM_EDMP_ROM_DATA_SIZE: u16 = 0x1800;
+const ICM_EDMP_APEX_STACK_END: u16 = 0x0200;
+
+const ICM_EDMP_APEX_ODR_400_HZ: u8 = 0x04;
+const ICM_EDMP_APEX_EN0_TAP_EN: u8 = 1 << 0;
+const ICM_EDMP_APEX_EN1_INIT_EN: u8 = 1 << 1;
+const ICM_EDMP_APEX_EN1_EDMP_ENABLE: u8 = 1 << 6;
+const ICM_INT_APEX_STATUS0_TAP_DET: u8 = 1 << 0;
+const ICM_REG_HOST_MSG_ON_DEMAND_EN: u8 = 1 << 5;
+const ICM_IPREG_MISC_EDMP_IDLE: u8 = 1 << 1;
+const ICM_ACCEL_UI_LPFBW_DIV_4: u8 = 0x01;
+const ICM_EDMP_INT_SRC_ACCEL_DRDY: u8 = 0x01;
+const ICM_EDMP_INT_SRC_GYRO_DRDY: u8 = 0x02;
+const ICM_EDMP_INT_SRC_ON_DEMAND: u8 = 0x20;
+
+const ICM_EDMP_ONDEMAND_STATIC_SERVICE_REQ: u16 = 0x0118;
+const ICM_EDMP_ONDEMAND_MEMSET_ADDR: u16 = 0x011C;
+const ICM_EDMP_ONDEMAND_MEMSET_VALUE: u16 = 0x011E;
+const ICM_EDMP_ONDEMAND_MEMSET_SIZE: u16 = 0x0120;
+const ICM_EDMP_ONDEMAND_ENABLE_MEMSET: u32 = 0x01;
+
+const ICM_EDMP_TAP_MIN_JERK: u16 = 0x0230;
+const ICM_EDMP_TAP_TMAX: u16 = 0x0232;
+const ICM_EDMP_TAP_TMIN: u16 = 0x0234;
+const ICM_EDMP_TAP_SMUDGE_REJECT_THR: u16 = 0x0235;
+const ICM_EDMP_TAP_MAX_PEAK_TOL: u16 = 0x0236;
+const ICM_EDMP_TAP_TAVG: u16 = 0x0237;
+const ICM_EDMP_TAP_ODR: u16 = 0x0238;
+const ICM_EDMP_TAP_MAX: u16 = 0x0239;
+const ICM_EDMP_TAP_MIN: u16 = 0x023A;
+const ICM_EDMP_TAP_NUM: u16 = 0x0007;
+const ICM_EDMP_TAP_AXIS: u16 = 0x0008;
+const ICM_EDMP_TAP_DIR: u16 = 0x0009;
+
+const ICM_TAP_TMAX_400HZ: u16 = 198;
+const ICM_TAP_TMIN_400HZ: u8 = 66;
+const ICM_TAP_SMUDGE_REJECT_THR_400HZ: u8 = 34;
+const ICM_TAP_MAX_PEAK_TOL_25PCT: u8 = 2;
+const ICM_TAP_TAVG_8: u8 = 8;
+const ICM_TAP_ODR_400HZ: u8 = 1;
 
 const ICM_WHO_AM_I_EXPECTED: u8 = 0x81;
 const ICM_MISC2_IREG_DONE: u8 = 1 << 0; // Bit 0: 1 = indirect register access complete
 const ICM_MISC2_SOFT_RST: u8 = 1 << 1; // Bit 1: 1 = soft reset (self-clearing)
 const ICM_ACCEL_CFG_4G_200HZ: u8 = 0x38; // FS=3 (±4g) | ODR=8 (200 Hz)
+const ICM_ACCEL_CFG_4G_400HZ: u8 = 0x37; // FS=3 (±4g) | ODR=7 (400 Hz) for APEX Tap
 const ICM_GYRO_CFG_1000DPS_200HZ: u8 = 0x28; // FS=2 (±1000 dps) | ODR=8 (200 Hz)
 const ICM_PWR_ACCEL_GYRO_LN: u8 = 0x0F; // GYRO=LN (11) | ACCEL=LN (11)
 
@@ -59,11 +118,27 @@ const LSM_REG_WHO_AM_I: u8 = 0x0F;
 const LSM_REG_CTRL1_XL: u8 = 0x10;
 const LSM_REG_CTRL2_G: u8 = 0x11;
 const LSM_REG_CTRL3_C: u8 = 0x12;
+const LSM_REG_TAP_SRC: u8 = 0x1C;
 const LSM_REG_DATA_START: u8 = 0x22; // 0x22..=0x27 gyro LE, 0x28..=0x2D accel LE
+const LSM_REG_TAP_CFG0: u8 = 0x56;
+const LSM_REG_TAP_CFG2: u8 = 0x58;
+const LSM_REG_TAP_THS_6D: u8 = 0x59;
+const LSM_REG_INT_DUR2: u8 = 0x5A;
+const LSM_REG_WAKE_UP_THS: u8 = 0x5B;
 
 const LSM_CTRL1_XL_208HZ_4G: u8 = 0x58; // 208 Hz (0x50) | ±4g (0x08)
+const LSM_CTRL1_XL_416HZ_4G: u8 = 0x68; // 416 Hz (0x60) | ±4g (0x08) for hardware tap
 const LSM_CTRL2_G_208HZ_1000DPS: u8 = 0x58; // 208 Hz (0x50) | ±1000 dps (0x08)
 const LSM_CTRL3_C_BDU_IF_INC: u8 = 0x44; // BDU | IF_INC
+const LSM_TAP_CFG0_ENABLE_XYZ: u8 = 0x0E; // TAP_X_EN | TAP_Y_EN | TAP_Z_EN
+const LSM_TAP_CFG2_INTERRUPTS_EN: u8 = 0x80; // INTERRUPTS_ENABLE
+const LSM_INT_DUR2_DEFAULT: u8 = 0x7F;
+const LSM_TAP_SRC_SINGLE: u8 = 0x20;
+const LSM_TAP_SRC_DOUBLE: u8 = 0x10;
+const LSM_TAP_SRC_SIGN_NEG: u8 = 0x08;
+const LSM_TAP_SRC_X: u8 = 0x04;
+const LSM_TAP_SRC_Y: u8 = 0x02;
+const LSM_TAP_SRC_Z: u8 = 0x01;
 
 const LSM_GYRO_DPS_PER_LSB: f32 = 0.035; // 35 mdps/LSB at ±1000 dps
 const LSM_ACCEL_G_PER_LSB: f32 = 0.000_122; // 0.122 mg/LSB at ±4g
@@ -215,6 +290,239 @@ fn icm_write_ireg<B: IcmBus>(i2c: &B, ireg_addr: u16, val: u8) -> Result<(), I2c
     driver_delay_us(ICM_IREG_GAP_US);
     icm_wait_ireg_done(i2c)?;
     Ok(())
+}
+
+fn icm_write_ireg_bytes<B: IcmBus>(i2c: &B, ireg_addr: u16, data: &[u8]) -> Result<(), I2cError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    icm_wait_ireg_done(i2c)?;
+    let [hi, lo] = ireg_addr.to_be_bytes();
+    i2c.write(IMU_TDK_ICM45608, &[ICM_REG_IREG_ADDR_15_8, hi, lo, data[0]])?;
+    driver_delay_us(ICM_IREG_GAP_US);
+    for &b in &data[1..] {
+        i2c.write_reg(IMU_TDK_ICM45608, ICM_REG_IREG_DATA, b)?;
+        driver_delay_us(ICM_IREG_GAP_US);
+    }
+    icm_wait_ireg_done(i2c)?;
+    Ok(())
+}
+
+fn icm_edmp_wait_idle<B: IcmBus>(i2c: &B) -> Result<(), I2cError> {
+    for _ in 0..200 {
+        let misc = icm_read_ireg(i2c, ICM_IREG_IPREG_MISC)?;
+        if (misc & ICM_IPREG_MISC_EDMP_IDLE) != 0 {
+            return Ok(());
+        }
+        driver_delay_us(100);
+    }
+    Err(I2cError::Timeout)
+}
+
+/// Map UI tap sensitivity level (`0 = Low`, `1 = Medium`, `2 = High`) to ICM-45608
+/// `EDMP_TAP_MIN_JERK` (1 LSB = `1g / 4096`).
+#[inline]
+pub const fn icm_tap_min_jerk_for_sensitivity(level: u8) -> u16 {
+    match level {
+        0 => 3_277, // ~0.80 g (anti-false-trigger)
+        2 => 1_229, // ~0.30 g (sensitive)
+        _ => 1_843, // ~0.45 g (default)
+    }
+}
+
+/// Map UI tap sensitivity level (`0 = Low`, `1 = Medium`, `2 = High`) to ST LSM6DSR/O
+/// `TAP_THS_6D` threshold field (`±4g` full scale).
+#[inline]
+pub const fn lsm_tap_threshold_for_sensitivity(level: u8) -> u8 {
+    match level {
+        0 => 0x07, // ~0.875 g
+        2 => 0x03, // ~0.375 g
+        _ => 0x04, // ~0.500 g
+    }
+}
+
+/// Enable TDK ICM-45608 on-chip APEX/eDMP single-tap detection at 400 Hz accel ODR.
+///
+/// Follows the official `inv_imu_edmp_init` + `inv_imu_edmp_set_tap_parameters` +
+/// `inv_imu_edmp_enable_tap` + `inv_imu_edmp_enable` sequence from `tdk-invn-oss/motion.arduino.ICM45608`.
+fn init_icm45608_apex_tap_bus<B: IcmBus>(i2c: &B, sensitivity: u8) -> Result<(), I2cError> {
+    // Ensure eDMP is off before reconfiguring.
+    let en1 = i2c.read_reg(IMU_TDK_ICM45608, ICM_REG_EDMP_APEX_EN1)?;
+    if (en1 & ICM_EDMP_APEX_EN1_EDMP_ENABLE) != 0 {
+        i2c.write_reg(
+            IMU_TDK_ICM45608,
+            ICM_REG_EDMP_APEX_EN1,
+            en1 & !ICM_EDMP_APEX_EN1_EDMP_ENABLE,
+        )?;
+        icm_edmp_wait_idle(i2c)?;
+    }
+
+    // Configure accel ODR = 400 Hz (±4g), LPF BW = ODR/4, APEX ODR = 400 Hz.
+    i2c.write_reg(
+        IMU_TDK_ICM45608,
+        ICM_REG_ACCEL_CONFIG0,
+        ICM_ACCEL_CFG_4G_400HZ,
+    )?;
+    let sys2 = icm_read_ireg(i2c, ICM_IREG_IPREG_SYS2_REG_131)?;
+    icm_write_ireg(
+        i2c,
+        ICM_IREG_IPREG_SYS2_REG_131,
+        (sys2 & !0x07) | ICM_ACCEL_UI_LPFBW_DIV_4,
+    )?;
+    let odr_cfg = i2c.read_reg(IMU_TDK_ICM45608, ICM_REG_DMP_EXT_SEN_ODR_CFG)?;
+    i2c.write_reg(
+        IMU_TDK_ICM45608,
+        ICM_REG_DMP_EXT_SEN_ODR_CFG,
+        (odr_cfg & !0x07) | ICM_EDMP_APEX_ODR_400_HZ,
+    )?;
+
+    // 1. Configure eDMP IRQ handler ROM entry points (IRQ0..IRQ2) and stack pointer.
+    let irq0 = ICM_EDMP_ROM_BASE.to_le_bytes();
+    let irq1 = (ICM_EDMP_ROM_BASE + 0x04).to_le_bytes();
+    let irq2 = (ICM_EDMP_ROM_BASE + 0x08).to_le_bytes();
+    icm_write_ireg_bytes(
+        i2c,
+        ICM_IREG_EDMP_PRGRM_IRQ0_0,
+        &[irq0[0], irq0[1], irq1[0], irq1[1], irq2[0], irq2[1]],
+    )?;
+    icm_write_ireg(
+        i2c,
+        ICM_IREG_EDMP_SP_START_ADDR,
+        (ICM_EDMP_APEX_STACK_END >> 8) as u8,
+    )?;
+
+    // 2. Power up shared SRAM (`fifo_gsleep_shared_sram = 0x03`).
+    let sram_sleep = icm_read_ireg(i2c, ICM_IREG_FIFO_SRAM_SLEEP)?;
+    icm_write_ireg(i2c, ICM_IREG_FIFO_SRAM_SLEEP, (sram_sleep & !0x03) | 0x03)?;
+
+    // 3. Clear eDMP SRAM (`0x0000..0x1800`) using the built-in ROM memset service.
+    let req = ICM_EDMP_ONDEMAND_ENABLE_MEMSET.to_le_bytes();
+    let addr = ICM_EDMP_RAM_BASE.to_le_bytes();
+    let size = ICM_EDMP_ROM_DATA_SIZE.to_le_bytes();
+    icm_write_ireg_bytes(i2c, ICM_EDMP_ONDEMAND_STATIC_SERVICE_REQ, &req)?;
+    icm_write_ireg_bytes(i2c, ICM_EDMP_ONDEMAND_MEMSET_ADDR, &addr)?;
+    icm_write_ireg(i2c, ICM_EDMP_ONDEMAND_MEMSET_VALUE, 0)?;
+    icm_write_ireg_bytes(i2c, ICM_EDMP_ONDEMAND_MEMSET_SIZE, &size)?;
+
+    let m2 = icm_read_ireg(i2c, ICM_IREG_STATUS_MASK_PIN_16_23)?;
+    icm_write_ireg(
+        i2c,
+        ICM_IREG_STATUS_MASK_PIN_16_23,
+        m2 & !ICM_EDMP_INT_SRC_ON_DEMAND,
+    )?;
+    i2c.write_reg(
+        IMU_TDK_ICM45608,
+        ICM_REG_EDMP_APEX_EN1,
+        ICM_EDMP_APEX_EN1_EDMP_ENABLE,
+    )?;
+    let hm = i2c.read_reg(IMU_TDK_ICM45608, ICM_REG_HOST_MSG)?;
+    i2c.write_reg(
+        IMU_TDK_ICM45608,
+        ICM_REG_HOST_MSG,
+        hm | ICM_REG_HOST_MSG_ON_DEMAND_EN,
+    )?;
+    driver_delay_us(200);
+    icm_edmp_wait_idle(i2c)?;
+    let m2 = icm_read_ireg(i2c, ICM_IREG_STATUS_MASK_PIN_16_23)?;
+    icm_write_ireg(
+        i2c,
+        ICM_IREG_STATUS_MASK_PIN_16_23,
+        m2 | ICM_EDMP_INT_SRC_ON_DEMAND,
+    )?;
+    i2c.write_reg(IMU_TDK_ICM45608, ICM_REG_EDMP_APEX_EN0, 0)?;
+    i2c.write_reg(IMU_TDK_ICM45608, ICM_REG_EDMP_APEX_EN1, 0)?;
+
+    // 4. Recompute eDMP decimation for 400 Hz APEX ODR.
+    icm_write_ireg(i2c, ICM_IREG_STATUS_MASK_PIN_0_7, 0x3F)?;
+    icm_write_ireg(i2c, ICM_IREG_STATUS_MASK_PIN_8_15, 0x3F)?;
+    icm_write_ireg(i2c, ICM_IREG_STATUS_MASK_PIN_16_23, 0x3F)?;
+    icm_write_ireg(
+        i2c,
+        ICM_IREG_STATUS_MASK_PIN_8_15,
+        0x3F & !ICM_EDMP_INT_SRC_ON_DEMAND,
+    )?;
+    i2c.write_reg(IMU_TDK_ICM45608, ICM_REG_EDMP_APEX_EN0, 0)?;
+    i2c.write_reg(
+        IMU_TDK_ICM45608,
+        ICM_REG_EDMP_APEX_EN1,
+        ICM_EDMP_APEX_EN1_INIT_EN | ICM_EDMP_APEX_EN1_EDMP_ENABLE,
+    )?;
+    let hm = i2c.read_reg(IMU_TDK_ICM45608, ICM_REG_HOST_MSG)?;
+    i2c.write_reg(
+        IMU_TDK_ICM45608,
+        ICM_REG_HOST_MSG,
+        hm | ICM_REG_HOST_MSG_ON_DEMAND_EN,
+    )?;
+    driver_delay_us(200);
+    icm_edmp_wait_idle(i2c)?;
+    icm_write_ireg(i2c, ICM_IREG_STATUS_MASK_PIN_8_15, 0x3F)?;
+    i2c.write_reg(IMU_TDK_ICM45608, ICM_REG_EDMP_APEX_EN0, 0)?;
+    i2c.write_reg(IMU_TDK_ICM45608, ICM_REG_EDMP_APEX_EN1, 0)?;
+    icm_write_ireg(
+        i2c,
+        ICM_IREG_STATUS_MASK_PIN_0_7,
+        0x3F & !(ICM_EDMP_INT_SRC_ACCEL_DRDY | ICM_EDMP_INT_SRC_GYRO_DRDY),
+    )?;
+
+    // 5. Write tuned single-tap parameters into eDMP SRAM.
+    let min_jerk = icm_tap_min_jerk_for_sensitivity(sensitivity).to_le_bytes();
+    let tmax = ICM_TAP_TMAX_400HZ.to_le_bytes();
+    icm_write_ireg_bytes(i2c, ICM_EDMP_TAP_MIN_JERK, &min_jerk)?;
+    icm_write_ireg_bytes(i2c, ICM_EDMP_TAP_TMAX, &tmax)?;
+    icm_write_ireg(i2c, ICM_EDMP_TAP_TMIN, ICM_TAP_TMIN_400HZ)?;
+    icm_write_ireg(
+        i2c,
+        ICM_EDMP_TAP_SMUDGE_REJECT_THR,
+        ICM_TAP_SMUDGE_REJECT_THR_400HZ,
+    )?;
+    icm_write_ireg(i2c, ICM_EDMP_TAP_MAX_PEAK_TOL, ICM_TAP_MAX_PEAK_TOL_25PCT)?;
+    icm_write_ireg(i2c, ICM_EDMP_TAP_TAVG, ICM_TAP_TAVG_8)?;
+    icm_write_ireg(i2c, ICM_EDMP_TAP_ODR, ICM_TAP_ODR_400HZ)?;
+    icm_write_ireg(i2c, ICM_EDMP_TAP_MAX, 1)?;
+    icm_write_ireg(i2c, ICM_EDMP_TAP_MIN, 1)?;
+
+    // 6. Enable APEX TAP engine and start eDMP.
+    i2c.write_reg(
+        IMU_TDK_ICM45608,
+        ICM_REG_EDMP_APEX_EN0,
+        ICM_EDMP_APEX_EN0_TAP_EN,
+    )?;
+    i2c.write_reg(
+        IMU_TDK_ICM45608,
+        ICM_REG_EDMP_APEX_EN1,
+        ICM_EDMP_APEX_EN1_EDMP_ENABLE,
+    )?;
+    Ok(())
+}
+
+/// Event emitted by the IMU's on-chip hardware tap detector (ICM-45608 APEX / LSM6DSR/O Tap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareTapEvent {
+    /// Number of taps detected (`1` = single, `2` = double, `3` = triple).
+    pub count: u8,
+    /// Primary impact axis in the raw **sensor** frame (`0` = X, `1` = Y, `2` = Z).
+    pub axis: u8,
+    /// `true` for positive direction along `axis`, `false` for negative direction.
+    pub positive: bool,
+}
+
+impl HardwareTapEvent {
+    /// Short ASCII axis label (`"X"`, `"Y"`, `"Z"`, or `"?"`).
+    #[inline]
+    pub const fn axis_str(self) -> &'static str {
+        match self.axis {
+            0 => "X",
+            1 => "Y",
+            2 => "Z",
+            _ => "?",
+        }
+    }
+
+    /// Sign character (`'+'` for positive, `'-'` for negative).
+    #[inline]
+    pub const fn sign_char(self) -> char {
+        if self.positive { '+' } else { '-' }
+    }
 }
 
 fn init_icm45608_bus<B: IcmBus>(i2c: &B) -> Result<(), I2cError> {
@@ -741,6 +1049,7 @@ pub struct ImuDriver {
     i2c: Option<BesI2c>,
     kind: ImuKind,
     who_am_i: u8,
+    hw_tap_enabled: bool,
     sim: SimulatedMotionSource,
 }
 
@@ -759,10 +1068,12 @@ impl ImuDriver {
             && id == ICM_WHO_AM_I_EXPECTED
             && init_icm45608_bus(&i2c).is_ok()
         {
+            let hw_tap_enabled = init_icm45608_apex_tap_bus(&i2c, 1).is_ok();
             return Self {
                 i2c: Some(i2c),
                 kind: ImuKind::Icm45608,
                 who_am_i: id,
+                hw_tap_enabled,
                 sim,
             };
         }
@@ -787,10 +1098,35 @@ impl ImuDriver {
                 .is_ok();
 
             if ok {
+                let hw_tap_enabled = i2c
+                    .write_reg(IMU_ST_LSM6DSR, LSM_REG_CTRL1_XL, LSM_CTRL1_XL_416HZ_4G)
+                    .and_then(|()| {
+                        i2c.write_reg(IMU_ST_LSM6DSR, LSM_REG_TAP_CFG0, LSM_TAP_CFG0_ENABLE_XYZ)
+                    })
+                    .and_then(|()| {
+                        i2c.write_reg(
+                            IMU_ST_LSM6DSR,
+                            LSM_REG_TAP_THS_6D,
+                            lsm_tap_threshold_for_sensitivity(1),
+                        )
+                    })
+                    .and_then(|()| {
+                        i2c.write_reg(IMU_ST_LSM6DSR, LSM_REG_INT_DUR2, LSM_INT_DUR2_DEFAULT)
+                    })
+                    .and_then(|()| i2c.write_reg(IMU_ST_LSM6DSR, LSM_REG_WAKE_UP_THS, 0x00))
+                    .and_then(|()| {
+                        i2c.write_reg(
+                            IMU_ST_LSM6DSR,
+                            LSM_REG_TAP_CFG2,
+                            LSM_TAP_CFG2_INTERRUPTS_EN,
+                        )
+                    })
+                    .is_ok();
                 return Self {
                     i2c: Some(i2c),
                     kind: ImuKind::Lsm6dsr,
                     who_am_i: id,
+                    hw_tap_enabled,
                     sim,
                 };
             }
@@ -800,6 +1136,7 @@ impl ImuDriver {
             i2c: Some(i2c),
             kind: ImuKind::None,
             who_am_i: 0,
+            hw_tap_enabled: false,
             sim,
         }
     }
@@ -820,6 +1157,7 @@ impl ImuDriver {
             i2c: None,
             kind: ImuKind::Simulated,
             who_am_i: 0,
+            hw_tap_enabled: false,
             sim: SimulatedMotionSource::new(profile, driver_now_us()),
         }
     }
@@ -827,6 +1165,7 @@ impl ImuDriver {
     /// Switch this driver into `ImuKind::Simulated` mode with the requested motion profile.
     pub fn enable_simulated(&mut self, profile: SimMotionProfile) {
         self.kind = ImuKind::Simulated;
+        self.hw_tap_enabled = false;
         self.sim.set_profile(profile, driver_now_us());
     }
 
@@ -840,6 +1179,109 @@ impl ImuDriver {
     #[inline]
     pub const fn who_am_i(&self) -> u8 {
         self.who_am_i
+    }
+
+    /// Returns `true` if on-chip hardware tap detection (ICM-45608 APEX / LSM6DSR/O Tap)
+    /// initialized cleanly and is active.
+    #[inline]
+    pub const fn hw_tap_enabled(&self) -> bool {
+        self.hw_tap_enabled
+    }
+
+    /// Update the hardware tap detector sensitivity live (`0 = Low`, `1 = Medium`, `2 = High`).
+    pub fn set_tap_sensitivity(&self, level: u8) -> Result<(), ImuError> {
+        if !self.hw_tap_enabled {
+            return Ok(());
+        }
+        let i2c = self
+            .i2c
+            .as_ref()
+            .ok_or(ImuError::I2c(I2cError::InvalidBus))?;
+        match self.kind {
+            ImuKind::Icm45608 => {
+                // Stop eDMP, update EDMP_TAP_MIN_JERK in SRAM, then re-enable eDMP.
+                let en1 = i2c.read_reg(IMU_TDK_ICM45608, ICM_REG_EDMP_APEX_EN1)?;
+                i2c.write_reg(
+                    IMU_TDK_ICM45608,
+                    ICM_REG_EDMP_APEX_EN1,
+                    en1 & !ICM_EDMP_APEX_EN1_EDMP_ENABLE,
+                )?;
+                icm_edmp_wait_idle(i2c)?;
+                let min_jerk = icm_tap_min_jerk_for_sensitivity(level).to_le_bytes();
+                icm_write_ireg_bytes(i2c, ICM_EDMP_TAP_MIN_JERK, &min_jerk)?;
+                i2c.write_reg(
+                    IMU_TDK_ICM45608,
+                    ICM_REG_EDMP_APEX_EN1,
+                    ICM_EDMP_APEX_EN1_EDMP_ENABLE,
+                )?;
+                Ok(())
+            }
+            ImuKind::Lsm6dsr => {
+                i2c.write_reg(
+                    IMU_ST_LSM6DSR,
+                    LSM_REG_TAP_THS_6D,
+                    lsm_tap_threshold_for_sensitivity(level),
+                )?;
+                Ok(())
+            }
+            ImuKind::Simulated | ImuKind::None => Ok(()),
+        }
+    }
+
+    /// Poll the IMU's on-chip hardware tap status register over I2C (no INT pin required).
+    ///
+    /// Returns `Some(HardwareTapEvent)` when the hardware engine latched a new tap event.
+    pub fn poll_hardware_tap(&self) -> Option<HardwareTapEvent> {
+        if !self.hw_tap_enabled {
+            return None;
+        }
+        let i2c = self.i2c.as_ref()?;
+        match self.kind {
+            ImuKind::Icm45608 => {
+                let st0 = i2c
+                    .read_reg(IMU_TDK_ICM45608, ICM_REG_INT_APEX_STATUS0)
+                    .ok()?;
+                if (st0 & ICM_INT_APEX_STATUS0_TAP_DET) == 0 {
+                    return None;
+                }
+                let num = icm_read_ireg(i2c, ICM_EDMP_TAP_NUM).ok()?;
+                let axis = icm_read_ireg(i2c, ICM_EDMP_TAP_AXIS).ok()?;
+                let dir = icm_read_ireg(i2c, ICM_EDMP_TAP_DIR).ok()?;
+                if num == 0 {
+                    return None;
+                }
+                Some(HardwareTapEvent {
+                    count: num,
+                    axis: axis & 0x03,
+                    positive: dir == 0,
+                })
+            }
+            ImuKind::Lsm6dsr => {
+                let src = i2c.read_reg(IMU_ST_LSM6DSR, LSM_REG_TAP_SRC).ok()?;
+                let count = if (src & LSM_TAP_SRC_DOUBLE) != 0 {
+                    2
+                } else if (src & LSM_TAP_SRC_SINGLE) != 0 {
+                    1
+                } else {
+                    return None;
+                };
+                let axis = if (src & LSM_TAP_SRC_X) != 0 {
+                    0
+                } else if (src & LSM_TAP_SRC_Y) != 0 {
+                    1
+                } else if (src & LSM_TAP_SRC_Z) != 0 {
+                    2
+                } else {
+                    0
+                };
+                Some(HardwareTapEvent {
+                    count,
+                    axis,
+                    positive: (src & LSM_TAP_SRC_SIGN_NEG) == 0,
+                })
+            }
+            ImuKind::Simulated | ImuKind::None => None,
+        }
     }
 
     /// Shared reference to the built-in `SimulatedMotionSource`.
@@ -1081,5 +1523,39 @@ mod tests {
                 MockOp::WriteBurst([ICM_REG_IREG_ADDR_15_8, 0xA2, 0x67, 0x08], 4),
             ]
         );
+    }
+
+    #[test]
+    fn hardware_tap_constants_and_sensitivity_mapping_match_datasheets() {
+        // Official ICM-45608 eDMP register/SRAM constants (tdk-invn-oss/motion.arduino.ICM45608)
+        assert_eq!(ICM_REG_DMP_EXT_SEN_ODR_CFG, 0x27);
+        assert_eq!(ICM_REG_EDMP_APEX_EN0, 0x29);
+        assert_eq!(ICM_REG_EDMP_APEX_EN1, 0x2A);
+        assert_eq!(ICM_REG_INT_APEX_STATUS0, 0x3B);
+        assert_eq!(ICM_REG_HOST_MSG, 0x73);
+        assert_eq!(ICM_IREG_EDMP_PRGRM_IRQ0_0, 0xA24F);
+        assert_eq!(ICM_IREG_EDMP_SP_START_ADDR, 0xA255);
+        assert_eq!(ICM_IREG_IPREG_MISC, 0xA297);
+        assert_eq!(ICM_IREG_FIFO_SRAM_SLEEP, 0xA2A7);
+        assert_eq!(ICM_IREG_IPREG_SYS2_REG_131, 0xA583);
+        assert_eq!(ICM_EDMP_TAP_MIN_JERK, 0x0230);
+        assert_eq!(ICM_EDMP_TAP_NUM, 0x0007);
+        assert_eq!(ICM_EDMP_TAP_AXIS, 0x0008);
+        assert_eq!(ICM_EDMP_TAP_DIR, 0x0009);
+        assert_eq!(ICM_ACCEL_CFG_4G_400HZ, 0x37);
+
+        // Monotonic sensitivity mapping: Low > Medium > High jerk threshold
+        assert!(icm_tap_min_jerk_for_sensitivity(0) > icm_tap_min_jerk_for_sensitivity(1));
+        assert!(icm_tap_min_jerk_for_sensitivity(1) > icm_tap_min_jerk_for_sensitivity(2));
+        assert!(lsm_tap_threshold_for_sensitivity(0) > lsm_tap_threshold_for_sensitivity(1));
+        assert!(lsm_tap_threshold_for_sensitivity(1) > lsm_tap_threshold_for_sensitivity(2));
+
+        let ev = HardwareTapEvent {
+            count: 1,
+            axis: 0,
+            positive: false,
+        };
+        assert_eq!(ev.axis_str(), "X");
+        assert_eq!(ev.sign_char(), '-');
     }
 }

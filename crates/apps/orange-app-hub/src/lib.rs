@@ -877,6 +877,7 @@ impl OrangeApp for HubApp {
                     }
                 }
             }
+            AppInput::PointerHover(_) => {}
             AppInput::ImuMotion {
                 yaw_deg,
                 pitch_deg,

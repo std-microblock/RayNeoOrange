@@ -27,6 +27,9 @@ pub const BRIGHTNESS_LOW_40: u8 = 102;
 pub const BRIGHTNESS_MID_70: u8 = 179;
 pub const BRIGHTNESS_HIGH_95: u8 = 242;
 
+/// Continuous crown-rotation brightness increment per detent (`15..=255`).
+pub const BRIGHTNESS_CROWN_STEP: i16 = 15;
+
 /// Bounding box of the `3 × 2` Quick Panel floating grid in `540 × 220` waveguide space.
 pub const QUICK_GRID_RECT: RectF = RectF::new(54.0, 42.0, 432.0, 152.0);
 const QUICK_GRID_GAP_X: f32 = 18.0;
@@ -442,6 +445,68 @@ impl QuickPanel {
         Some(self.activate_action(action, sys))
     }
 
+    /// Adjust the hovered Quick Panel setting continuously via optical crown detents.
+    ///
+    /// Returns `Some(QuickPanelOutcome::ApplySetting(_))` for adjustable controls
+    /// (`Brightness`, `FocusDepth`, `WakeMode`, `LightHome`), or `None` when rotating
+    /// on action buttons (`OpenSettings`, `SleepNow`) or when no change occurred.
+    pub fn rotate_widget(
+        &mut self,
+        id: WidgetId,
+        delta: i16,
+        sys: &SystemSnapshot,
+    ) -> Option<QuickPanelOutcome> {
+        if delta == 0 {
+            return None;
+        }
+        let action = QuickAction::from_widget_id(id)?;
+        let setting = match action {
+            QuickAction::Brightness => {
+                let next = (sys.brightness as i16 + delta.saturating_mul(BRIGHTNESS_CROWN_STEP))
+                    .clamp(15, 255) as u8;
+                if next == sys.brightness {
+                    return None;
+                }
+                SettingDelta::SetBrightness(next)
+            }
+            QuickAction::FocusDepth => {
+                let next = (sys.distance_preset as i16 + delta).clamp(0, 2) as u8;
+                if next == sys.distance_preset {
+                    return None;
+                }
+                SettingDelta::SetDistancePreset(next)
+            }
+            QuickAction::WakeMode => {
+                let cur = match sys.wake_mode {
+                    WakeMode::Off => 0i32,
+                    WakeMode::HeadUp => 1,
+                    WakeMode::HeadDown => 2,
+                };
+                let next = match (cur + delta as i32).rem_euclid(3) {
+                    0 => WakeMode::Off,
+                    1 => WakeMode::HeadUp,
+                    _ => WakeMode::HeadDown,
+                };
+                if next == sys.wake_mode {
+                    return None;
+                }
+                SettingDelta::SetWakeMode(next)
+            }
+            QuickAction::LightHome => {
+                let want_on = delta > 0;
+                if sys.light_home == want_on {
+                    return None;
+                }
+                SettingDelta::ToggleLightHome
+            }
+            QuickAction::OpenSettings | QuickAction::SleepNow => return None,
+        };
+        self.last_clicked_idx = Some(action.index());
+        self.click_pulse.snap(1.0);
+        self.click_pulse.impulse(CLICK_PULSE_IMPULSE * 0.65);
+        Some(QuickPanelOutcome::ApplySetting(setting))
+    }
+
     /// Execute a [`QuickAction`] and return the resulting [`QuickPanelOutcome`].
     pub fn activate_action(
         &mut self,
@@ -697,7 +762,7 @@ impl QuickPanel {
             // Minimal bottom interaction cue
             p.with_abs_depth(depth::CHROME, |ftr| {
                 ftr.draw_text(
-                    "双击表冠关闭 · 镜腿轻点 / 短按确认",
+                    "双击表冠关闭 · 旋转调节 · 轻点/短按确认",
                     VIEWPORT_CX,
                     206.0,
                     11,

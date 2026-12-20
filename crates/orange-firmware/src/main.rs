@@ -36,7 +36,7 @@ use orange_protocol::notify::NotifyMessage;
 use orange_protocol::reader::ReaderMessage;
 use orange_protocol::system::SystemMessage;
 use orange_protocol::AppPayload;
-use orange_sensors::{InputEvent, SensorHub, is_button_pressed};
+use orange_sensors::{HoldClickSuppressor, InputEvent, SensorHub, is_button_pressed};
 use orange_shell::{HardwareSetting, OrangeShell, PowerState, ShellInput, ShellOutbound};
 use orange_ui::StereoPainter;
 
@@ -710,9 +710,10 @@ async fn imu_task() {
     IMU_WHO_AM_I.store(imu.who_am_i(), Ordering::Relaxed);
     orange_boot::set_boot_stage(40);
     log_println!(
-        "[IMU] active kind={} who_am_i=0x{:02X}",
+        "[IMU] active kind={} who_am_i=0x{:02X} hw_tap={}",
         imu.kind().as_str(),
-        imu.who_am_i()
+        imu.who_am_i(),
+        imu.hw_tap_enabled()
     );
 
     let mut stabilizer = if imu.kind() == ImuKind::Simulated {
@@ -740,6 +741,10 @@ async fn imu_task() {
         synced_angle,
         synced_tap,
     ));
+    if imu.hw_tap_enabled() {
+        gestures.set_tap_enabled(false);
+        let _ = imu.set_tap_sensitivity(synced_tap);
+    }
 
     let mut last_sample_us = orange_hal::time::now_us();
     let mut last_motion_post_us = last_sample_us;
@@ -755,10 +760,24 @@ async fn imu_task() {
         let wa = WAKE_ANGLE_ATOMIC.load(Ordering::Relaxed);
         let ts = TAP_SENS_ATOMIC.load(Ordering::Relaxed);
         if wm != synced_wake || wa != synced_angle || ts != synced_tap {
+            let tap_changed = ts != synced_tap;
             synced_wake = wm;
             synced_angle = wa;
             synced_tap = ts;
             gestures.set_config(build_gesture_config(wm, wa, ts));
+            if tap_changed && imu.hw_tap_enabled() {
+                let _ = imu.set_tap_sensitivity(ts);
+            }
+        }
+
+        if let Some(tap) = imu.poll_hardware_tap() {
+            log_println!(
+                "[IMU] hw_tap: count={} axis={} dir={}",
+                tap.count,
+                tap.axis_str(),
+                tap.sign_char()
+            );
+            post_os_event(OsEvent::TempleTap);
         }
 
         let now_us = orange_hal::time::now_us();
@@ -931,7 +950,7 @@ async fn sensors_task() {
     let mut press_start_ms: Option<u64> = None;
     let mut hold_active = false;
     let mut last_hold_tick_ms: u64 = 0;
-    let mut suppress_next_click = false;
+    let mut hold_suppressor = HoldClickSuppressor::default();
     let mut last_telem_ms = orange_hal::time::now_ms();
 
     loop {
@@ -943,13 +962,13 @@ async fn sensors_task() {
                 None => {
                     press_start_ms = Some(now_ms);
                     last_hold_tick_ms = now_ms;
-                    suppress_next_click = false;
+                    hold_suppressor.on_press_down(now_ms);
                 }
                 Some(start_ms) => {
                     if now_ms.saturating_sub(start_ms) >= HOLD_CHARGE_DELAY_MS {
                         if !hold_active {
                             hold_active = true;
-                            suppress_next_click = true;
+                            hold_suppressor.mark_hold_engaged();
                             last_hold_tick_ms = now_ms;
                             post_os_event(OsEvent::CrownHoldUpdate {
                                 holding: true,
@@ -974,7 +993,9 @@ async fn sensors_task() {
                     dt_s: 0.0,
                 });
             }
-            press_start_ms = None;
+            if press_start_ms.take().is_some() {
+                hold_suppressor.mark_release(now_ms);
+            }
         }
 
         let screen_on = SCREEN_ACTIVE_ATOMIC.load(Ordering::Relaxed);
@@ -1006,7 +1027,7 @@ async fn sensors_task() {
                             if press_start_ms.is_none() {
                                 press_start_ms = Some(ev_now_ms);
                                 last_hold_tick_ms = ev_now_ms;
-                                suppress_next_click = false;
+                                hold_suppressor.on_press_down(ev_now_ms);
                             }
                         }
                         InputEvent::ButtonRelease => {
@@ -1018,23 +1039,24 @@ async fn sensors_task() {
                                 });
                             }
                             press_start_ms = None;
-                            suppress_next_click = false;
+                            // Keep hold suppression armed across ButtonRelease until the
+                            // deferred ButtonClick/ButtonDoubleClick window drains.
+                            hold_suppressor.mark_release(ev_now_ms);
                         }
                         InputEvent::ButtonClick => {
-                            if suppress_next_click {
-                                suppress_next_click = false;
-                            } else {
+                            if !hold_suppressor.take_suppressed_click() {
                                 post_os_event(OsEvent::CrownShortPress);
                             }
                         }
                         InputEvent::ButtonDoubleClick => {
-                            suppress_next_click = false;
-                            post_os_event(OsEvent::CrownDoubleClick);
+                            if !hold_suppressor.take_suppressed_double_click() {
+                                post_os_event(OsEvent::CrownDoubleClick);
+                            }
                         }
                         InputEvent::ButtonLongPress => {
                             // Handled smoothly by live `CrownHoldUpdate` 0.85s Charge Ring;
-                            // ensure `suppress_next_click` never leaks past a completed long press.
-                            suppress_next_click = false;
+                            // keep click suppression armed until release + double-click window.
+                            hold_suppressor.mark_hold_engaged();
                         }
                         InputEvent::TempleOpened => {
                             log_println!("[INPUT] TempleOpened");

@@ -164,6 +164,8 @@ pub struct OrangeShell {
     pointer: ImuPointer,
     quick_panel_hits: HitTable<32>,
     app_hits: HitTable<32>,
+    /// Cached hover target forwarded to `imu_pointer` apps via `AppInput::PointerHover`.
+    last_app_hovered: Option<orange_ui::WidgetId>,
 
     /// Most recent IMU yaw/pitch angles (degrees) for seamless pointer recentering.
     last_imu_yaw_deg: f32,
@@ -217,6 +219,7 @@ impl OrangeShell {
             pointer: ImuPointer::new(),
             quick_panel_hits: HitTable::new(),
             app_hits: HitTable::new(),
+            last_app_hovered: None,
             last_imu_yaw_deg: 0.0,
             last_imu_pitch_deg: 0.0,
             phone_screen_on: false,
@@ -581,6 +584,22 @@ impl OrangeShell {
             return;
         }
 
+        // 3. While actively holding the crown for the Long-Press Exit Charge Ring (including
+        //    after the action has fired until the button is released), consume stray discrete
+        //    inputs so they never trigger clicks/taps/rotations on the current or target screen.
+        if self.charge_ring.is_holding()
+            && matches!(
+                input,
+                ShellInput::CrownRotate(_)
+                    | ShellInput::CrownShortPress
+                    | ShellInput::CrownDoubleClick
+                    | ShellInput::TempleTap
+                    | ShellInput::NodConfirm
+            )
+        {
+            return;
+        }
+
         match input {
             ShellInput::WakeGesture => {
                 if self.sys.wake_mode != WakeMode::Off {
@@ -599,20 +618,38 @@ impl OrangeShell {
                     PowerState::Active => {
                         if self.quick_panel.is_open() {
                             self.quick_panel.populate_hits(&mut self.quick_panel_hits);
-                            let (cx, cy) = self
-                                .quick_panel
-                                .step_crown_focus(delta, self.pointer.hovered());
-                            self.pointer.set_anchor_pos(
-                                self.last_imu_yaw_deg,
-                                self.last_imu_pitch_deg,
-                                cx,
-                                cy,
-                            );
-                            self.pointer
-                                .update_with_raw_pos(cx, cy, 0.016, &self.quick_panel_hits);
-                            self.quick_panel.tick(0.0, &self.pointer, &mut self.anim);
-                            self.dirty.mark_dirty();
+                            if let Some(wid) = self.pointer.hovered() {
+                                if let Some(outcome) =
+                                    self.quick_panel.rotate_widget(wid, delta, &self.sys)
+                                {
+                                    if let QuickPanelOutcome::ApplySetting(setting) = outcome {
+                                        self.apply_setting_delta(setting);
+                                    }
+                                    self.dirty.mark_dirty();
+                                }
+                            } else {
+                                let (cx, cy) = self.quick_panel.step_crown_focus(delta, None);
+                                self.pointer.set_anchor_pos(
+                                    self.last_imu_yaw_deg,
+                                    self.last_imu_pitch_deg,
+                                    cx,
+                                    cy,
+                                );
+                                self.pointer
+                                    .update_with_raw_pos(cx, cy, 0.016, &self.quick_panel_hits);
+                                self.quick_panel.tick(0.0, &self.pointer, &mut self.anim);
+                                self.dirty.mark_dirty();
+                            }
                         } else {
+                            if self.pointer.enabled
+                                && registry.capabilities(self.active_app).imu_pointer
+                            {
+                                let hovered = self.pointer.hovered();
+                                if hovered != self.last_app_hovered {
+                                    self.last_app_hovered = hovered;
+                                    self.route_app_input(AppInput::PointerHover(hovered), registry);
+                                }
+                            }
                             let mut cmds = ShellCmdQueue::new();
                             registry.on_input(
                                 self.active_app,
@@ -746,6 +783,11 @@ impl OrangeShell {
                         }
                         self.pointer
                             .update_from_imu(yaw_deg, pitch_deg, dt_s, &self.app_hits);
+                        let hovered = self.pointer.hovered();
+                        if hovered != self.last_app_hovered {
+                            self.last_app_hovered = hovered;
+                            self.route_app_input(AppInput::PointerHover(hovered), registry);
+                        }
                     }
                     if caps.uses_imu_spatial {
                         self.route_app_input(
@@ -868,6 +910,11 @@ impl OrangeShell {
             // Keep pointer cursor spring gliding cleanly even between IMU packets.
             let (rx, ry) = self.pointer.raw_position();
             self.pointer.update_with_raw_pos(rx, ry, dt_s, &self.app_hits);
+            let hovered = self.pointer.hovered();
+            if hovered != self.last_app_hovered {
+                self.last_app_hovered = hovered;
+                self.route_app_input(AppInput::PointerHover(hovered), registry);
+            }
         } else if self.pointer.enabled && self.quick_panel.is_open() {
             let (rx, ry) = self.pointer.raw_position();
             self.pointer
@@ -1704,6 +1751,12 @@ impl OrangeShell {
                     HardwareSetting::TapSensitivity(self.sys.tap_sensitivity),
                 ));
             }
+            SettingDelta::SetTapSensitivity(sens) => {
+                self.sys.tap_sensitivity = sens.min(2);
+                self.push_outbound(ShellOutbound::ApplyHardwareSetting(
+                    HardwareSetting::TapSensitivity(self.sys.tap_sensitivity),
+                ));
+            }
             SettingDelta::StepWakeAngle(delta_deg) => {
                 let next = (self.sys.wake_angle_deg as i16 + delta_deg as i16).clamp(12, 32) as u8;
                 self.sys.wake_angle_deg = next;
@@ -1733,6 +1786,7 @@ impl OrangeShell {
             }
         } else {
             self.pointer.set_enabled(false);
+            self.last_app_hovered = None;
         }
     }
 

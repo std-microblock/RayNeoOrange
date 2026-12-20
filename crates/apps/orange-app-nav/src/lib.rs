@@ -550,7 +550,10 @@ impl OrangeApp for NavApp {
                     }
                 }
             }
-            AppInput::CrownRotate(_) | AppInput::NodConfirm | AppInput::PointerClick(_) => {}
+            AppInput::CrownRotate(_)
+            | AppInput::NodConfirm
+            | AppInput::PointerClick(_)
+            | AppInput::PointerHover(_) => {}
         }
     }
 

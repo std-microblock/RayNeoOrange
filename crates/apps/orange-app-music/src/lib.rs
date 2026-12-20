@@ -1440,6 +1440,7 @@ impl OrangeApp for MusicApp {
             AppInput::CrownRotate(_)
             | AppInput::NodConfirm
             | AppInput::PointerClick(_)
+            | AppInput::PointerHover(_)
             | AppInput::ImuMotion { .. } => {}
         }
     }

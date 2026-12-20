@@ -117,6 +117,8 @@ pub enum AppInput {
     NodConfirm,
     /// Click on a hit-tested interactive widget when `imu_pointer` is enabled.
     PointerClick(WidgetId),
+    /// Currently hovered hit-tested widget (or `None`) when `imu_pointer` is enabled.
+    PointerHover(Option<WidgetId>),
     /// Continuous 3DoF head orientation & rates (delivered while screen is active).
     ImuMotion {
         yaw_deg: f32,
@@ -316,6 +318,7 @@ pub enum SettingDelta {
     ToggleDebugHud,
     SetDebugHud(bool),
     CycleTapSensitivity,
+    SetTapSensitivity(u8),
     StepWakeAngle(i8),
     RequestStockRollback,
 }
