@@ -28,8 +28,8 @@ use orange_gpu_backend::Gc265Backend;
 use orange_hal::i2c::I2cBus;
 use orange_hal::log_println;
 use orange_imu::{
-    GestureConfig, GestureEngine, GestureEvent, ImuDriver, ImuKind, MountMatrix, SimMotionProfile,
-    SpatialStabilizer, StabilizerConfig, WakeMode as ImuWakeMode,
+    GestureConfig, GestureEngine, GestureEvent, HardwareTapDebouncer, ImuDriver, ImuKind,
+    MountMatrix, SimMotionProfile, SpatialStabilizer, StabilizerConfig, WakeMode as ImuWakeMode,
 };
 use orange_protocol::music::MusicMessage;
 use orange_protocol::notify::NotifyMessage;
@@ -746,6 +746,7 @@ async fn imu_task() {
         let _ = imu.set_tap_sensitivity(synced_tap);
     }
 
+    let mut hw_tap_debouncer = HardwareTapDebouncer::new(gestures.config().tap_cooldown_us);
     let mut last_sample_us = orange_hal::time::now_us();
     let mut last_motion_post_us = last_sample_us;
     let mut motion_active_until_us = last_sample_us;
@@ -770,17 +771,26 @@ async fn imu_task() {
             }
         }
 
+        let now_us = orange_hal::time::now_us();
         if let Some(tap) = imu.poll_hardware_tap() {
-            log_println!(
-                "[IMU] hw_tap: count={} axis={} dir={}",
-                tap.count,
-                tap.axis_str(),
-                tap.sign_char()
-            );
-            post_os_event(OsEvent::TempleTap);
+            if hw_tap_debouncer.accept(now_us) {
+                log_println!(
+                    "[IMU] hw_tap: count={} axis={} dir={}",
+                    tap.count,
+                    tap.axis_str(),
+                    tap.sign_char()
+                );
+                post_os_event(OsEvent::TempleTap);
+            } else {
+                log_println!(
+                    "[IMU] hw_tap suppressed (debounce): count={} axis={} dir={}",
+                    tap.count,
+                    tap.axis_str(),
+                    tap.sign_char()
+                );
+            }
         }
 
-        let now_us = orange_hal::time::now_us();
         let dt_s = ((now_us.wrapping_sub(last_sample_us) as f32) * 1e-6).clamp(0.001, 0.05);
         last_sample_us = now_us;
 

@@ -495,6 +495,11 @@ fn init_icm45608_apex_tap_bus<B: IcmBus>(i2c: &B, sensitivity: u8) -> Result<(),
     Ok(())
 }
 
+/// Default debounce cooldown (us) for hardware IMU tap events (`320 ms`), matching
+/// `GestureConfig::default().tap_cooldown_us` so a single temple flick and its mechanical
+/// rebound never emit duplicate `TempleTap` actions.
+pub const HW_TAP_COOLDOWN_US: u64 = 320_000;
+
 /// Event emitted by the IMU's on-chip hardware tap detector (ICM-45608 APEX / LSM6DSR/O Tap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HardwareTapEvent {
@@ -504,6 +509,69 @@ pub struct HardwareTapEvent {
     pub axis: u8,
     /// `true` for positive direction along `axis`, `false` for negative direction.
     pub positive: bool,
+}
+
+/// Leading-edge cooldown debouncer for hardware IMU tap interrupts (`ICM-45608` APEX /
+/// `LSM6DSR/O` Tap).
+///
+/// Always poll and clear the hardware tap status register first, then pass the timestamp to
+/// [`accept`](Self::accept): the first tap fires immediately (zero latency), while any
+/// mechanical rebound / secondary impulse within `cooldown_us` (default `320 ms`) is
+/// suppressed without leaving stale latched flags in the sensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareTapDebouncer {
+    cooldown_us: u64,
+    last_accepted_us: Option<u64>,
+}
+
+impl Default for HardwareTapDebouncer {
+    fn default() -> Self {
+        Self::new(HW_TAP_COOLDOWN_US)
+    }
+}
+
+impl HardwareTapDebouncer {
+    /// Construct a new debouncer with the specified cooldown window in microseconds.
+    #[inline]
+    pub const fn new(cooldown_us: u64) -> Self {
+        Self {
+            cooldown_us,
+            last_accepted_us: None,
+        }
+    }
+
+    /// Configured cooldown window in microseconds.
+    #[inline]
+    pub const fn cooldown_us(&self) -> u64 {
+        self.cooldown_us
+    }
+
+    /// Update the cooldown window in microseconds live.
+    #[inline]
+    pub fn set_cooldown_us(&mut self, cooldown_us: u64) {
+        self.cooldown_us = cooldown_us;
+    }
+
+    /// Clear any active cooldown latch.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.last_accepted_us = None;
+    }
+
+    /// Evaluate a hardware tap detected at `now_us`.
+    ///
+    /// Returns `true` if the tap is accepted (outside the cooldown window) and arms the
+    /// cooldown timer; returns `false` if it should be suppressed as a bounce.
+    #[inline]
+    pub fn accept(&mut self, now_us: u64) -> bool {
+        match self.last_accepted_us {
+            Some(prev) if now_us.saturating_sub(prev) < self.cooldown_us => false,
+            _ => {
+                self.last_accepted_us = Some(now_us);
+                true
+            }
+        }
+    }
 }
 
 impl HardwareTapEvent {
@@ -1557,5 +1625,29 @@ mod tests {
         };
         assert_eq!(ev.axis_str(), "X");
         assert_eq!(ev.sign_char(), '-');
+    }
+
+    #[test]
+    fn hardware_tap_debouncer_suppresses_rebound_within_cooldown() {
+        let mut deb = HardwareTapDebouncer::default();
+        assert_eq!(deb.cooldown_us(), HW_TAP_COOLDOWN_US);
+        assert_eq!(HW_TAP_COOLDOWN_US, 320_000);
+
+        // First tap fires immediately at t = 100 ms.
+        assert!(deb.accept(100_000));
+
+        // Mechanical rebounds at +10 ms, +120 ms, and +319.999 ms must be suppressed.
+        assert!(!deb.accept(110_000));
+        assert!(!deb.accept(220_000));
+        assert!(!deb.accept(419_999));
+
+        // Intentional next tap once 320 ms cooldown has elapsed fires cleanly.
+        assert!(deb.accept(420_000));
+        // Subsequent bounce inside the new cooldown window is suppressed again.
+        assert!(!deb.accept(500_000));
+
+        // Explicit reset re-arms immediately.
+        deb.reset();
+        assert!(deb.accept(510_000));
     }
 }

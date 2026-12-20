@@ -13,10 +13,10 @@ pub use calibration::{
     GyroBiasConfig, GyroBiasEstimator, MountMatrix, VENUS_DEFAULT_MOUNT_EULER_DEG,
 };
 pub use driver::{
-    HardwareTapEvent, ICM_INVALID_SAMPLE_SENTINEL, ImuDriver, ImuError, ImuKind, RawImuSample,
-    SimGestureBurst, SimMotionProfile, SimulatedMotionSource, decode_icm45608_sample,
-    icm_sreg_ctrl_little_endian, icm_tap_min_jerk_for_sensitivity,
-    lsm_tap_threshold_for_sensitivity,
+    HW_TAP_COOLDOWN_US, HardwareTapDebouncer, HardwareTapEvent, ICM_INVALID_SAMPLE_SENTINEL,
+    ImuDriver, ImuError, ImuKind, RawImuSample, SimGestureBurst, SimMotionProfile,
+    SimulatedMotionSource, decode_icm45608_sample, icm_sreg_ctrl_little_endian,
+    icm_tap_min_jerk_for_sensitivity, lsm_tap_threshold_for_sensitivity,
 };
 pub use gestures::{
     GestureConfig, GestureEngine, GestureEvent, ReaderControlConfig, ReaderHeadControl, WakeMode,
