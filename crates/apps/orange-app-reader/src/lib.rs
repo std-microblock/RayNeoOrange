@@ -46,8 +46,8 @@ use orange_icons::Icon;
 use orange_protocol::AppPayload;
 use orange_protocol::reader::{BookMeta, BookTextChunk, ReaderMessage, ReaderProgress};
 use orange_ui::{
-    HitTable, RectF, RenderBackend, StateHasher, StereoPainter, TextAlign, VIEWPORT_CX,
-    VIEWPORT_H, depth, draw_progress_line, luma,
+    HitTable, RectF, RenderBackend, StateHasher, StereoPainter, TextAlign, VIEWPORT_CX, depth,
+    draw_progress_line, luma,
 };
 
 pub mod head_control;
@@ -272,11 +272,14 @@ pub struct ReaderApp {
     buf_start_offset: u32,
     title: String<64>,
     chapter: String<48>,
+    cached_header: String<128>,
+    header_dirty: bool,
     text_buf: [u8; TEXT_BUF_CAP],
     text_len: usize,
     lines: Vec<LineSpan, MAX_LINES>,
     font_size_px: u8,
     layout_dirty: bool,
+    last_font_ready: bool,
     last_cjk_width: f32,
     text_revision: u32,
 
@@ -327,11 +330,14 @@ impl ReaderApp {
             buf_start_offset: 0,
             title: String::new(),
             chapter: String::new(),
+            cached_header: String::new(),
+            header_dirty: true,
             text_buf: [0u8; TEXT_BUF_CAP],
             text_len: 0,
             lines: Vec::new(),
             font_size_px: BODY_FONT_PX,
             layout_dirty: true,
+            last_font_ready: false,
             last_cjk_width: DEFAULT_CJK_WIDTH,
             text_revision: 1,
 
@@ -386,6 +392,7 @@ impl ReaderApp {
         self.chunk_req_cooldown_s = 0.0;
         self.rewrap_estimated();
         self.layout_dirty = true;
+        self.header_dirty = true;
         self.text_revision = self.text_revision.wrapping_add(1);
     }
 
@@ -901,6 +908,7 @@ impl ReaderApp {
 
         self.rewrap_estimated();
         self.layout_dirty = true;
+        self.header_dirty = true;
         self.text_revision = self.text_revision.wrapping_add(1);
     }
 
@@ -915,6 +923,7 @@ impl ReaderApp {
             self.title = meta.title.clone();
             self.chapter = meta.chapter.clone();
             self.total_bytes = meta.total_bytes.max(self.buf_end_offset());
+            self.header_dirty = true;
             self.text_revision = self.text_revision.wrapping_add(1);
             return;
         }
@@ -933,6 +942,7 @@ impl ReaderApp {
         self.crown_scroll_spring.snap(0.0);
         self.wake_hud();
         self.layout_dirty = true;
+        self.header_dirty = true;
         self.text_revision = self.text_revision.wrapping_add(1);
         self.last_reported_permille = self.progress_permille();
         self.progress_cooldown_s = 0.0;
@@ -1177,11 +1187,13 @@ impl ReaderApp {
     // --- Rendering helpers ---
 
     fn render_body<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>) {
+        let clip_top = HEADER_HAIRLINE_Y + 1.0;
+        let clip_bot = BOTTOM_PROGRESS_Y - 6.0;
         let clip_rect = RectF::new(
             CONTENT_X - 4.0,
-            HEADER_HAIRLINE_Y + 1.0,
+            clip_top,
             CONTENT_W + 8.0,
-            VIEWPORT_H - (HEADER_HAIRLINE_Y + 1.0),
+            clip_bot - clip_top,
         );
 
         painter.with_abs_depth(depth::SURFACE, |p| {
@@ -1201,10 +1213,14 @@ impl ReaderApp {
 
                 let text = self.text();
                 let lh = self.line_height();
-                let top_cull_y = HEADER_HAIRLINE_Y - lh;
-                let bot_cull_y = VIEWPORT_H + lh;
+                let half_h = f32::from(self.font_size_px) * 0.6;
+                let top_cull_y = clip_top - half_h;
+                let bot_cull_y = clip_bot + half_h;
+                let first_idx = libm::floorf(
+                    ((top_cull_y + self.scroll_y - CONTENT_FIRST_LINE_Y) / lh).max(0.0),
+                ) as usize;
 
-                for (idx, span) in self.lines.iter().enumerate() {
+                for (idx, span) in self.lines.iter().enumerate().skip(first_idx) {
                     let y = CONTENT_FIRST_LINE_Y + (idx as f32) * lh - self.scroll_y;
                     if y < top_cull_y {
                         continue;
@@ -1266,19 +1282,9 @@ impl ReaderApp {
         hud_alpha: u8,
     ) {
         painter.with_abs_depth(depth::CHROME, |p| {
-            // Left: minimal single-line title + chapter (`《三体》 · 第三章`), zero boxes!
-            let mut left_label: String<128> = String::new();
-            let _ = left_label.push_str(self.title.as_str());
-            if !self.chapter.is_empty() {
-                if !left_label.is_empty() {
-                    let _ = left_label.push_str(" · ");
-                }
-                let _ = left_label.push_str(self.chapter.as_str());
-            }
-            truncate_to_width(p.backend(), &mut left_label, HEADER_FONT_PX, 245.0);
-
+            // Left: cached minimal single-line title + chapter (`《三体》 · 第三章`), zero boxes!
             p.draw_text(
-                left_label.as_str(),
+                self.cached_header.as_str(),
                 CONTENT_X,
                 HEADER_Y,
                 HEADER_FONT_PX,
@@ -1924,21 +1930,46 @@ impl OrangeApp for ReaderApp {
     fn render<B: RenderBackend>(
         &mut self,
         painter: &mut StereoPainter<'_, B>,
-        _sys: &SystemSnapshot,
+        sys: &SystemSnapshot,
         anim: &mut DefaultAnimBank,
         _hits: &mut HitTable<32>,
     ) {
-        // Lazily refine pre-wrapped line table using the active RenderBackend's font metrics.
+        // Lazily refine pre-wrapped line table ONLY when text, font size, or font metrics change
+        // (never on steady-state or scrolling frames).
+        let font_ready_changed = self.last_font_ready != sys.font_ready;
         let measured_cjk = painter.measure_text("汉", self.font_size_px).0;
         let effective_cjk = if measured_cjk.is_finite() && measured_cjk > 1.0 {
             measured_cjk
         } else {
             f32::from(self.font_size_px)
         };
-        if self.layout_dirty || libm::fabsf(effective_cjk - self.last_cjk_width) > 0.25 {
+        if self.layout_dirty
+            || font_ready_changed
+            || libm::fabsf(effective_cjk - self.last_cjk_width) > 0.25
+        {
             self.rewrap_with_backend(painter.backend());
+            self.last_font_ready = sys.font_ready;
             self.last_cjk_width = effective_cjk;
             self.layout_dirty = false;
+            self.header_dirty = true;
+        }
+
+        if self.header_dirty {
+            self.cached_header.clear();
+            let _ = self.cached_header.push_str(self.title.as_str());
+            if !self.chapter.is_empty() {
+                if !self.cached_header.is_empty() {
+                    let _ = self.cached_header.push_str(" · ");
+                }
+                let _ = self.cached_header.push_str(self.chapter.as_str());
+            }
+            truncate_to_width(
+                painter.backend(),
+                &mut self.cached_header,
+                HEADER_FONT_PX,
+                245.0,
+            );
+            self.header_dirty = false;
         }
 
         // Sample smooth top/bottom reading HUD auto-fade opacity (`190 -> 60`).

@@ -12,6 +12,7 @@
 //!   backup), and `nand_spare`.
 
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use orange_pac::{base, read8, read32, write8, write32};
 
@@ -35,6 +36,8 @@ const ADDR_CFG_2BYTE: u32 = 0x04; // 2-byte column address (0x03/0x0B READ_CACHE
 
 const STATUS_BUSY: u32 = 1 << 0;
 const STATUS_RX_EMPTY: u32 = 1 << 3;
+const STATUS_RX_COUNT_SHIFT: u32 = 4;
+const STATUS_RX_COUNT_MASK: u32 = 0x1F;
 const STATUS_TX_FREE_SHIFT: u32 = 9;
 const STATUS_TX_FREE_MASK: u32 = 0x1F;
 
@@ -69,6 +72,23 @@ const NAND_STATUS_E_FAIL: u8 = 1 << 2;
 const NAND_STATUS_P_FAIL: u8 = 1 << 3;
 
 const SPIN_TIMEOUT: u32 = 2_000_000;
+
+/// Sentinel indicating the NAND chip's on-die 2 KiB cache contents are unknown/invalid.
+const NO_LOADED_PAGE: u32 = u32::MAX;
+
+/// Row address (`0..TOTAL_PAGES`) of the page currently loaded in the SPI NAND chip's
+/// internal 2 KiB + 128 B on-die data buffer (`0x13 PAGE_READ`), or [`NO_LOADED_PAGE`].
+///
+/// Skipping redundant `0x13 PAGE_READ` + `wait_oip_clear()` (~60–100 µs flash array sense)
+/// whenever consecutive reads hit the same 2 KiB page accelerates LittleFS metadata scans,
+/// CTZ skip-list pointer lookups, and unaligned 2 KiB font streaming reads that straddle
+/// physical page boundaries.
+static LAST_LOADED_PAGE: AtomicU32 = AtomicU32::new(NO_LOADED_PAGE);
+
+#[inline]
+fn invalidate_loaded_page() {
+    LAST_LOADED_PAGE.store(NO_LOADED_PAGE, Ordering::Release);
+}
 
 /// Main data bytes per SPI NAND page (2 KiB).
 pub const PAGE_SIZE: usize = 2048;
@@ -260,7 +280,22 @@ fn wait_oip_clear() -> Result<u8, StorageError> {
     Err(StorageError::Timeout)
 }
 
-fn load_page_to_cache_inner(page_idx: u32) -> Result<(), StorageError> {
+#[inline(always)]
+fn ensure_page_loaded_with<F>(page_idx: u32, load_hw: F) -> Result<(), StorageError>
+where
+    F: FnOnce(u32) -> Result<(), StorageError>,
+{
+    if LAST_LOADED_PAGE.load(Ordering::Acquire) == page_idx {
+        return Ok(());
+    }
+    // Invalidate before starting 0x13 so any timeout/error leaves cache state cleanly unknown.
+    invalidate_loaded_page();
+    load_hw(page_idx)?;
+    LAST_LOADED_PAGE.store(page_idx, Ordering::Release);
+    Ok(())
+}
+
+fn load_page_to_cache_hw(page_idx: u32) -> Result<(), StorageError> {
     wait_ctrl_idle()?;
     let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
     unsafe {
@@ -285,11 +320,53 @@ fn load_page_to_cache_inner(page_idx: u32) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn read_from_cache_inner(col: u16, out: &mut [u8]) -> Result<(), StorageError> {
-    let count = u32::try_from(out.len()).map_err(|_| StorageError::OutOfBounds)?;
-    if count > CONFIG_COUNT_MASK {
-        return Err(StorageError::OutOfBounds);
+fn load_page_to_cache_inner(page_idx: u32) -> Result<(), StorageError> {
+    ensure_page_loaded_with(page_idx, load_page_to_cache_hw)
+}
+
+/// Drain `out.len()` bytes from the SPI NAND RX FIFO using `REG_STATUS` bits `[8:4]`
+/// (`STATUS_RX_COUNT`, `0..=31`) to pop available bytes in tight bursts without re-reading
+/// `REG_STATUS` on every single byte.
+///
+/// Compatible with both real BEST1700 `norflaship_v2` silicon and Renode
+/// `BesFlashController.cs` (`0x3e02 | (rx.Count == 0 ? 8 : 0) | (min(rx.Count, 31) << 4)`).
+#[inline(always)]
+fn drain_rx_fifo_with<S, R>(
+    out: &mut [u8],
+    spin_limit: u32,
+    mut read_status: S,
+    mut read_rx: R,
+) -> Result<(), StorageError>
+where
+    S: FnMut() -> u32,
+    R: FnMut() -> u8,
+{
+    let mut idx = 0usize;
+    let len = out.len();
+    while idx < len {
+        let mut spins = 0u32;
+        let avail = loop {
+            let st = read_status();
+            if (st & STATUS_RX_EMPTY) == 0 {
+                let cnt = ((st >> STATUS_RX_COUNT_SHIFT) & STATUS_RX_COUNT_MASK) as usize;
+                // Defensive fallback: if RX_EMPTY is clear yet RX_COUNT reads 0, drain 1 byte.
+                break cnt.max(1);
+            }
+            spins += 1;
+            if spins >= spin_limit {
+                return Err(StorageError::Timeout);
+            }
+        };
+        let chunk = avail.min(len - idx);
+        for slot in &mut out[idx..idx + chunk] {
+            *slot = read_rx();
+        }
+        idx += chunk;
     }
+    Ok(())
+}
+
+fn read_from_cache_xfer(col: u16, count: u32, out: &mut [u8]) -> Result<(), StorageError> {
     wait_ctrl_idle()?;
     let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
     unsafe {
@@ -308,21 +385,29 @@ fn read_from_cache_inner(col: u16, out: &mut [u8]) -> Result<(), StorageError> {
             (OP_READ_CACHE_FAST as u32) | (((col as u32) & 0x0FFF) << 8),
         );
     }
-    let mut res = Ok(());
-    for byte in out.iter_mut() {
-        match read_rx_byte() {
-            Ok(b) => *byte = b,
-            Err(e) => {
-                res = Err(e);
-                break;
-            }
-        }
-    }
+    let res = drain_rx_fifo_with(
+        out,
+        SPIN_TIMEOUT,
+        || unsafe { read32(base::NAND_CTRL + REG_STATUS) },
+        || unsafe { read8(base::NAND_CTRL + REG_RX_FIFO) },
+    );
     let idle = wait_ctrl_idle();
     unsafe {
         write32(base::NAND_CTRL + REG_CONFIG, cfg & !CONFIG_EXT_CMD);
     }
     res.and(idle)
+}
+
+fn read_from_cache_inner(col: u16, out: &mut [u8]) -> Result<(), StorageError> {
+    let count = u32::try_from(out.len()).map_err(|_| StorageError::OutOfBounds)?;
+    if count > CONFIG_COUNT_MASK {
+        return Err(StorageError::OutOfBounds);
+    }
+    let res = read_from_cache_xfer(col, count, out);
+    if res.is_err() {
+        invalidate_loaded_page();
+    }
+    res
 }
 
 // ============================================================================
@@ -359,10 +444,12 @@ impl<M: FlashMode> NandFlash<M> {
     /// Safe on both real BEST1700 silicon and Renode (`BesNandController`). Never hangs on
     /// timeout; returns `Err(StorageError::Timeout)` if the controller or chip fails to respond.
     pub fn init_controller(&self) -> Result<[u8; 3], StorageError> {
+        invalidate_loaded_page();
         #[cfg(target_arch = "arm")]
         orange_hal::silicon::enable_nand_hardware();
 
         critical_section::with(|_| unsafe {
+            invalidate_loaded_page();
             // +0x1C (DMACTRL): select NAND mode (bit 0), clear DMA bits [2:1], RX thr=4, TX thr=8
             let dma = read32(base::NAND_CTRL + REG_DMACTRL);
             write32(
@@ -386,6 +473,7 @@ impl<M: FlashMode> NandFlash<M> {
 
         // Send SPI NAND Reset (0xFF, EXT_CMD TX_LEN=0), wait idle, settle 500 us, clear EXT_CMD
         let saved_cfg = critical_section::with(|_| -> Result<u32, StorageError> {
+            invalidate_loaded_page();
             wait_ctrl_idle()?;
             let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
             unsafe {
@@ -414,7 +502,7 @@ impl<M: FlashMode> NandFlash<M> {
     ///
     /// Expected result on RayNeo iO: `[0xC8, 0x81, 0xC8]`.
     pub fn probe_jedec_id_checked(&self) -> Result<[u8; 3], StorageError> {
-        critical_section::with(|_| {
+        let out = critical_section::with(|_| {
             wait_ctrl_idle()?;
             let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
             unsafe {
@@ -449,7 +537,11 @@ impl<M: FlashMode> NandFlash<M> {
                 write32(base::NAND_CTRL + REG_CONFIG, cfg & !CONFIG_EXT_CMD);
             }
             res.and(idle).map(|()| id)
-        })
+        });
+        if out.is_err() {
+            invalidate_loaded_page();
+        }
+        out
     }
 
     /// Probe the 3-byte SPI NAND JEDEC ID (`cmd 0x9F`) via `0x4019_8000`.
@@ -461,11 +553,31 @@ impl<M: FlashMode> NandFlash<M> {
 
     /// Read one SPI NAND feature register (`0x0F`, e.g. `FEATURE_STATUS = 0xC0`).
     pub fn get_feature(&self, feature_addr: u8) -> Result<u8, StorageError> {
-        critical_section::with(|_| get_feature_inner(feature_addr))
+        let res = critical_section::with(|_| get_feature_inner(feature_addr));
+        if res.is_err() {
+            invalidate_loaded_page();
+        }
+        res
+    }
+
+    /// Invalidate the tracked on-die 2 KiB NAND page cache row (`LAST_LOADED_PAGE`), forcing
+    /// the next read to issue a fresh `0x13` (Page Read to Cache).
+    #[inline]
+    pub fn invalidate_page_cache(&self) {
+        invalidate_loaded_page();
+    }
+
+    /// Return the page row currently tracked as resident in the SPI NAND on-die 2 KiB cache,
+    /// or `None` if invalidated or not yet loaded.
+    #[inline]
+    pub fn cached_page(&self) -> Option<u32> {
+        let p = LAST_LOADED_PAGE.load(Ordering::Acquire);
+        if p < TOTAL_PAGES { Some(p) } else { None }
     }
 
     /// Read one full 2048-byte main data page (`page_idx` in `0..65536`) using
-    /// `0x13` (Page Read to Cache) followed by `0x03` (Read From Cache).
+    /// `0x13` (Page Read to Cache, skipped when `page_idx` is already cached on-die)
+    /// followed by `0x0B` (Fast Read From Cache).
     pub fn read_page(&self, page_idx: u32, out: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
         if page_idx >= TOTAL_PAGES {
             return Err(StorageError::OutOfBounds);
@@ -477,11 +589,13 @@ impl<M: FlashMode> NandFlash<M> {
     }
 
     /// Read a contiguous slice of bytes (`col..col + out.len()`) from `page_idx` (`0..65536`)
-    /// using `0x13` (Page Read to Cache) followed by `0x03` (Read From Cache) at column `col`.
+    /// using `0x13` (Page Read to Cache, skipped when `page_idx` is already cached on-die)
+    /// followed by `0x0B` (Fast Read From Cache) at column `col`.
     ///
-    /// Avoids clocking unused trailing bytes out of the SPI NAND RX FIFO during small metadata
-    /// or CTZ skip-pointer reads, and avoids an intermediate 2 KiB stack copy when reading
-    /// directly into caller buffers (e.g. PSRAM font streaming).
+    /// Avoids redundant ~60–100 µs flash-array sense on consecutive same-page slices, avoids
+    /// clocking unused trailing bytes out of the SPI NAND RX FIFO during small metadata or CTZ
+    /// skip-pointer reads, and avoids an intermediate 2 KiB stack copy when reading directly
+    /// into caller buffers (e.g. PSRAM font streaming).
     pub fn read_page_slice(
         &self,
         page_idx: u32,
@@ -506,7 +620,8 @@ impl<M: FlashMode> NandFlash<M> {
         })
     }
 
-    /// Read the 128-byte spare (OOB) region of `page_idx` using `0x13` + `0x03` at column 2048.
+    /// Read the 128-byte spare (OOB) region of `page_idx` using `0x13` (skipped when already
+    /// cached on-die) + `0x0B` at column 2048.
     pub fn read_spare(
         &self,
         page_idx: u32,
@@ -540,6 +655,7 @@ impl NandFlash<RescueWritable> {
         #[cfg(target_arch = "arm")]
         orange_boot::watchdog_feed();
         let res = critical_section::with(|_| {
+            invalidate_loaded_page();
             wait_ctrl_idle()?;
             let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
             unsafe {
@@ -584,6 +700,7 @@ impl NandFlash<RescueWritable> {
         #[cfg(target_arch = "arm")]
         orange_boot::watchdog_feed();
         let res = critical_section::with(|_| {
+            invalidate_loaded_page();
             wait_ctrl_idle()?;
             let cfg = unsafe { read32(base::NAND_CTRL + REG_CONFIG) };
             unsafe {
@@ -633,5 +750,188 @@ impl NandFlash<RescueWritable> {
         #[cfg(target_arch = "arm")]
         orange_boot::watchdog_feed();
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+    use std::sync::Mutex;
+
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn rx_fifo_burst_drain_matches_bes_controller_status() {
+        // Exact Renode `BesFlashController.cs` REG_STATUS formula:
+        // `0x3e02 | (rx.Count == 0 ? 8 : 0) | (min(rx.Count, 31) << 4)`
+        let expected: Vec<u8> = (0..PAGE_SIZE)
+            .map(|i| ((i * 73 + (i >> 4) * 19) & 0xFF) as u8)
+            .collect();
+        let cursor = Cell::new(0usize);
+        let status_reads = Cell::new(0usize);
+        let mut out = [0u8; PAGE_SIZE];
+
+        drain_rx_fifo_with(
+            &mut out,
+            SPIN_TIMEOUT,
+            || {
+                status_reads.set(status_reads.get() + 1);
+                let rem = expected.len() - cursor.get();
+                let empty_bit = if rem == 0 { STATUS_RX_EMPTY } else { 0 };
+                let count_bits = (rem.min(31) as u32) << STATUS_RX_COUNT_SHIFT;
+                0x3E02 | empty_bit | count_bits
+            },
+            || {
+                let c = cursor.get();
+                cursor.set(c + 1);
+                expected[c]
+            },
+        )
+        .expect("burst drain 2 KiB page");
+
+        assert_eq!(&out[..], &expected[..]);
+        assert_eq!(cursor.get(), PAGE_SIZE);
+        // 2048 bytes drained in 31-byte bursts -> ceil(2048 / 31) = 67 REG_STATUS reads (30x fewer!).
+        assert_eq!(status_reads.get(), PAGE_SIZE.div_ceil(31));
+    }
+
+    #[test]
+    fn rx_fifo_burst_drain_handles_silicon_trickle_fallback_and_timeout() {
+        // 1. Simulate real-silicon SPI arrival: empty spins interleaved with 1, 4, 8, 16-byte bursts.
+        let expected: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(11).wrapping_add(3)).collect();
+        let schedule: &[usize] = &[0, 0, 1, 0, 4, 8, 0, 0, 0, 16, 3, 0, 16, 16];
+        let sched_idx = Cell::new(0usize);
+        let fifo_avail = Cell::new(0usize);
+        let cursor = Cell::new(0usize);
+        let mut out = [0u8; 64];
+
+        drain_rx_fifo_with(
+            &mut out,
+            100,
+            || {
+                if fifo_avail.get() == 0 && sched_idx.get() < schedule.len() {
+                    let s = sched_idx.get();
+                    fifo_avail.set(schedule[s]);
+                    sched_idx.set(s + 1);
+                }
+                let avail = fifo_avail.get();
+                if avail == 0 {
+                    0x3E02 | STATUS_RX_EMPTY
+                } else {
+                    0x3E02 | ((avail.min(31) as u32) << STATUS_RX_COUNT_SHIFT)
+                }
+            },
+            || {
+                let avail = fifo_avail.get();
+                assert!(avail > 0, "RX FIFO underflow!");
+                fifo_avail.set(avail - 1);
+                let c = cursor.get();
+                cursor.set(c + 1);
+                expected[c]
+            },
+        )
+        .expect("incremental silicon drain");
+        assert_eq!(&out[..], &expected[..]);
+        assert_eq!(fifo_avail.get(), 0);
+
+        // 2. Defensive fallback: RX_EMPTY == 0 while RX_COUNT == 0 drains 1 byte safely.
+        let mut single = [0u8; 3];
+        let mut idx = 0u8;
+        drain_rx_fifo_with(
+            &mut single,
+            10,
+            || 0x3E02, // RX_EMPTY=0, RX_COUNT=0
+            || {
+                idx += 1;
+                0xA0 + idx
+            },
+        )
+        .expect("fallback 1-byte drain");
+        assert_eq!(single, [0xA1, 0xA2, 0xA3]);
+
+        // 3. Timeout when RX_EMPTY remains stuck high.
+        let mut stuck = [0u8; 4];
+        let mut polls = 0u32;
+        let err = drain_rx_fifo_with(
+            &mut stuck,
+            16,
+            || {
+                polls += 1;
+                0x3E02 | STATUS_RX_EMPTY
+            },
+            || panic!("must not read RX_FIFO when RX_EMPTY is set"),
+        )
+        .unwrap_err();
+        assert_eq!(err, StorageError::Timeout);
+        assert_eq!(polls, 16);
+    }
+
+    #[test]
+    fn last_loaded_page_cache_skips_same_page_and_invalidates_on_error() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap();
+        let nand = NandFlash::new();
+        nand.invalidate_page_cache();
+        assert_eq!(nand.cached_page(), None);
+
+        let mut hw_loads: Vec<u32> = Vec::new();
+
+        // First access to page 128 -> miss, loads page 128.
+        ensure_page_loaded_with(128, |p| {
+            hw_loads.push(p);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(hw_loads, vec![128]);
+        assert_eq!(nand.cached_page(), Some(128));
+
+        // Consecutive reads of slices within page 128 -> cache hit, ZERO extra 0x13 loads!
+        for _ in 0..8 {
+            ensure_page_loaded_with(128, |p| {
+                hw_loads.push(p);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(hw_loads, vec![128]);
+
+        // Switch to page 129 -> miss, loads page 129.
+        ensure_page_loaded_with(129, |p| {
+            hw_loads.push(p);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(hw_loads, vec![128, 129]);
+        assert_eq!(nand.cached_page(), Some(129));
+
+        // Failed 0x13 load of page 130 -> must invalidate cache so page 129 is NOT treated as hot!
+        let err = ensure_page_loaded_with(130, |p| {
+            hw_loads.push(p);
+            Err(StorageError::Timeout)
+        })
+        .unwrap_err();
+        assert_eq!(err, StorageError::Timeout);
+        assert_eq!(nand.cached_page(), None);
+
+        // Next read of page 129 must reload from flash array.
+        ensure_page_loaded_with(129, |p| {
+            hw_loads.push(p);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(hw_loads, vec![128, 129, 130, 129]);
+        assert_eq!(nand.cached_page(), Some(129));
+
+        // Explicit invalidation (reset / program / erase path) forces reload.
+        nand.invalidate_page_cache();
+        assert_eq!(nand.cached_page(), None);
+        ensure_page_loaded_with(129, |p| {
+            hw_loads.push(p);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(hw_loads, vec![128, 129, 130, 129, 129]);
+
+        nand.invalidate_page_cache();
     }
 }

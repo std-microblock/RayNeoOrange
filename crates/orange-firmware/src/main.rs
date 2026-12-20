@@ -20,7 +20,7 @@ use orange_app_sdk::{AppId, AppRegistry};
 use orange_boot as _; // Links BES v5 header, vector table, SP805 watchdog, MPU, ITCM analog_boot, panic handler
 use orange_bt::{BleAppEvent, BtController, BtState, DiagProvider, rnlink};
 use orange_display::{
-    DisplayController, Eye, MARGIN_LEFT_BYTES, STRIDE, take_stereo_buffers,
+    DisplayController, Eye, MARGIN_LEFT_BYTES, STRIDE, VIEWPORT_HEIGHT, take_stereo_buffers,
 };
 use orange_font::TtfFont;
 use orange_gpu::{DitherMode, Gpu25DCanvas, GpuError, GpuFrameStats};
@@ -1123,14 +1123,17 @@ async fn sensors_task() {
 // ============================================================================
 // Task 5: OrangeShell, 5 OS Apps, GC265 Backend & Dirty-Driven Power-Saving Loop
 // ============================================================================
-fn apply_os_event(
+/// Apply an OS event to `OrangeShell` and apps without touching `DisplayController`.
+///
+/// Returns `Some(hw_pwm)` when [`OsEvent::AmbientBrightness`] requests a panel brightness
+/// register update so callers overlapping `scan_R` with next-frame preparation can apply it
+/// safely after LCDC scanout completes.
+fn apply_os_event_shell(
     ev: OsEvent,
     shell: &mut OrangeShell,
     apps: &mut OrangeAppSet,
-    display: &mut DisplayController,
     phone_clock_synced: &mut bool,
-    manual_brightness_override: &mut bool,
-) {
+) -> Option<u8> {
     match ev {
         OsEvent::CrownRotate(steps) => shell.handle_input(ShellInput::CrownRotate(steps), apps),
         OsEvent::CrownShortPress => shell.handle_input(ShellInput::CrownShortPress, apps),
@@ -1227,11 +1230,25 @@ fn apply_os_event(
             }
         }
         OsEvent::AmbientBrightness(hw_pwm) => {
-            // Apply directly to IV654DSF reg 0x3E without mutating `shell.system().brightness`
-            // so `DirtyTracker` never triggers GPU/framebuffer redraws on static scenes!
-            if !*manual_brightness_override && display.is_powered() {
-                display.set_brightness(hw_pwm);
-            }
+            return Some(hw_pwm);
+        }
+    }
+    None
+}
+
+fn apply_os_event(
+    ev: OsEvent,
+    shell: &mut OrangeShell,
+    apps: &mut OrangeAppSet,
+    display: &mut DisplayController,
+    phone_clock_synced: &mut bool,
+    manual_brightness_override: &mut bool,
+) {
+    if let Some(hw_pwm) = apply_os_event_shell(ev, shell, apps, phone_clock_synced) {
+        // Apply directly to IV654DSF reg 0x3E without mutating `shell.system().brightness`
+        // so `DirtyTracker` never triggers GPU/framebuffer redraws on static scenes!
+        if !*manual_brightness_override && display.is_powered() {
+            display.set_brightness(hw_pwm);
         }
     }
 }
@@ -1344,25 +1361,41 @@ fn record_eye_commands(
     had_overflow
 }
 
-/// Render both stereoscopic eyes via GC265 GPU and present them over LCDC QSPI.
+/// Completed Left-eye GPU + Gray4 pack state ready to enter Phase A (`scan_L || render_R`).
+struct PrebuiltLeftEye {
+    stats: GpuFrameStats,
+    overflow_l: bool,
+}
+
+/// Result of Phase A (`scan_L || render_R`), carrying the dirty row span for Phase B (`scan_R`).
+struct LeftPresentRightRender {
+    combined: GpuFrameStats,
+    scan_l_us: u32,
+    scan_y0: u16,
+    scan_rows: u16,
+    replayed: bool,
+}
+
+/// Pin the glyph atlas frame generation once for BOTH stereoscopic eyes, record the Left eye
+/// (`+1.0`), submit to GC265 (yielding immediately to Embassy while GPU hardware runs), and pack
+/// `L8 -> Gray4` into `fb_left`.
 #[allow(clippy::too_many_arguments)]
-async fn render_and_present_stereo_frame(
+async fn render_left_eye_into_gray4(
     gpu: &mut Gpu25DCanvas,
-    display: &mut DisplayController,
     fb_left: &mut orange_display::Gray4Canvas,
-    fb_right: &mut orange_display::Gray4Canvas,
     gfx: &mut GraphicsBuffers,
     font_ref: Option<&TtfFont>,
     font_data: Option<&FirmwareFontData>,
     shell: &mut OrangeShell,
     apps: &mut OrangeAppSet,
-) -> Result<(GpuFrameStats, u32, bool), GpuError> {
-    // 1. Record & execute Left eye (+1.0) into fb_left.
+) -> Result<PrebuiltLeftEye, GpuError> {
+    // Advance atlas frame generation ONCE before Left eye so both eyes share frame-pinned cells.
+    gfx.atlas.begin_frame();
     let overflow_l = record_eye_commands(gpu, gfx, font_ref, font_data, shell, apps, 1.0);
-    // Cooperative yield between CPU command recording and DMA/pack so 10 ms button debounce
-    // and 200 Hz IMU tasks never wait a full frame even during dense 3D/overlay builds.
-    embassy_futures::yield_now().await;
-    let left_stats = gpu
+    // Do NOT yield before ringing GC265 CMD_CTRL: `finish_eye_into_gray4_async` immediately
+    // yields to Embassy while GC265 hardware renders, overlapping 200 Hz IMU & sensor tasks
+    // with GPU execution instead of serializing them ahead of it.
+    let stats = gpu
         .finish_eye_into_gray4_async(
             0,
             fb_left.as_bytes_mut(),
@@ -1371,13 +1404,37 @@ async fn render_and_present_stereo_frame(
             DitherMode::Round,
         )
         .await?;
+    Ok(PrebuiltLeftEye { stats, overflow_l })
+}
 
-    // 2. Overlap Left eye QSPI scanout || Right eye (-1.0) GPU render (fast StereoTrack replay if valid).
-    let replayed = gpu.can_replay_right_eye() && !overflow_l;
+/// Phase A: Overlap Left-eye LCDC QSPI scanout with Right-eye (`-1.0`) GC265 render + Gray4 pack.
+///
+/// Uses zero-rebuild `StereoTrack` replay (`R1`) whenever valid; on `R0` fallback, Right-eye
+/// command recording runs INSIDE the `join` branch so Left-eye QSPI DMA starts immediately and
+/// overlaps Right-eye CPU recording + GPU + pack.
+#[allow(clippy::too_many_arguments)]
+async fn present_left_and_render_right(
+    gpu: &mut Gpu25DCanvas,
+    display: &mut DisplayController,
+    fb_left: &orange_display::Gray4Canvas,
+    fb_right: &mut orange_display::Gray4Canvas,
+    gfx: &mut GraphicsBuffers,
+    font_ref: Option<&TtfFont>,
+    font_data: Option<&FirmwareFontData>,
+    shell: &mut OrangeShell,
+    apps: &mut OrangeAppSet,
+    left: PrebuiltLeftEye,
+) -> Result<LeftPresentRightRender, GpuError> {
+    let replayed = gpu.can_replay_right_eye() && !left.overflow_l;
+    let (scan_y0, scan_rows) = if replayed {
+        gpu.last_dirty_row_span()
+    } else {
+        (0, VIEWPORT_HEIGHT as u16)
+    };
     let mut overflow_r = false;
     let (scan_l_res, right_res) = if replayed {
         join(
-            display.present_eye_async(Eye::Left, &*fb_left),
+            display.present_eye_rows_async(Eye::Left, fb_left, scan_y0, scan_rows),
             gpu.replay_right_eye_into_gray4_async(
                 fb_right.as_bytes_mut(),
                 STRIDE,
@@ -1387,49 +1444,124 @@ async fn render_and_present_stereo_frame(
         )
         .await
     } else {
-        overflow_r = record_eye_commands(gpu, gfx, font_ref, font_data, shell, apps, -1.0);
         join(
-            display.present_eye_async(Eye::Left, &*fb_left),
-            gpu.finish_eye_into_gray4_async(
-                1,
-                fb_right.as_bytes_mut(),
-                STRIDE,
-                MARGIN_LEFT_BYTES,
-                DitherMode::Round,
-            ),
+            display.present_eye_rows_async(Eye::Left, fb_left, scan_y0, scan_rows),
+            async {
+                overflow_r = record_eye_commands(gpu, gfx, font_ref, font_data, shell, apps, -1.0);
+                gpu.finish_eye_into_gray4_async(
+                    1,
+                    fb_right.as_bytes_mut(),
+                    STRIDE,
+                    MARGIN_LEFT_BYTES,
+                    DitherMode::Round,
+                )
+                .await
+            },
         )
         .await
     };
-    if overflow_l || overflow_r {
+
+    if left.overflow_l || overflow_r {
         log_println!(
             "[GPU][WARN] command buffer overflow (L={} R={} cmd={}B)",
-            overflow_l,
+            left.overflow_l,
             overflow_r,
-            left_stats.cmd_bytes
+            left.stats.cmd_bytes
         );
     }
-
     if let Err(e) = scan_l_res {
         log_println!("[DISP] left present error: {:?}", e);
     }
     let scan_l_us = display.last_scan_us();
     let right_stats = right_res?;
 
-    // 3. Present Right eye cleanly over QSPI.
-    if let Err(e) = display.present_eye_async(Eye::Right, &*fb_right).await {
-        log_println!("[DISP] right present error: {:?}", e);
-    }
-    let scan_total_us = scan_l_us.saturating_add(display.last_scan_us());
-
     let combined = GpuFrameStats {
-        draw_calls: left_stats.draw_calls.saturating_add(right_stats.draw_calls),
-        cmd_bytes: left_stats.cmd_bytes.saturating_add(right_stats.cmd_bytes),
-        build_us: left_stats.build_us.saturating_add(right_stats.build_us),
-        gpu_us: left_stats.gpu_us.saturating_add(right_stats.gpu_us),
-        pack_us: left_stats.pack_us.saturating_add(right_stats.pack_us),
+        draw_calls: left.stats.draw_calls.saturating_add(right_stats.draw_calls),
+        cmd_bytes: left.stats.cmd_bytes.saturating_add(right_stats.cmd_bytes),
+        build_us: left.stats.build_us.saturating_add(right_stats.build_us),
+        gpu_us: left.stats.gpu_us.saturating_add(right_stats.gpu_us),
+        pack_us: left.stats.pack_us.saturating_add(right_stats.pack_us),
     };
 
-    Ok((combined, scan_total_us, replayed))
+    Ok(LeftPresentRightRender {
+        combined,
+        scan_l_us,
+        scan_y0,
+        scan_rows,
+        replayed,
+    })
+}
+
+/// Phase B partner: run next frame's event drain, `shell.tick`, and Left-eye GPU render + pack
+/// into `fb_left` (free as soon as `scan_L` finishes) CONCURRENTLY with `scan_R` over QSPI.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_next_left_eye(
+    gpu: &mut Gpu25DCanvas,
+    fb_left: &mut orange_display::Gray4Canvas,
+    gfx: &mut GraphicsBuffers,
+    font_ref: Option<&TtfFont>,
+    font_data: Option<&FirmwareFontData>,
+    shell: &mut OrangeShell,
+    apps: &mut OrangeAppSet,
+    pending_event: &mut Option<OsEvent>,
+    last_tick_us: &mut u64,
+    phone_clock_synced: &mut bool,
+    force_render: bool,
+) -> Result<(Option<PrebuiltLeftEye>, Option<u8>), GpuError> {
+    let mut got_imu_motion = false;
+    let mut deferred_ambient: Option<u8> = None;
+
+    if let Some(ev) = pending_event.take() {
+        if matches!(ev, OsEvent::ImuMotion { .. }) {
+            got_imu_motion = true;
+        }
+        if let Some(pwm) = apply_os_event_shell(ev, shell, apps, phone_clock_synced) {
+            deferred_ambient = Some(pwm);
+        }
+    }
+    while let Ok(ev) = OS_EVENT_CH.try_receive() {
+        if matches!(ev, OsEvent::ImuMotion { .. }) {
+            got_imu_motion = true;
+        }
+        if let Some(pwm) = apply_os_event_shell(ev, shell, apps, phone_clock_synced) {
+            deferred_ambient = Some(pwm);
+        }
+    }
+
+    let now_us = orange_hal::time::now_us();
+    let raw_dt_s = (now_us.wrapping_sub(*last_tick_us) as f32) * 1e-6;
+    let dt_s = raw_dt_s.clamp(0.0, 0.30);
+    *last_tick_us = now_us;
+    if raw_dt_s > dt_s {
+        shell.advance_clock(raw_dt_s - dt_s);
+    }
+    shell.tick(dt_s, apps);
+
+    if !shell.should_power_display() {
+        return Ok((None, deferred_ambient));
+    }
+
+    if shell.system().debug_hud && !got_imu_motion {
+        let d = snapshot_diag();
+        let sys = shell.system_mut();
+        if d.imu_yaw_deg.is_finite() {
+            sys.imu_yaw_x10 = (d.imu_yaw_deg * 10.0).clamp(-3600.0, 3600.0) as i16;
+        }
+        if d.imu_pitch_deg.is_finite() {
+            sys.imu_pitch_x10 = (d.imu_pitch_deg * 10.0).clamp(-1800.0, 1800.0) as i16;
+        }
+    }
+
+    let need_render = shell.needs_render(apps) || force_render;
+    if !need_render {
+        return Ok((None, deferred_ambient));
+    }
+
+    let prebuilt = render_left_eye_into_gray4(
+        gpu, fb_left, gfx, font_ref, font_data, shell, apps,
+    )
+    .await?;
+    Ok((Some(prebuilt), deferred_ambient))
 }
 
 #[embassy_executor::task]
@@ -1499,6 +1631,9 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
 
     let fb = take_stereo_buffers().expect("stereo buffers already taken");
     let mut gfx = init_graphics_buffers().expect("graphics buffers already taken");
+    // Cap per-frame cold glyph rasterizations so brand-new CJK screens hydrate cleanly across
+    // 2-4 frames at ~60 FPS instead of stalling a single frame for >80 ms.
+    gfx.atlas.set_max_misses_per_frame(28);
 
     orange_boot::watchdog_feed();
     let mut gpu_opt = match Gpu25DCanvas::init() {
@@ -1573,6 +1708,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
     let mut first_idle_logged = false;
     let mut phone_clock_synced = false;
     let mut pending_event: Option<OsEvent> = None;
+    let mut prebuilt_left: Option<PrebuiltLeftEye> = None;
     let mut last_tick_us = orange_hal::time::now_us();
     let mut fps_win_start_us = last_tick_us;
     let mut fps_win_frames: u32 = 0;
@@ -1580,6 +1716,11 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
     loop {
         // 0. Fast Rust BLE OTA pause guard: give BLE 100% CPU & bus bandwidth during transfer.
         if FAST_OTA_ACTIVE.load(Ordering::Relaxed) {
+            if prebuilt_left.take().is_some()
+                && let Some(ref mut gpu) = gpu_opt
+            {
+                gpu.invalidate_tile_history();
+            }
             if let Some(ref mut gpu) = gpu_opt {
                 gpu.sleep();
             }
@@ -1589,46 +1730,52 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
             continue;
         }
 
-        // 1. Drain wakeup event + all queued OS events into OrangeShell & apps.
+        let mut prebuilt = prebuilt_left.take();
         let mut got_imu_motion = false;
-        if let Some(ev) = pending_event.take() {
-            if matches!(ev, OsEvent::ImuMotion { .. }) {
-                got_imu_motion = true;
-            }
-            apply_os_event(
-                ev,
-                shell,
-                apps,
-                &mut display,
-                &mut phone_clock_synced,
-                &mut manual_brightness_override,
-            );
-        }
-        while let Ok(ev) = OS_EVENT_CH.try_receive() {
-            if matches!(ev, OsEvent::ImuMotion { .. }) {
-                got_imu_motion = true;
-            }
-            apply_os_event(
-                ev,
-                shell,
-                apps,
-                &mut display,
-                &mut phone_clock_synced,
-                &mut manual_brightness_override,
-            );
-        }
+        let mut tick_now_us = last_tick_us;
 
-        // 2. Advance shell timers, springs, transitions, and active app.
-        //    Keep wall-clock accurate across arbitrarily long static idle sleeps (>0.30s) while
-        //    keeping spring/animation physics clamped to <=0.30s per step.
-        let now_us = orange_hal::time::now_us();
-        let raw_dt_s = (now_us.wrapping_sub(last_tick_us) as f32) * 1e-6;
-        let dt_s = raw_dt_s.clamp(0.0, 0.30);
-        last_tick_us = now_us;
-        if raw_dt_s > dt_s {
-            shell.advance_clock(raw_dt_s - dt_s);
+        if prebuilt.is_none() {
+            // 1. Drain wakeup event + all queued OS events into OrangeShell & apps.
+            if let Some(ev) = pending_event.take() {
+                if matches!(ev, OsEvent::ImuMotion { .. }) {
+                    got_imu_motion = true;
+                }
+                apply_os_event(
+                    ev,
+                    shell,
+                    apps,
+                    &mut display,
+                    &mut phone_clock_synced,
+                    &mut manual_brightness_override,
+                );
+            }
+            while let Ok(ev) = OS_EVENT_CH.try_receive() {
+                if matches!(ev, OsEvent::ImuMotion { .. }) {
+                    got_imu_motion = true;
+                }
+                apply_os_event(
+                    ev,
+                    shell,
+                    apps,
+                    &mut display,
+                    &mut phone_clock_synced,
+                    &mut manual_brightness_override,
+                );
+            }
+
+            // 2. Advance shell timers, springs, transitions, and active app.
+            //    Keep wall-clock accurate across arbitrarily long static idle sleeps (>0.30s) while
+            //    keeping spring/animation physics clamped to <=0.30s per step.
+            let now_us = orange_hal::time::now_us();
+            let raw_dt_s = (now_us.wrapping_sub(last_tick_us) as f32) * 1e-6;
+            let dt_s = raw_dt_s.clamp(0.0, 0.30);
+            last_tick_us = now_us;
+            tick_now_us = now_us;
+            if raw_dt_s > dt_s {
+                shell.advance_clock(raw_dt_s - dt_s);
+            }
+            shell.tick(dt_s, apps);
         }
-        shell.tick(dt_s, apps);
 
         // 3. Dispatch outbound hardware settings, BLE pushes, and stock rollback requests.
         dispatch_shell_outbound(shell, &mut display, &mut manual_brightness_override).await;
@@ -1659,6 +1806,11 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
         //    Call `power_off()` BEFORE `end_streaming()` so LCDC IRQs are cleared while bus clocks
         //    are still ungated on real BEST1700 silicon.
         if !should_power {
+            if prebuilt.take().is_some()
+                && let Some(ref mut gpu) = gpu_opt
+            {
+                gpu.invalidate_tile_history();
+            }
             if let Some(ref mut gpu) = gpu_opt {
                 gpu.sleep();
             }
@@ -1668,7 +1820,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
             }
             display.end_streaming();
             fps_win_frames = 0;
-            fps_win_start_us = now_us;
+            fps_win_start_us = orange_hal::time::now_us();
             shell.system_mut().fps_x10 = 0;
             update_diag(|s| {
                 s.fps_x10 = 0;
@@ -1689,6 +1841,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
 
         // 6. Display Power-On Recovery when waking from Off -> Glance/Active.
         if !display.is_powered() {
+            prebuilt = None;
             orange_boot::watchdog_feed();
             match display.power_on() {
                 Ok(()) => {
@@ -1708,6 +1861,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                         shell.advance_clock(power_on_s);
                     }
                     last_tick_us = post_wake_us;
+                    tick_now_us = post_wake_us;
                     log_println!(
                         "[DISP] wake -> panel power_on (br={} dist={})",
                         shell.system().brightness,
@@ -1722,96 +1876,190 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
             }
         }
 
-        // Keep live IMU angles fresh in the optional top-left Debug HUD even in apps that do
-        // not request continuous `ImuMotion` delivery (e.g. Music or Glance).
-        if shell.system().debug_hud && !got_imu_motion {
-            let d = snapshot_diag();
-            let sys = shell.system_mut();
-            if d.imu_yaw_deg.is_finite() {
-                sys.imu_yaw_x10 = (d.imu_yaw_deg * 10.0).clamp(-3600.0, 3600.0) as i16;
+        if prebuilt.is_none() {
+            // Keep live IMU angles fresh in the optional top-left Debug HUD even in apps that do
+            // not request continuous `ImuMotion` delivery (e.g. Music or Glance).
+            if shell.system().debug_hud && !got_imu_motion {
+                let d = snapshot_diag();
+                let sys = shell.system_mut();
+                if d.imu_yaw_deg.is_finite() {
+                    sys.imu_yaw_x10 = (d.imu_yaw_deg * 10.0).clamp(-3600.0, 3600.0) as i16;
+                }
+                if d.imu_pitch_deg.is_finite() {
+                    sys.imu_pitch_x10 = (d.imu_pitch_deg * 10.0).clamp(-1800.0, 1800.0) as i16;
+                }
             }
-            if d.imu_pitch_deg.is_finite() {
-                sys.imu_pitch_x10 = (d.imu_pitch_deg * 10.0).clamp(-1800.0, 1800.0) as i16;
+
+            // 7. True Dirty-Driven Zero-Redraw Gate: sleep GPU & QSPI clocks whenever scene is
+            //    static and all cold glyphs have finished hydrating!
+            let need_render = shell.needs_render(apps) || gfx.atlas.has_deferred_misses();
+            if !need_render {
+                if let Some(ref mut gpu) = gpu_opt {
+                    gpu.sleep();
+                }
+                display.end_streaming();
+                if first_frame_logged && !first_idle_logged {
+                    first_idle_logged = true;
+                    log_println!("[DISP] static scene -> GPU & QSPI clock-gated (zero redraw)");
+                }
+                if tick_now_us.wrapping_sub(fps_win_start_us) >= 500_000 {
+                    fps_win_frames = 0;
+                    fps_win_start_us = tick_now_us;
+                    shell.system_mut().fps_x10 = 0;
+                    update_diag(|s| s.fps_x10 = 0);
+                }
+                let sleep_ms = shell.recommended_sleep_ms().max(16) as u64;
+                if let Either::First(ev) = select(
+                    OS_EVENT_CH.receive(),
+                    Timer::after(Duration::from_millis(sleep_ms)),
+                )
+                .await
+                {
+                    pending_event = Some(ev);
+                }
+                continue;
             }
         }
 
-        // 7. True Dirty-Driven Zero-Redraw Gate: sleep GPU & QSPI clocks whenever scene is static!
-        if !shell.needs_render(apps) {
-            if let Some(ref mut gpu) = gpu_opt {
-                gpu.sleep();
-            }
-            display.end_streaming();
-            if first_frame_logged && !first_idle_logged {
-                first_idle_logged = true;
-                log_println!("[DISP] static scene -> GPU & QSPI clock-gated (zero redraw)");
-            }
-            if now_us.wrapping_sub(fps_win_start_us) >= 500_000 {
-                fps_win_frames = 0;
-                fps_win_start_us = now_us;
-                shell.system_mut().fps_x10 = 0;
-                update_diag(|s| s.fps_x10 = 0);
-            }
-            let sleep_ms = shell.recommended_sleep_ms().max(16) as u64;
-            if let Either::First(ev) =
-                select(OS_EVENT_CH.receive(), Timer::after(Duration::from_millis(sleep_ms))).await
-            {
-                pending_event = Some(ev);
-            }
-            continue;
-        }
-
-        // 8. Active Stereoscopic Render via Gc265Backend + GC265 GPU + LCDC QSPI!
+        // 8. Active 3-Way Pipelined Stereoscopic Render:
+        //    Phase A: `scan_L(N)` || `replay_R(N)` (or `build_R+gpu_R+pack_R` on R0)
+        //    Phase B: `scan_R(N)` || `prepare_L(N+1)` (overlaps next frame's tick/build/gpu/pack!)
         let frame_start_us = orange_hal::time::now_us();
         if let Some(ref mut gpu) = gpu_opt {
             display.begin_streaming();
-            match render_and_present_stereo_frame(
-                gpu,
-                &mut display,
-                fb_left,
-                fb_right,
-                &mut gfx,
-                font_ref,
-                font_data_ref,
-                shell,
-                apps,
-            )
-            .await
-            {
-                Ok((stats, scan_us, replayed)) => {
+            let left_res = match prebuilt {
+                Some(p) => Ok(p),
+                None => {
+                    render_left_eye_into_gray4(
+                        gpu,
+                        fb_left,
+                        &mut gfx,
+                        font_ref,
+                        font_data_ref,
+                        shell,
+                        apps,
+                    )
+                    .await
+                }
+            };
+            let phase_a_res = match left_res {
+                Ok(left) => {
+                    present_left_and_render_right(
+                        gpu,
+                        &mut display,
+                        &*fb_left,
+                        fb_right,
+                        &mut gfx,
+                        font_ref,
+                        font_data_ref,
+                        shell,
+                        apps,
+                        left,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+
+            match phase_a_res {
+                Ok(pr) => {
                     gpu_consec_errors = 0;
                     shell.finish_frame(apps);
+                    let had_deferred_misses = gfx.atlas.has_deferred_misses();
 
+                    // Populate Debug HUD telemetry before Phase B builds Frame N+1 so the HUD
+                    // reflects Frame N's latest timings immediately.
                     {
                         let sys = shell.system_mut();
-                        sys.perf_build_us = stats.build_us;
-                        sys.perf_gpu_us = stats.gpu_us;
-                        sys.perf_pack_us = stats.pack_us;
-                        sys.perf_scan_us = scan_us;
-                        sys.perf_draws = stats.draw_calls;
-                        sys.perf_replayed = replayed;
+                        sys.perf_build_us = pr.combined.build_us;
+                        sys.perf_gpu_us = pr.combined.gpu_us;
+                        sys.perf_pack_us = pr.combined.pack_us;
+                        sys.perf_scan_us = pr.scan_l_us.saturating_mul(2);
+                        sys.perf_draws = pr.combined.draw_calls;
+                        sys.perf_replayed = pr.replayed;
                         sys.perf_atlas_hits = gfx.atlas.cache_hits();
                         sys.perf_atlas_misses = gfx.atlas.cache_misses();
                         sys.perf_atlas_evicts = gfx.atlas.evictions();
                     }
 
+                    let pipeline_next = !FAST_OTA_ACTIVE.load(Ordering::Relaxed)
+                        && shell.should_power_display()
+                        && (had_deferred_misses
+                            || shell.has_active_animations()
+                            || pending_event.is_some()
+                            || !OS_EVENT_CH.is_empty()
+                            || (shell.power_state() == PowerState::Active
+                                && !shell.quick_panel().is_open()
+                                && apps.capabilities(shell.active_app()).continuous_render));
+
+                    let mut next_gpu_err: Option<GpuError> = None;
+                    if pipeline_next {
+                        let (scan_r_res, next_left_res) = join(
+                            display.present_eye_rows_async(
+                                Eye::Right,
+                                &*fb_right,
+                                pr.scan_y0,
+                                pr.scan_rows,
+                            ),
+                            prepare_next_left_eye(
+                                gpu,
+                                fb_left,
+                                &mut gfx,
+                                font_ref,
+                                font_data_ref,
+                                shell,
+                                apps,
+                                &mut pending_event,
+                                &mut last_tick_us,
+                                &mut phone_clock_synced,
+                                had_deferred_misses,
+                            ),
+                        )
+                        .await;
+                        if let Err(e) = scan_r_res {
+                            log_println!("[DISP] right present error: {:?}", e);
+                        }
+                        match next_left_res {
+                            Ok((next_prebuilt, deferred_ambient)) => {
+                                prebuilt_left = next_prebuilt;
+                                if let Some(hw_pwm) = deferred_ambient
+                                    && !manual_brightness_override
+                                    && display.is_powered()
+                                {
+                                    display.set_brightness(hw_pwm);
+                                }
+                            }
+                            Err(e) => {
+                                next_gpu_err = Some(e);
+                            }
+                        }
+                    } else if let Err(e) = display
+                        .present_eye_rows_async(Eye::Right, &*fb_right, pr.scan_y0, pr.scan_rows)
+                        .await
+                    {
+                        log_println!("[DISP] right present error: {:?}", e);
+                    }
+
+                    let scan_total_us = pr.scan_l_us.saturating_add(display.last_scan_us());
+                    shell.system_mut().perf_scan_us = scan_total_us;
                     update_diag(|s| {
-                        s.gpu_last_build_us = stats.build_us;
-                        s.gpu_last_us = stats.gpu_us;
-                        s.gpu_last_pack_us = stats.pack_us;
-                        s.disp_last_scan_us = scan_us;
-                        s.gpu_last_draws = stats.draw_calls;
+                        s.gpu_last_build_us = pr.combined.build_us;
+                        s.gpu_last_us = pr.combined.gpu_us;
+                        s.gpu_last_pack_us = pr.combined.pack_us;
+                        s.disp_last_scan_us = scan_total_us;
+                        s.gpu_last_draws = pr.combined.draw_calls;
                     });
 
                     if !first_frame_logged {
                         first_frame_logged = true;
                         log_println!(
                             "[DISP] first stereo frame rendered via Gc265Backend (draws={} build={}us gpu={}us pack={}us scan={}us replay={})",
-                            stats.draw_calls,
-                            stats.build_us,
-                            stats.gpu_us,
-                            stats.pack_us,
-                            scan_us,
-                            replayed
+                            pr.combined.draw_calls,
+                            pr.combined.build_us,
+                            pr.combined.gpu_us,
+                            pr.combined.pack_us,
+                            scan_total_us,
+                            pr.replayed
                         );
                     }
 
@@ -1842,24 +2090,52 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                         fps_win_frames = 0;
                     }
 
-                    // Pace active animations & continuous apps (~60 Hz) while staying
-                    // instantaneously interruptible by incoming OS events.
-                    let target_ms = shell.recommended_sleep_ms() as u64;
-                    let frame_ms = end_us.wrapping_sub(frame_start_us) / 1_000;
-                    if target_ms > frame_ms && target_ms <= 50 {
-                        if let Either::First(ev) = select(
-                            OS_EVENT_CH.receive(),
-                            Timer::after(Duration::from_millis(target_ms - frame_ms)),
-                        )
-                        .await
-                        {
-                            pending_event = Some(ev);
+                    if let Some(e) = next_gpu_err {
+                        prebuilt_left = None;
+                        gpu_consec_errors = gpu_consec_errors.saturating_add(1);
+                        log_println!("[GPU] pipelined left-eye error ({:?}) -> recovering", e);
+                        gpu.invalidate_tile_history();
+                        gpu.sleep();
+                        display.end_streaming();
+                        if gpu_consec_errors >= 3 {
+                            log_println!("[GPU] disabling HW GPU after 3 consecutive errors");
+                            gpu_opt = None;
+                            update_diag(|s| {
+                                s.gpu_hw = false;
+                                s.gpu_last_us = 0;
+                                s.gpu_last_pack_us = 0;
+                                s.gpu_last_draws = 0;
+                            });
                         }
-                    } else {
+                        continue;
+                    }
+
+                    // Pace active animations & continuous apps (~60 Hz, microsecond precision)
+                    // while staying instantaneously interruptible by incoming OS events.
+                    // Skip pacing sleep while cold glyphs are hydrating so new CJK screens finish
+                    // filling in 2-4 frames without artificial delay.
+                    let still_hydrating = had_deferred_misses || gfx.atlas.has_deferred_misses();
+                    if still_hydrating {
                         yield_now().await;
+                    } else {
+                        let target_us = (shell.recommended_sleep_ms() as u64) * 1_000;
+                        let frame_us = end_us.wrapping_sub(frame_start_us);
+                        if target_us > frame_us && target_us <= 50_000 {
+                            if let Either::First(ev) = select(
+                                OS_EVENT_CH.receive(),
+                                Timer::after(Duration::from_micros(target_us - frame_us)),
+                            )
+                            .await
+                            {
+                                pending_event = Some(ev);
+                            }
+                        } else {
+                            yield_now().await;
+                        }
                     }
                 }
                 Err(e) => {
+                    prebuilt_left = None;
                     gpu_consec_errors = gpu_consec_errors.saturating_add(1);
                     log_println!("[GPU] stereo frame error ({:?}) -> recovering", e);
                     gpu.invalidate_tile_history();

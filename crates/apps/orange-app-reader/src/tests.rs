@@ -1,3 +1,5 @@
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::string::String as StdString;
 use std::vec::Vec as StdVec;
 
@@ -110,6 +112,7 @@ enum MockCmd {
 #[derive(Default)]
 struct MockBackend {
     cmds: StdVec<MockCmd>,
+    measure_calls: Cell<usize>,
 }
 
 impl MockBackend {
@@ -308,6 +311,7 @@ impl RenderBackend for MockBackend {
     }
 
     fn measure_text(&self, text: &str, size_px: u8) -> (f32, f32) {
+        self.measure_calls.set(self.measure_calls.get() + 1);
         let mut w = 0.0f32;
         for ch in text.chars() {
             w += crate::wrap::estimated_char_width(ch, size_px);
@@ -1526,4 +1530,125 @@ fn sample_mode_renders_honest_sample_cue_and_hides_it_for_real_books() {
         !b_real.text_cmds().any(|(t, ..)| t == SAMPLE_CUE_TEXT),
         "real Companion book must not display the offline sample cue"
     );
+}
+
+#[test]
+fn render_tight_culling_cached_layout_small_font_presets_and_unique_glyph_budget() {
+    let mut app = ReaderApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut hits: HitTable<32> = HitTable::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    // All Reader typography presets must stay within GlyphAtlas small bucket (<= 22 px).
+    assert!(FONT_SIZE_SMALL_PX <= 22);
+    assert!(BODY_FONT_PX <= 22);
+    assert!(FONT_SIZE_LARGE_PX <= 22);
+    assert!(crate::HEADER_FONT_PX <= 22);
+    assert!(crate::HUD_FONT_PX <= 22);
+
+    app.on_enter(&sys);
+
+    // Frame 1: initial layout_dirty == true triggers exact backend rewrap once.
+    let mut b0 = MockBackend::new();
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut p = StereoPainter::new(&mut b0);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    let first_frame_measures = b0.measure_calls.get();
+    assert!(
+        first_frame_measures > 50,
+        "expected initial layout_dirty rewrap to measure passage chars, got {first_frame_measures}"
+    );
+
+    // Subsequent scrolling frames across all 3 font presets (16, 18, 14 px):
+    // - NEVER re-run rewrap_with_backend (measure_calls <= 4 per frame!)
+    // - NEVER vary font size dynamically during scroll
+    // - ONLY emit body lines intersecting clip [26.0, 208.0]
+    // - Keep unique visible small glyphs well inside the 315-slot small atlas!
+    for &expected_sz in &[BODY_FONT_PX, FONT_SIZE_LARGE_PX, FONT_SIZE_SMALL_PX] {
+        if app.font_size_px() != expected_sz {
+            app.cycle_font_size();
+            assert_eq!(app.font_size_px(), expected_sz);
+            // Warm the single dirty rewrap frame for the newly selected font size.
+            let mut warm = MockBackend::new();
+            anim.begin_frame(1.0 / 60.0);
+            let mut p = StereoPainter::new(&mut warm);
+            app.render(&mut p, &sys, &mut anim, &mut hits);
+            anim.end_frame();
+        }
+
+        let mut max_unique_body_chars = 0usize;
+        let mut max_unique_total_small_glyphs = 0usize;
+        let clip_top = 26.0f32;
+        let clip_bot = BOTTOM_PROGRESS_Y - 6.0;
+        let half_h = f32::from(expected_sz) * 0.6;
+
+        // Sweep across the entire passage via smooth crown scroll steps.
+        for step in 0..18 {
+            if step > 0 {
+                app.on_input(AppInput::CrownRotate(2), &sys, &mut anim, &mut cmds);
+                for _ in 0..20 {
+                    app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+                }
+            }
+
+            let mut b = MockBackend::new();
+            {
+                anim.begin_frame(1.0 / 60.0);
+                let mut p = StereoPainter::new(&mut b);
+                app.render(&mut p, &sys, &mut anim, &mut hits);
+                anim.end_frame();
+            }
+
+            assert!(
+                b.measure_calls.get() <= 4,
+                "steady/scrolling frame @ {expected_sz}px re-measured too much ({} calls); rewrap must not run!",
+                b.measure_calls.get()
+            );
+
+            let mut body_chars: BTreeSet<char> = BTreeSet::new();
+            let mut all_small_keys: BTreeSet<(char, u8)> = BTreeSet::new();
+            let mut drawn_body_lines = 0usize;
+
+            for (text, x, y, sz, l, _, _) in b.text_cmds() {
+                assert!(sz <= 22, "Reader text size {sz}px exceeded small atlas bucket");
+                for ch in text.chars() {
+                    if !matches!(ch, ' ' | '\u{00A0}' | '\u{3000}') {
+                        all_small_keys.insert((ch, sz));
+                    }
+                }
+                if (x - CONTENT_X).abs() < 0.5 && l == luma::TEXT {
+                    assert_eq!(sz, expected_sz, "body font size must stay constant during scroll");
+                    assert!(
+                        y + half_h >= clip_top - 0.1 && y - half_h <= clip_bot + 0.1,
+                        "off-screen body line drawn at y={y} outside clip [{clip_top}, {clip_bot}]"
+                    );
+                    drawn_body_lines += 1;
+                    for ch in text.chars() {
+                        if !matches!(ch, ' ' | '\u{00A0}' | '\u{3000}') {
+                            body_chars.insert(ch);
+                        }
+                    }
+                }
+            }
+
+            assert!(drawn_body_lines >= 6 && drawn_body_lines <= 10);
+            max_unique_body_chars = max_unique_body_chars.max(body_chars.len());
+            max_unique_total_small_glyphs = max_unique_total_small_glyphs.max(all_small_keys.len());
+        }
+
+        if expected_sz == BODY_FONT_PX {
+            assert!(
+                max_unique_body_chars <= 180,
+                "16px visible body unique chars ({max_unique_body_chars}) exceeded 180"
+            );
+        }
+        assert!(
+            max_unique_total_small_glyphs <= 250,
+            "{expected_sz}px total unique small glyphs ({max_unique_total_small_glyphs}) must stay comfortably inside 315-slot atlas"
+        );
+    }
 }

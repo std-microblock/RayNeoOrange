@@ -1256,16 +1256,17 @@ impl<
 /// `24×24` (`12, 16, 20`) and `48×48` (`28, 48`) cell tiers.
 const CANONICAL_RASTER_BUCKETS: [u8; 5] = [12, 16, 20, 28, 48];
 
-/// Select `(raster_px, blit_scale)` so smooth scale animations reuse cached glyphs without
-/// thrashing `GlyphAtlas`, while keeping resting `1.0×` text pixel-exact and preventing
-/// blurry `> 1.5×` upscaling on extreme zooms.
+/// Select `(raster_px, blit_scale)` so smooth scale animations (including `SpatialZoom`
+/// `0.15 -> 1.0` and `SleepCollapse` `1.0 -> 0.05`) reuse cached glyphs without thrashing
+/// `GlyphAtlas` or triggering cold NAND reads, while keeping resting `1.0×` text pixel-exact
+/// and preventing blurry `> 1.6×` upscaling on extreme zooms.
 #[inline]
 pub(crate) fn select_raster_bucket(base_size_px: u8, scale: f32) -> (u8, f32) {
     let base = base_size_px.max(1);
     if fabsf(scale - 1.0) <= 0.005 && base <= 48 {
         return (base, 1.0);
     }
-    if (0.55..=1.50).contains(&scale) && base <= 48 {
+    if (0.05..=1.60).contains(&scale) && base <= 48 {
         return (base, scale);
     }
     let eff_px = (base as f32) * scale;

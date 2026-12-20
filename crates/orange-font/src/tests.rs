@@ -1227,3 +1227,167 @@ fn atlas_advance_cache_zero_io_after_warmup_across_sizes() {
     let _ = atlas.measure_line_font(0, Some(&sh), Some(&flash), "复", 16);
     assert!(flash.calls() > calls_after_warmup);
 }
+
+#[test]
+fn atlas_frame_pinning_prevents_intra_frame_eviction_and_corruption() {
+    let sh_bytes = load_font_bytes(r"fonts\SourceHanSansCN_Regular.ttf");
+    let sh = TtfFont::parse(sh_bytes.as_slice()).unwrap();
+
+    // Tiny atlas with exactly 3 small 24x24 cells and 0 large cells.
+    let mut atlas = Box::new(GlyphAtlas::<96, 48, 8>::new());
+    assert_eq!(atlas.small_capacity(), 3);
+    assert_eq!(atlas.large_capacity(), 0);
+
+    // Frame 1: populate all 3 cells, then attempt 3 more distinct glyphs in the SAME frame.
+    atlas.begin_frame();
+    assert!(!atlas.has_deferred_misses());
+
+    let mut first_three = Vec::new();
+    for ch in ['复', '中', '路'] {
+        let e = atlas.get_or_rasterize(Some(&sh), Some(sh_bytes.as_slice()), ch, 16);
+        assert!(e.w > 0 && e.h > 0 && e.advance_x > 0.0, "expected '{ch}' rasterized");
+        first_three.push((ch, e));
+    }
+    assert!(!atlas.has_deferred_misses());
+    assert_eq!(atlas.evictions(), 0);
+
+    let pixels_before_overflow = atlas.pixels().to_vec();
+    let gen_before_overflow = atlas.dirty_generation();
+
+    // Glyphs 4..6 in the SAME frame must NEVER evict or mutate the 3 pinned cells!
+    for ch in ['三', '体', '星'] {
+        let (expected_adv, _) = measure_line(Some(&sh), Some(sh_bytes.as_slice()), &ch.to_string(), 16);
+        let e = atlas.get_or_rasterize(Some(&sh), Some(sh_bytes.as_slice()), ch, 16);
+        assert_eq!(e.w, 0, "pinned frame must defer '{ch}' instead of evicting");
+        assert_eq!(e.h, 0);
+        assert!(
+            (e.advance_x - expected_adv).abs() < 1e-4,
+            "deferred '{ch}' must preserve exact advance ({} vs {expected_adv})",
+            e.advance_x
+        );
+    }
+    assert!(atlas.has_deferred_misses());
+    assert_eq!(atlas.evictions(), 0);
+    assert_eq!(atlas.dirty_generation(), gen_before_overflow);
+    assert_eq!(
+        atlas.pixels(),
+        pixels_before_overflow.as_slice(),
+        "atlas pixels must remain bit-for-bit untouched for pinned cells"
+    );
+
+    // Cache hits on already-pinned cells still return identical entries.
+    for &(ch, prev) in &first_three {
+        let hit = atlas.get_or_rasterize(Some(&sh), Some(sh_bytes.as_slice()), ch, 16);
+        assert_eq!(hit, prev);
+    }
+
+    // Frame 2: touch '复' so only '复' is pinned in Frame 2; '中' and '路' may now be evicted!
+    atlas.begin_frame();
+    assert!(!atlas.has_deferred_misses());
+    let e_fu = atlas.get_or_rasterize(Some(&sh), Some(sh_bytes.as_slice()), '复', 16);
+    assert_eq!(e_fu, first_three[0].1);
+
+    let fu_cell_snapshot: Vec<u8> = (0..e_fu.h as usize)
+        .flat_map(|row| {
+            let off = (e_fu.atlas_y as usize + row) * atlas.stride() + e_fu.atlas_x as usize;
+            atlas.pixels()[off..off + e_fu.w as usize].iter().copied()
+        })
+        .collect();
+
+    for ch in ['三', '体'] {
+        let e = atlas.get_or_rasterize(Some(&sh), Some(sh_bytes.as_slice()), ch, 16);
+        assert!(e.w > 0 && e.h > 0, "frame 2 should evict unpinned cells for '{ch}'");
+    }
+    assert_eq!(atlas.evictions(), 2);
+    assert!(!atlas.has_deferred_misses());
+
+    // Now all 3 cells ('复', '三', '体') are pinned in Frame 2 -> '星' defers cleanly!
+    let e_xing = atlas.get_or_rasterize(Some(&sh), Some(sh_bytes.as_slice()), '星', 16);
+    assert_eq!(e_xing.w, 0);
+    assert!(e_xing.advance_x > 0.0);
+    assert!(atlas.has_deferred_misses());
+
+    // Verify '复' remained bit-for-bit intact throughout Frame 2!
+    let fu_cell_after: Vec<u8> = (0..e_fu.h as usize)
+        .flat_map(|row| {
+            let off = (e_fu.atlas_y as usize + row) * atlas.stride() + e_fu.atlas_x as usize;
+            atlas.pixels()[off..off + e_fu.w as usize].iter().copied()
+        })
+        .collect();
+    assert_eq!(fu_cell_after, fu_cell_snapshot);
+}
+
+#[test]
+fn atlas_per_frame_cold_miss_budget_spreads_rasterization_smoothly() {
+    let sh_bytes = load_font_bytes(r"fonts\SourceHanSansCN_Regular.ttf");
+    let flash = PagedFlashSource::new(sh_bytes.as_slice(), 2048);
+    let sh = TtfFont::parse(&flash).unwrap();
+
+    // Also verify 512x512 spacious DTCM layout yields 315 small + 30 large cells.
+    let mut atlas = Box::new(GlyphAtlas::<512, 512, 512>::new());
+    assert_eq!(atlas.small_capacity(), 315);
+    assert_eq!(atlas.large_capacity(), 30);
+
+    // Pre-warm adv_cache so we can prove deferred cold misses do ZERO glyf I/O!
+    let phrase = "复中路三体";
+    let _ = atlas.measure_line_font(0, Some(&sh), Some(&flash), phrase, 16);
+
+    atlas.set_max_misses_per_frame(2);
+
+    // Frame 1: first 2 rasterize, next 3 defer with exact advance_x and zero glyf I/O.
+    atlas.begin_frame();
+    let mut f1_rasterized = 0usize;
+    let mut f1_deferred = 0usize;
+    let mut calls_after_budget = 0usize;
+    for (i, ch) in phrase.chars().enumerate() {
+        let (expected_adv, _) = measure_line(Some(&sh), Some(sh_bytes.as_slice()), &ch.to_string(), 16);
+        let e = atlas.get_or_rasterize(Some(&sh), Some(&flash), ch, 16);
+        assert!((e.advance_x - expected_adv).abs() < 1e-4);
+        if i < 2 {
+            assert!(e.w > 0 && e.h > 0, "char #{i} '{ch}' should rasterize within budget");
+            f1_rasterized += 1;
+            if i == 1 {
+                calls_after_budget = flash.calls();
+            }
+        } else {
+            assert_eq!(e.w, 0, "char #{i} '{ch}' should defer past budget");
+            assert_eq!(e.h, 0);
+            f1_deferred += 1;
+        }
+    }
+    assert_eq!(f1_rasterized, 2);
+    assert_eq!(f1_deferred, 3);
+    assert!(atlas.has_deferred_misses());
+    assert_eq!(
+        flash.calls(),
+        calls_after_budget,
+        "budget-deferred glyphs must not read glyf from FontData"
+    );
+
+    // Frame 2: first 2 hit cache, next 2 ('路', '三') rasterize, last 1 ('体') defers!
+    atlas.begin_frame();
+    assert!(!atlas.has_deferred_misses());
+    for (i, ch) in phrase.chars().enumerate() {
+        let e = atlas.get_or_rasterize(Some(&sh), Some(&flash), ch, 16);
+        if i < 4 {
+            assert!(e.w > 0 && e.h > 0, "frame 2 char #{i} '{ch}' should be ready");
+        } else {
+            assert_eq!(e.w, 0, "frame 2 char #{i} '{ch}' should still defer");
+        }
+    }
+    assert!(atlas.has_deferred_misses());
+
+    // Frame 3: first 4 hit cache, last 1 ('体') rasterizes, whitespace does NOT set deferred!
+    atlas.begin_frame();
+    for ch in phrase.chars() {
+        let e = atlas.get_or_rasterize(Some(&sh), Some(&flash), ch, 16);
+        assert!(e.w > 0 && e.h > 0, "frame 3 '{ch}' should be fully resident");
+    }
+    let sp = atlas.get_or_rasterize(Some(&sh), Some(&flash), ' ', 16);
+    assert_eq!(sp.w, 0);
+    assert!(sp.advance_x > 0.0);
+    assert!(
+        !atlas.has_deferred_misses(),
+        "once all glyphs fit within budget, has_deferred_misses() must be false"
+    );
+}

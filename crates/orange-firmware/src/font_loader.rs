@@ -1,9 +1,9 @@
 //! Static DTCM GPU glyph/mask buffers and boot-time offline CJK TrueType font loader.
 //!
 //! # Static DTCM Buffers (64-byte DMA aligned, `.bss` zero-initialized)
-//! - [`GLYPH_ATLAS`]: `GlyphAtlas<512, 256, 256>` (~146 KiB `A8` LRU glyph atlas)
+//! - [`GLYPH_ATLAS`]: `GlyphAtlas<512, 512, 512>` (~285 KiB `A8` LRU glyph atlas: `315` small + `30` large cells)
 //! - [`MASK_TEXTURES`][]: [`GpuMaskTextures`] (~4.2 KiB pre-baked `L8` radial dimming & edge-fade ramps)
-//! - [`NAND_STREAM_CACHE`]: 8-slot × 2 KiB LRU page cache (`16 KiB` `.bss`, zero stack usage)
+//! - [`NAND_STREAM_CACHE`]: 64-slot × 2 KiB LRU page cache (`128 KiB` `.bss`, zero stack usage)
 //!
 //! # Safe Offline Font Mount Order
 //! 1. Verify SPI NAND is online (`nand_ok`, JEDEC `[C8, 81, C8]`), load Block 0 [`NandBbt`],
@@ -19,7 +19,7 @@
 //!      (single-pass zero-rewalk NAND page reads, feeding the SP805 watchdog and yielding
 //!      cooperatively every 64 KiB so BLE stays responsive) and parse as `&'static [u8]`.
 //!    - Otherwise stream directly through [`NandFontSource`] (backed by `LfsVolume`'s CTZ block
-//!      cache + 8-slot 2 KiB LRU page cache).
+//!      cache + 64-slot 2 KiB LRU page cache).
 //! 4. If `nand_font` is absent or unformatted (e.g. headless Renode without `--fonts`), stay
 //!    gracefully on `None` (`GlyphAtlas` crisp ASCII fallback) without ever panicking.
 
@@ -61,9 +61,9 @@ const PSRAM_YIELD_INTERVAL_BYTES: usize = 64 * 1024;
 /// Single page-cache slot size for direct SPI NAND streaming fallback (matches 2 KiB NAND page).
 const NAND_STREAM_CACHE_BYTES: usize = 2048;
 
-/// Number of 2 KiB LRU page-cache slots for direct SPI NAND streaming fallback (`16 × 2 KiB = 32 KiB`).
-/// Keeps `cmap`, `hmtx`, `loca`, and `glyf` pages simultaneously hot without thrashing.
-const NAND_STREAM_CACHE_SLOTS: usize = 16;
+/// Number of 2 KiB LRU page-cache slots for direct SPI NAND streaming fallback (`64 × 2 KiB = 128 KiB`).
+/// Keeps `cmap`, `hmtx`, `loca`, and hot `glyf` pages simultaneously resident in DTCM during dense CJK rendering.
+const NAND_STREAM_CACHE_SLOTS: usize = 64;
 
 /// Maximum byte length of a dynamically discovered `.ttf` filename stored in static `.bss`.
 const MAX_FONT_NAME_BYTES: usize = 64;
@@ -85,7 +85,7 @@ const FALLBACK_LATIN_CANDIDATE: &str = "RobotoCondensed-Light.ttf";
 // ============================================================================
 
 #[repr(C, align(64))]
-struct StaticGlyphAtlas(UnsafeCell<GlyphAtlas<512, 256, 256>>);
+struct StaticGlyphAtlas(UnsafeCell<GlyphAtlas<512, 512, 512>>);
 // SAFETY: Exclusive `&'static mut` ownership is handed out at most once via `GRAPHICS_TAKEN`.
 unsafe impl Sync for StaticGlyphAtlas {}
 
@@ -106,7 +106,7 @@ static GRAPHICS_TAKEN: AtomicBool = AtomicBool::new(false);
 /// Owned handle to the static DTCM `A8` glyph atlas, pre-baked `L8` overlay textures, and
 /// reusable `.bss` icon path scratch buffer (eliminating 2.5 KiB per-call stack frames).
 pub struct GraphicsBuffers {
-    pub atlas: &'static mut GlyphAtlas<512, 256, 256>,
+    pub atlas: &'static mut GlyphAtlas<512, 512, 512>,
     pub atlas_bus_addr: u32,
     pub radial_mask_src: SourceDesc,
     pub edge_fade_src: SourceDesc,
@@ -199,7 +199,7 @@ unsafe impl Sync for StaticNandCache {}
 static NAND_STREAM_CACHE: StaticNandCache =
     StaticNandCache(UnsafeCell::new(RefCell::new(NandStreamCache::new())));
 
-/// Streaming [`FontData`] adapter over an open SPI NAND LittleFS file with an 8-slot × 2 KiB
+/// Streaming [`FontData`] adapter over an open SPI NAND LittleFS file with a 64-slot × 2 KiB
 /// static `.bss` LRU page cache and `LfsVolume`'s internal CTZ block-index cache.
 pub struct NandFontSource {
     vol: LfsVolume<NandPartitionReader<'static, ReadOnly>>,
@@ -240,7 +240,7 @@ impl FontData for NandFontSource {
             let cur = offset + done;
             let rem = want - done;
 
-            // Fast path: serve from any hit inside the 8-slot × 2 KiB LRU page cache.
+            // Fast path: serve from any hit inside the 64-slot × 2 KiB LRU page cache.
             let mut cache = self.cache.borrow_mut();
             let mut hit_idx: Option<usize> = None;
             for (i, slot) in cache.slots.iter().enumerate() {
@@ -268,6 +268,7 @@ impl FontData for NandFontSource {
             // Large unaligned read (>= 2 KiB): read directly into caller buffer without polluting LRU.
             if rem >= NAND_STREAM_CACHE_BYTES {
                 drop(cache);
+                orange_boot::watchdog_feed();
                 match self
                     .vol
                     .read_at(&self.file, cur as u32, &mut out[done..done + rem])
@@ -297,6 +298,7 @@ impl FontData for NandFontSource {
             }
 
             // Refill 2 KiB page-aligned cache window from SPI NAND LittleFS.
+            orange_boot::watchdog_feed();
             let aligned = cur & !(NAND_STREAM_CACHE_BYTES - 1);
             let read_len = NAND_STREAM_CACHE_BYTES.min(total - aligned);
             let tick = cache.tick.wrapping_add(1);

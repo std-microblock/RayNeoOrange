@@ -5,7 +5,7 @@ use crate::fpu::{fabsf, roundf, sqrtf};
 
 use crate::cmdbuf::{A8GlyphQuad, CommandBuffer, StereoTrack, TessConfig};
 #[cfg(feature = "hardware")]
-use crate::cmdbuf::ALL_TILES_MASK;
+use crate::cmdbuf::{ALL_TILES_MASK, compute_dirty_row_span};
 #[cfg(feature = "legacy-bitmap-font")]
 use crate::font::{FontAtlas, GpuFont, TextAlign};
 use crate::matrix::Matrix3;
@@ -215,12 +215,14 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
     }
 
     /// Clear the target surface (or active `clip` rect) to grayscale luminance `luma`.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
     pub fn clear(&mut self, luma: u8) -> Result<(), GpuError> {
         self.ensure_headroom(20)?;
         let target = self.target;
         let clip = self.clip;
+        // `clear` operates in screen-fixed target/clip coordinates (unaffected by stereo `dx`).
         let stereo = if clip.is_some() || luma != 0 {
-            Self::stereo_pair_for(&mut self.stereo, self.dx)
+            self.stereo.as_deref_mut().map(|t| (t, 0i16))
         } else {
             None
         };
@@ -495,45 +497,21 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
                 }) else {
                     return Ok(());
                 };
-                match eff_bounds.intersect(raw) {
-                    Some(clipped) => {
-                        self.ensure_headroom(20)?;
-                        let target = self.target;
-                        let mut stereo = Self::stereo_pair_for(&mut self.stereo, self.dx);
-                        if let Some((ref mut track, dx)) = stereo
-                            && dx != 0
-                        {
-                            let nx0 = raw.x + dx as i32;
-                            let nx1 = raw.right() + dx as i32;
-                            if raw.x < eff_bounds.x
-                                || raw.right() > eff_bounds.right()
-                                || nx0 < eff_bounds.x
-                                || nx1 > eff_bounds.right()
-                            {
-                                track.invalidate();
-                            }
-                        }
-                        self.cmd_buf.encode_clear_tracked(
-                            &target,
-                            Rgba8::from_gray_alpha(luma, 255),
-                            Some(clipped),
-                            stereo,
-                        )?;
-                        self.draw_calls = self.draw_calls.saturating_add(1);
-                    }
-                    None => {
-                        if let Some((track, dx)) = Self::stereo_pair_for(&mut self.stereo, self.dx)
-                            && dx != 0
-                            && raw.y < eff_bounds.bottom()
-                            && raw.bottom() > eff_bounds.y
-                        {
-                            let nx0 = raw.x + dx as i32;
-                            let nx1 = raw.right() + dx as i32;
-                            if nx0 < eff_bounds.right() && nx1 > eff_bounds.x {
-                                track.invalidate();
-                            }
-                        }
-                    }
+                if eff_bounds.intersect(raw).is_some() {
+                    self.ensure_headroom(20)?;
+                }
+                let before_len = self.cmd_buf.len_words();
+                let target = self.target;
+                let stereo = Self::stereo_pair_for(&mut self.stereo, self.dx);
+                self.cmd_buf.encode_clear_clipped_tracked(
+                    &target,
+                    Rgba8::from_gray_alpha(luma, 255),
+                    Some(raw),
+                    eff_bounds,
+                    stereo,
+                )?;
+                if self.cmd_buf.len_words() > before_len {
+                    self.draw_calls = self.draw_calls.saturating_add(1);
                 }
                 return Ok(());
             }
@@ -621,7 +599,9 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
             )?;
             if drawn {
                 self.draw_calls = self.draw_calls.saturating_add(1);
-                if let Some((track, dx)) = Self::stereo_pair_for(&mut self.stereo, self.dx) {
+                if luma != 0
+                    && let Some((track, dx)) = Self::stereo_pair_for(&mut self.stereo, self.dx)
+                {
                     track.record_hollow_rect(eff_x, eff_y, w, h, r, stroke_w, dx);
                 }
             }
@@ -704,6 +684,8 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
     }
 
     /// Stroke a 16x-AA circular arc / gauge ring with optional semicircular rounded end-caps.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn stroke_arc_capped(
         &mut self,
@@ -823,6 +805,8 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
     }
 
     /// Fill a 16x-AA triangle `(x0, y0), (x1, y1), (x2, y2)`.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn fill_triangle(
         &mut self,
@@ -879,6 +863,8 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
     /// and optional stereo-co-moving horizontal strip `local_x_clip = Some((sx0, sx1))` in
     /// Left-eye target space (shifts alongside the blit under `StereoTrack` replay while
     /// preserving the recorder's screen-fixed `clip`).
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn blit_25d_padded(
         &mut self,
@@ -933,6 +919,8 @@ impl<'a, const MAX_WORDS: usize> Gpu25DRecorder<'a, MAX_WORDS> {
     /// High-speed batched uniformly scaled `A8` TrueType glyph-run draw (`BiLinear` +
     /// `ImageMode::Multiply` + `BlendMode::SrcOver`), sharing invariant GPU state across all
     /// glyphs in the slice and preserving bit-exact `StereoTrack` Left->Right replay.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+    #[inline(never)]
     pub fn draw_a8_glyph_run_scaled(
         &mut self,
         atlas_src: &SourceDesc,
@@ -1096,6 +1084,8 @@ pub struct Gpu25DCanvas {
     frame_start_us: u64,
     cmd_buf_flushed_midframe: bool,
     last_eye_reusable: bool,
+    last_scan_y0: u16,
+    last_scan_rows: u16,
 }
 
 #[cfg(feature = "hardware")]
@@ -1114,6 +1104,8 @@ impl Gpu25DCanvas {
             frame_start_us: 0,
             cmd_buf_flushed_midframe: false,
             last_eye_reusable: false,
+            last_scan_y0: 0,
+            last_scan_rows: GPU_VIEWPORT_H as u16,
         }
     }
 
@@ -1177,11 +1169,24 @@ impl Gpu25DCanvas {
         self.last_eye_reusable
     }
 
+    /// Even-aligned vertical dirty row window `(y_start, rows)` computed across the current Left
+    /// eye and both eyes' previous-frame dirty tile masks (`2..=GPU_VIEWPORT_H`).
+    ///
+    /// Safe to pass directly to `DisplayController::present_eye_rows_async` when
+    /// [`Self::can_replay_right_eye`] is `true` (identical vertical bounds in both eyes);
+    /// callers should fall back to `(0, GPU_VIEWPORT_H as u16)` on non-replayed frames.
+    #[inline]
+    pub const fn last_dirty_row_span(&self) -> (u16, u16) {
+        (self.last_scan_y0, self.last_scan_rows)
+    }
+
     /// Mark both eyes' tile history dirty (e.g. after CPU fallback or recovery) so the next
     /// frame performs a clean full pack.
     #[inline]
     pub fn invalidate_tile_history(&mut self) {
         self.last_eye_reusable = false;
+        self.last_scan_y0 = 0;
+        self.last_scan_rows = GPU_VIEWPORT_H as u16;
         self.gpu.workspace_mut().prev_eye_tiles = [[ALL_TILES_MASK; GPU_VIEWPORT_H]; 2];
     }
 
@@ -1538,6 +1543,15 @@ impl Gpu25DCanvas {
             eye_slot == 0 && !self.cmd_buf_flushed_midframe && ws.stereo.valid;
 
         if dither == DitherMode::Round {
+            if eye_slot == 0 {
+                let (y0, rows) = compute_dirty_row_span(
+                    &ws.stereo.cur_tiles,
+                    &ws.prev_eye_tiles[0],
+                    &ws.prev_eye_tiles[1],
+                );
+                self.last_scan_y0 = y0;
+                self.last_scan_rows = rows;
+            }
             pack_l8_to_gray4_tiled(
                 &ws.l8_fb,
                 GPU_L8_STRIDE,
@@ -1551,6 +1565,10 @@ impl Gpu25DCanvas {
                 &mut ws.prev_eye_tiles[eye_slot],
             );
         } else {
+            if eye_slot == 0 {
+                self.last_scan_y0 = 0;
+                self.last_scan_rows = GPU_VIEWPORT_H as u16;
+            }
             pack_l8_to_gray4(
                 &ws.l8_fb,
                 GPU_L8_STRIDE,

@@ -75,6 +75,7 @@ pub struct GlyphEntry {
 struct CacheSlot {
     key: u32,
     entry: GlyphEntry,
+    last_frame: u32,
     flags: u8,
 }
 
@@ -90,6 +91,7 @@ impl CacheSlot {
             bearing_y: 0,
             advance_x: 0.0,
         },
+        last_frame: 0,
         flags: 0,
     };
 }
@@ -192,6 +194,15 @@ pub struct GlyphAtlas<const W: usize, const H: usize, const SLOTS: usize> {
     hits: u32,
     misses: u32,
     evictions: u32,
+    /// Current deferred-frame generation (`0` = unpinned immediate-mode default until first
+    /// [`Self::begin_frame`]; `>= 1` pins every slot touched in the active frame against eviction).
+    frame_gen: u32,
+    /// Per-frame cold glyph rasterization cap (`0` = unlimited).
+    max_misses_per_frame: u16,
+    /// Number of cold glyph rasterizations performed in the current frame.
+    frame_misses: u16,
+    /// `true` if any non-empty glyph in the current frame was deferred due to budget or pinning.
+    frame_deferred: bool,
     scratch: RasterScratch,
 }
 
@@ -217,6 +228,10 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
             hits: 0,
             misses: 0,
             evictions: 0,
+            frame_gen: 0,
+            max_misses_per_frame: 0,
+            frame_misses: 0,
+            frame_deferred: false,
             scratch: RasterScratch::new(),
         }
     }
@@ -290,6 +305,40 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
         self.evictions
     }
 
+    /// Advance the frame generation for deferred GPU frame-pinning and reset per-frame miss
+    /// budgeting and deferral state.
+    ///
+    /// Once invoked, every atlas cell hit or populated during this frame is pinned
+    /// (`last_frame == frame_gen`) and cannot be evicted until the next [`Self::begin_frame`],
+    /// guaranteeing that deferred GPU command buffers never sample overwritten glyph bitmaps.
+    pub fn begin_frame(&mut self) {
+        let next = self.frame_gen.wrapping_add(1);
+        if next == 0 {
+            for slot in &mut self.slots {
+                slot.last_frame = 0;
+            }
+            self.frame_gen = 1;
+        } else {
+            self.frame_gen = next;
+        }
+        self.frame_misses = 0;
+        self.frame_deferred = false;
+    }
+
+    /// Cap the maximum number of cold glyph rasterizations performed in a single frame
+    /// (`0` = unlimited, the default for host tests and desktop simulation).
+    #[inline]
+    pub fn set_max_misses_per_frame(&mut self, max: u16) {
+        self.max_misses_per_frame = max;
+    }
+
+    /// Returns `true` if any non-empty glyph lookup in the current frame was deferred due to
+    /// either the per-frame cold-miss budget or all cells in its bucket being frame-pinned.
+    #[inline]
+    pub const fn has_deferred_misses(&self) -> bool {
+        self.frame_deferred
+    }
+
     /// Evict all cached glyphs, zero the pixel buffer, and bump `dirty_generation`.
     pub fn clear(&mut self) {
         self.pixels.as_flattened_mut().fill(0);
@@ -303,6 +352,11 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
         self.hits = 0;
         self.misses = 0;
         self.evictions = 0;
+        if self.frame_gen != 0 {
+            self.frame_gen = 1;
+        }
+        self.frame_misses = 0;
+        self.frame_deferred = false;
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
     }
 
@@ -406,13 +460,31 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
 
         if let Some(slot_idx) = self.hash_find(key) {
             self.slots[slot_idx].flags |= SLOT_REFERENCED;
+            self.slots[slot_idx].last_frame = self.frame_gen;
             self.hits = self.hits.wrapping_add(1);
             return self.slots[slot_idx].entry;
         }
 
-        self.misses = self.misses.wrapping_add(1);
+        // Fast-path whitespace / control chars without consuming cold-miss budget or reading `glyf`.
+        if ch == ' ' || ch == '\u{00A0}' || ch == '\u{3000}' || (ch as u32) < 0x20 {
+            let advance_x = self.char_advance_font(font_id, font, data, ch, size_px);
+            return GlyphEntry {
+                advance_x,
+                ..Default::default()
+            };
+        }
 
-        // Check if this glyph is empty (whitespace / zero-area) before consuming a cell,
+        // Enforce per-frame cold-miss budget BEFORE reading `glyf` or touching atlas cells.
+        if self.max_misses_per_frame > 0 && self.frame_misses >= self.max_misses_per_frame {
+            self.frame_deferred = true;
+            let advance_x = self.char_advance_font(font_id, font, data, ch, size_px);
+            return GlyphEntry {
+                advance_x,
+                ..Default::default()
+            };
+        }
+
+        // Check if this glyph is empty (zero-area outline) before consuming a cell,
         // resolving `hmtx`, `loca`, and the 10-byte `glyf` header only once per cache miss.
         let ttf_gid = match (font, data) {
             (Some(f), Some(d)) => f.glyph_id(d, ch),
@@ -458,8 +530,6 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
                     }
                 }
             }
-        } else if ch == ' ' || ch == '\u{00A0}' || ch == '\u{3000}' || (ch as u32) < 0x20 {
-            (false, Some(fallback_advance_x(ch, size_px)))
         } else {
             (size_px > SMALL_MAX_SIZE_PX, None)
         };
@@ -477,7 +547,8 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
         }
 
         let Some((slot_idx, cell_x, cell_y, usable)) = self.allocate_cell(use_large) else {
-            // Degenerate atlas with 0 capacity.
+            // Either degenerate 0-capacity atlas or every cell in this bucket is frame-pinned;
+            // return accurate advance with empty bitmap so in-flight GPU commands stay uncorrupted.
             let advance_x = match resolved_ttf {
                 Some((_, adv, _)) => adv,
                 None => fallback_advance_x(ch, size_px),
@@ -487,6 +558,8 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
                 ..Default::default()
             };
         };
+
+        self.misses = self.misses.wrapping_add(1);
 
         // Zero the cell's usable interior (the 1 px guard ring around it is never touched).
         self.clear_cell(cell_x, cell_y, usable);
@@ -532,9 +605,11 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
         self.slots[slot_idx] = CacheSlot {
             key,
             entry,
+            last_frame: self.frame_gen,
             flags: SLOT_OCCUPIED | SLOT_REFERENCED,
         };
         self.hash_insert(key, slot_idx);
+        self.frame_misses = self.frame_misses.saturating_add(1);
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
 
         entry
@@ -549,7 +624,8 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
 
     /// Select a free or Clock-LRU evicted slot in the requested bucket.
     ///
-    /// Returns `(slot_idx, atlas_x, atlas_y, usable_dim)`.
+    /// Never evicts a slot pinned to the current frame (`frame_gen != 0 && last_frame == frame_gen`).
+    /// Returns `(slot_idx, atlas_x, atlas_y, usable_dim)`, or `None` if all slots are pinned.
     fn allocate_cell(&mut self, want_large: bool) -> Option<(usize, usize, usize, usize)> {
         let lay = Self::LAYOUT;
         let use_large = if want_large {
@@ -564,7 +640,7 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
                 return None;
             }
             let base = lay.small_cap;
-            let local_idx = self.clock_select(base, cap, true);
+            let local_idx = self.clock_select(base, cap, true)?;
             let slot_idx = base + local_idx;
             let col = local_idx % lay.large_cols;
             let row = local_idx / lay.large_cols;
@@ -576,7 +652,7 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
             if cap == 0 {
                 return None;
             }
-            let local_idx = self.clock_select(0, cap, false);
+            let local_idx = self.clock_select(0, cap, false)?;
             let slot_idx = local_idx;
             let col = local_idx % lay.small_cols;
             let row = local_idx / lay.small_cols;
@@ -586,8 +662,12 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
         }
     }
 
-    /// O(1) amortized Clock (Second-Chance) LRU victim selector within `[base..base + cap)`.
-    fn clock_select(&mut self, base: usize, cap: usize, is_large: bool) -> usize {
+    /// O(1) amortized frame-pinned Clock (Second-Chance) LRU victim selector within
+    /// `[base..base + cap)`.
+    ///
+    /// Returns `None` (setting `self.frame_deferred = true`) if every slot in the bucket is
+    /// pinned to the active `frame_gen`, preventing intra-frame GPU texture corruption.
+    fn clock_select(&mut self, base: usize, cap: usize, is_large: bool) -> Option<usize> {
         let mut hand = if is_large {
             self.large_hand
         } else {
@@ -596,38 +676,57 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
         if hand >= cap {
             hand = 0;
         }
+        let pin_gen = self.frame_gen;
 
-        // At most `cap + 1` iterations: first pass clears `SLOT_REFERENCED`, second picks victim.
-        loop {
-            let idx = base + hand;
-            let flags = self.slots[idx].flags;
-            if (flags & SLOT_OCCUPIED) == 0 {
-                let next_hand = if hand + 1 == cap { 0 } else { hand + 1 };
-                if is_large {
-                    self.large_hand = next_hand;
-                } else {
-                    self.small_hand = next_hand;
+        // Up to 2 passes across unpinned slots: pass 0 takes empty/unreferenced victims and clears
+        // `SLOT_REFERENCED` on unpinned slots; pass 1 picks the first unpinned victim.
+        for pass in 0..2 {
+            let mut saw_unpinned = false;
+            for _ in 0..cap {
+                let idx = base + hand;
+                let flags = self.slots[idx].flags;
+                if (flags & SLOT_OCCUPIED) == 0 {
+                    let chosen = hand;
+                    let next_hand = if hand + 1 == cap { 0 } else { hand + 1 };
+                    if is_large {
+                        self.large_hand = next_hand;
+                    } else {
+                        self.small_hand = next_hand;
+                    }
+                    return Some(chosen);
                 }
-                return hand;
+                if pin_gen != 0 && self.slots[idx].last_frame == pin_gen {
+                    hand = if hand + 1 == cap { 0 } else { hand + 1 };
+                    continue;
+                }
+                saw_unpinned = true;
+                if (flags & SLOT_REFERENCED) != 0 {
+                    self.slots[idx].flags &= !SLOT_REFERENCED;
+                    hand = if hand + 1 == cap { 0 } else { hand + 1 };
+                } else {
+                    // Evict this unpinned slot.
+                    let chosen = hand;
+                    let old_key = self.slots[idx].key;
+                    self.hash_remove(old_key);
+                    self.slots[idx].flags = 0;
+                    self.slots[idx].last_frame = 0;
+                    self.evictions = self.evictions.wrapping_add(1);
+                    let next_hand = if hand + 1 == cap { 0 } else { hand + 1 };
+                    if is_large {
+                        self.large_hand = next_hand;
+                    } else {
+                        self.small_hand = next_hand;
+                    }
+                    return Some(chosen);
+                }
             }
-            if (flags & SLOT_REFERENCED) != 0 {
-                self.slots[idx].flags &= !SLOT_REFERENCED;
-                hand = if hand + 1 == cap { 0 } else { hand + 1 };
-            } else {
-                // Evict this slot.
-                let old_key = self.slots[idx].key;
-                self.hash_remove(old_key);
-                self.slots[idx].flags = 0;
-                self.evictions = self.evictions.wrapping_add(1);
-                let next_hand = if hand + 1 == cap { 0 } else { hand + 1 };
-                if is_large {
-                    self.large_hand = next_hand;
-                } else {
-                    self.small_hand = next_hand;
-                }
-                return hand;
+            if pass == 0 && !saw_unpinned {
+                break;
             }
         }
+
+        self.frame_deferred = true;
+        None
     }
 
     #[inline]

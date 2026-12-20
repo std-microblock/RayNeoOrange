@@ -1360,23 +1360,31 @@ fn scaled_text_continuous_animation_zero_additional_atlas_misses_and_evictions()
     assert_eq!(select_raster_bucket(14, 0.82), (14, 0.82));
     assert_eq!(select_raster_bucket(14, 1.18), (14, 1.18));
     assert_eq!(select_raster_bucket(44, 1.08), (44, 1.08));
-    // Extreme upscale steps up into canonical buckets `{12, 16, 20, 28, 48}` so blit_scale <= 1.5x.
+    // Animation downscales (SpatialZoom 0.15..1.0, SleepCollapse 1.0..0.05) and zooms up to 1.6x
+    // stay on the exact cached `base` bucket so transitions cause zero cold NAND glyph misses!
+    assert_eq!(select_raster_bucket(16, 0.25), (16, 0.25));
+    assert_eq!(select_raster_bucket(16, 0.15), (16, 0.15));
+    assert_eq!(select_raster_bucket(16, 0.05), (16, 0.05));
+    assert_eq!(select_raster_bucket(44, 0.40), (44, 0.40));
+    assert_eq!(select_raster_bucket(16, 1.60), (16, 1.60));
+    // Extreme upscale (> 1.60x) steps up into canonical buckets `{12, 16, 20, 28, 48}`.
     let (r_up, s_up) = select_raster_bucket(14, 2.0);
     assert_eq!(r_up, 28);
     assert!((s_up - 1.0).abs() < 1e-5);
     let (r_up2, s_up2) = select_raster_bucket(16, 3.0);
     assert_eq!(r_up2, 48);
     assert!((s_up2 - 1.0).abs() < 1e-5);
-    // Extreme downscale steps down cleanly into canonical buckets.
-    let (r_dn, s_dn) = select_raster_bucket(44, 0.40);
-    assert_eq!(r_dn, 16);
-    assert!((s_dn - (17.6 / 16.0)).abs() < 1e-4);
+    // Extreme downscale (< 0.05x) steps down cleanly into canonical buckets.
+    let (r_dn, s_dn) = select_raster_bucket(44, 0.04);
+    assert_eq!(r_dn, 12);
+    assert!((s_dn - (44.0 * 0.04 / 12.0)).abs() < 1e-4);
     // Oversized base (> 48) clamps into 48px large cell tier without clipping.
     let (r_big, s_big) = select_raster_bucket(64, 1.0);
     assert_eq!(r_big, 48);
     assert!((s_big - (64.0 / 48.0)).abs() < 1e-4);
 
-    // 2. Sweep scale continuously from 0.75 to 1.25 across 20 animation steps using StereoPainter:
+    // 2. Sweep scale continuously across SpatialZoom/SleepCollapse downscales (0.05, 0.15, 0.25)
+    //    and focus scales (0.75..1.50) across 24 animation steps using StereoPainter:
     //    must trigger ZERO additional GlyphAtlas misses, ZERO evictions, and ZERO dirty_generation
     //    bumps after step 0 (including when settling back to 1.0)!
     let mut cmd_buf = Box::new(CommandBuffer::<8192>::new());
@@ -1389,13 +1397,12 @@ fn scaled_text_continuous_animation_zero_additional_atlas_misses_and_evictions()
     let mut gen_after_step0 = 0u32;
     let mut prev_hits = 0u32;
 
-    for step in 0..=20usize {
-        let scale = if step < 20 {
-            0.75 + 0.50 * (step as f32) / 19.0
-        } else {
-            // Final step: settle cleanly to 1.0x resting fast path
-            1.0
-        };
+    let scales: [f32; 25] = [
+        1.0, 0.25, 0.15, 0.05, 0.40, 0.55, 0.75, 0.80, 0.85, 0.90, 0.95, 0.996, 1.0, 1.004, 1.05,
+        1.10, 1.15, 1.20, 1.25, 1.35, 1.50, 1.60, 0.30, 0.25, 1.0,
+    ];
+
+    for (step, &scale) in scales.iter().enumerate() {
 
         let mut rec = Gpu25DRecorder::new(
             &mut cmd_buf,

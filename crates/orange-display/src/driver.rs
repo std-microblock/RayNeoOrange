@@ -203,11 +203,12 @@ pub struct DisplayController {
     presented_first_row: u16,
     presented_last_row: u16,
     hw_rows_programmed: Option<u16>,
-    right_window_armed: bool,
+    armed_right_span: Option<(u16, u16)>,
     streaming: bool,
     last_scanout_end_us: u64,
     last_scan_us: u32,
     has_presented: bool,
+    force_full_scanout: bool,
     frame_count: u32,
 }
 
@@ -235,11 +236,12 @@ impl DisplayController {
             presented_first_row: 0,
             presented_last_row: 0,
             hw_rows_programmed: None,
-            right_window_armed: false,
+            armed_right_span: None,
             streaming: false,
             last_scanout_end_us: 0,
             last_scan_us: 0,
             has_presented: false,
+            force_full_scanout: true,
             frame_count: 0,
         };
 
@@ -349,10 +351,11 @@ impl DisplayController {
             return Err(e);
         }
         self.has_presented = false;
+        self.force_full_scanout = true;
         self.presented_first_row = 0;
         self.presented_last_row = 0;
         self.hw_rows_programmed = None;
-        self.right_window_armed = false;
+        self.armed_right_span = None;
 
         self.powered = true;
         let rows = self.active_rows();
@@ -417,7 +420,8 @@ impl DisplayController {
             silicon::disable_display_clocks();
         }
         self.hw_rows_programmed = None;
-        self.right_window_armed = false;
+        self.armed_right_span = None;
+        self.force_full_scanout = true;
         self.powered = false;
     }
 
@@ -467,7 +471,14 @@ impl DisplayController {
         if !was_streaming {
             silicon::enable_display_clocks();
         }
+        if self.last_scanout_end_us != 0 {
+            let elapsed = time::now_us().wrapping_sub(self.last_scanout_end_us);
+            if elapsed < 100 {
+                time::delay_us((100 - elapsed) as u32);
+            }
+        }
         let _ = self.write_panel_reg_both(PANEL_REG_BRIGHTNESS, level);
+        self.last_scanout_end_us = time::now_us();
         if !was_streaming {
             silicon::disable_display_clocks();
         }
@@ -499,7 +510,11 @@ impl DisplayController {
     /// Set the global binocular distance / convergence preset applied via LCDC stride offset.
     #[inline]
     pub fn set_distance(&mut self, preset: DistancePreset) {
-        self.distance = preset;
+        if self.distance != preset {
+            self.distance = preset;
+            // Changing convergence shifts all 220 rows horizontally; force one full scanout.
+            self.force_full_scanout = true;
+        }
     }
 
     /// Current active hardware row window `(first_row, last_row)`.
@@ -526,7 +541,8 @@ impl DisplayController {
         let rows = self.active_rows();
         lcdc_program_rows(rows);
         self.hw_rows_programmed = Some(rows);
-        self.right_window_armed = false;
+        self.armed_right_span = None;
+        self.force_full_scanout = true;
         let res = self.write_row_window_hw(first_row, last_row);
         if !was_streaming {
             silicon::disable_display_clocks();
@@ -674,6 +690,7 @@ impl DisplayController {
         self.presented_first_row = self.first_row;
         self.presented_last_row = self.first_row + rows.saturating_sub(1);
         self.has_presented = true;
+        self.force_full_scanout = false;
         self.frame_count = self.frame_count.wrapping_add(1);
         Ok(())
     }
@@ -725,6 +742,7 @@ impl DisplayController {
         self.presented_first_row = self.first_row;
         self.presented_last_row = self.first_row + rows.saturating_sub(1);
         self.has_presented = true;
+        self.force_full_scanout = false;
         self.frame_count = self.frame_count.wrapping_add(1);
         Ok(())
     }
@@ -737,19 +755,50 @@ impl DisplayController {
         eye: Eye,
         canvas: &Gray4Canvas,
     ) -> Result<(), DisplayError> {
+        self.present_eye_rows_async(eye, canvas, 0, self.active_rows())
+            .await
+    }
+
+    /// Asynchronously scan out a vertical sub-window `[y_start .. y_start + y_rows)` of a single
+    /// eye (`Eye::Left` or `Eye::Right`) over LCDC QSPI.
+    ///
+    /// On the first frame after [`Self::power_on`], automatically promotes to the full active row
+    /// window (`0..active_rows()`) so both physical `IV654DSF` panels and `BesDisplay` latch the
+    /// complete 220-row logical viewport. On subsequent frames, scanning only the dirty row span
+    /// (union of current + previous frame rows so newly cleared rows are erased to black with zero
+    /// ghosting) proportionally cuts QSPI transfer time (`~24 us / row`).
+    pub async fn present_eye_rows_async(
+        &mut self,
+        eye: Eye,
+        canvas: &Gray4Canvas,
+        y_start: u16,
+        y_rows: u16,
+    ) -> Result<(), DisplayError> {
         if !self.powered {
             return Err(DisplayError::PoweredOff);
         }
+
+        let full_rows = self.active_rows();
+        let (eff_y0, eff_rows) =
+            if !self.has_presented || self.force_full_scanout || y_start >= full_rows || y_rows == 0
+            {
+                (0u16, full_rows)
+            } else {
+                // Align to 2-row boundaries matching IV654DSF row-offset granularity.
+                let y0 = y_start & !1;
+                let y1 = (y_start.saturating_add(y_rows).saturating_add(1) & !1).min(full_rows);
+                (y0, y1.saturating_sub(y0).max(2.min(full_rows)))
+            };
 
         let shift_px = match eye {
             Eye::Left => self.distance.left_shift_px(),
             Eye::Right => self.distance.right_shift_px(),
         };
-        let ptr = canvas.scanout_ptr(shift_px) as usize;
+        let ptr = (canvas.scanout_ptr(shift_px) as usize) + (eff_y0 as usize) * STRIDE;
         let src_bus = to_lcdc_bus_addr(ptr as u32);
-        let rows = self.active_rows();
-        let last_row = self.first_row.saturating_add(rows.saturating_sub(1));
-        silicon::dcache_clean_range(ptr, (rows as usize) * STRIDE);
+        let panel_first = self.first_row.saturating_add(eff_y0);
+        let full_last_row = self.first_row.saturating_add(full_rows.saturating_sub(1));
+        silicon::dcache_clean_range(ptr, (eff_rows as usize) * STRIDE);
 
         let was_streaming = self.streaming;
         if !was_streaming {
@@ -767,21 +816,26 @@ impl DisplayController {
         }
 
         // IV654DSF does NOT auto-reset its internal GRAM row counter on 0x2C (RAMWR) when
-        // scanning a 220-row window inside a 280-row panel; sending 0x2A before Left eye
-        // resets BOTH panels' row counters simultaneously on shared-QSPI boards (rev >= 1).
+        // scanning a sub-window inside a 280-row panel; sending 0x2A before Left eye resets
+        // BOTH panels' row counters simultaneously on shared-QSPI boards (rev >= 1).
+        let span_key = (panel_first, eff_rows);
         let need_window = eye == Eye::Left
             || self.board.uses_dual_qspi()
-            || !self.right_window_armed;
+            || self.armed_right_span != Some(span_key);
         let sync_res = if need_window {
-            let r = self.program_row_window_hw(self.first_row, rows);
-            self.right_window_armed =
-                r.is_ok() && eye == Eye::Left && !self.board.uses_dual_qspi();
+            let r = self.program_row_window_hw(panel_first, eff_rows);
+            self.armed_right_span = if r.is_ok() && eye == Eye::Left && !self.board.uses_dual_qspi()
+            {
+                Some(span_key)
+            } else {
+                None
+            };
             r
         } else {
-            self.right_window_armed = false;
-            if self.hw_rows_programmed != Some(rows) {
-                lcdc_program_rows(rows);
-                self.hw_rows_programmed = Some(rows);
+            self.armed_right_span = None;
+            if self.hw_rows_programmed != Some(eff_rows) {
+                lcdc_program_rows(eff_rows);
+                self.hw_rows_programmed = Some(eff_rows);
             }
             Ok(())
         };
@@ -806,8 +860,9 @@ impl DisplayController {
         res?;
         if eye == Eye::Right {
             self.presented_first_row = self.first_row;
-            self.presented_last_row = last_row;
+            self.presented_last_row = full_last_row;
             self.has_presented = true;
+            self.force_full_scanout = false;
             self.frame_count = self.frame_count.wrapping_add(1);
         }
         Ok(())
@@ -1233,7 +1288,7 @@ impl DisplayController {
         first_row: u16,
         rows: u16,
     ) -> Result<(), DisplayError> {
-        self.right_window_armed = false;
+        self.armed_right_span = None;
         self.program_row_window_hw(first_row, rows)?;
 
         if !self.board.uses_dual_qspi() && left_src == right_src {
@@ -1252,7 +1307,7 @@ impl DisplayController {
         first_row: u16,
         rows: u16,
     ) -> Result<(), DisplayError> {
-        self.right_window_armed = false;
+        self.armed_right_span = None;
         self.program_row_window_hw(first_row, rows)?;
 
         if !self.board.uses_dual_qspi() && left_src == right_src {

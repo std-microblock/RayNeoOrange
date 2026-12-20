@@ -1215,16 +1215,31 @@ fn test_stereo_track_edge_and_clip_invalidation() {
         premultiplied: true,
     };
 
-    // 1. Blit partially clipped at right edge in Left eye (+7) MUST invalidate StereoTrack
-    //    (otherwise Right eye would truncate 14px off its right side!).
-    let mut cmd = CommandBuffer::<512>::new();
-    let mut ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
-    let mut track = StereoTrack::new();
-    track.reset(true);
-    {
-        let mut rec = Gpu25DRecorder::new(&mut cmd, &mut ramps, ramp_addrs, target, tess)
-            .with_stereo_track(&mut track);
-        rec.begin_frame(7.0, 0.0);
+    // 1. Partially edge-clipped blit, path, linear gradient, glyph run, and opaque fill_rect
+    //    (visible in BOTH eyes) MUST stay StereoTrack-valid (`R1`) AND match direct Right-eye
+    //    command recording word-for-word (patching BOTH origin.x AND width/size)!
+    let a8_atlas = SourceDesc {
+        bus_addr: 0x2114_0000,
+        width: 512,
+        height: 256,
+        stride: 512,
+        format: SourceFormat::A8,
+        premultiplied: false,
+    };
+    let clipped_quads = [
+        A8GlyphQuad { src_x: 0, src_y: 0, src_w: 20, src_h: 18, dst_x: -6.0, dst_y: 120.0 },
+        A8GlyphQuad { src_x: 24, src_y: 0, src_w: 20, src_h: 18, dst_x: 526.0, dst_y: 120.0 },
+    ];
+    let record_edge_clipped = |dx: f32,
+                               cmd: &mut CommandBuffer<1024>,
+                               ramps: &mut [[u8; 256]; GPU_GRAD_SLOTS],
+                               stereo: Option<&mut StereoTrack>| {
+        let mut rec = Gpu25DRecorder::new(cmd, ramps, ramp_addrs, target, tess);
+        if let Some(st) = stereo {
+            rec = rec.with_stereo_track(st);
+        }
+        rec.begin_frame(dx, 0.0);
+        // Right-edge clipped blit (507..540 in L, 493..540 in R)
         rec.blit_25d(
             &src,
             Rect::new(0, 0, 64, 64),
@@ -1233,13 +1248,134 @@ fn test_stereo_track_edge_and_clip_invalidation() {
             255,
             ImageMode::Normal,
             FilterMode::BiLinear,
+            BlendMode::SrcOver,
+        )
+        .unwrap();
+        // Left-edge clipped vector path (-13..47 in L, -27..33 in R)
+        rec.fill_rounded_rect(-20.0, 20.0, 60.0, 30.0, 6.0, 200, 255)
+            .unwrap();
+        // Right-edge clipped opaque integer fill_rect
+        rec.fill_rect(510.0, 70.0, 60.0, 12.0, 220, 255).unwrap();
+        // Left-edge clipped linear gradient path
+        let mut gp = PathBuf::<32>::new();
+        gp.add_rect(-18.0, 90.0, 64.0, 14.0).finish();
+        rec.fill_path_linear_gradient(
+            &gp,
+            &Matrix3::identity(),
+            (-18.0, 90.0),
+            (46.0, 90.0),
+            80,
+            255,
+            255,
+            255,
+            FillRule::NonZero,
+            Quality::High16x,
+            BlendMode::SrcOver,
+        )
+        .unwrap();
+        // Edge-straddling TrueType glyph run (clipped on both left and right edges)
+        rec.draw_a8_glyph_run(&a8_atlas, &clipped_quads, 255, 255)
+            .unwrap();
+        // Edge-fade Multiply blit + dark scrim must NOT pollute cur_tiles!
+        rec.set_offset(0.0, 0.0);
+        rec.blit_25d(
+            &src,
+            Rect::new(0, 0, 64, 64),
+            &Matrix3::translate(0.0, 150.0),
+            255,
+            255,
+            ImageMode::Normal,
+            FilterMode::Linear,
             BlendMode::Multiply,
+        )
+        .unwrap();
+        rec.fill_rounded_rect(0.0, 150.0, 64.0, 64.0, 4.0, 0, 180)
+            .unwrap();
+        rec.finish_commands().unwrap();
+    };
+
+    let mut cmd_patched = CommandBuffer::<1024>::new();
+    let mut ramps_l = [[0u8; 256]; GPU_GRAD_SLOTS];
+    let mut track = StereoTrack::new();
+    track.reset(true);
+    record_edge_clipped(7.0, &mut cmd_patched, &mut ramps_l, Some(&mut track));
+    assert!(
+        track.valid,
+        "partially clipped primitives visible in both eyes must stay StereoTrack-valid!"
+    );
+    // Rows 150..214 only received BlendMode::Multiply and luma=0 dark scrim -> must stay clean (0)!
+    for y in 150..214 {
+        assert_eq!(
+            track.cur_tiles[y], 0,
+            "Multiply mask and black scrim must not mark row {y} dirty"
+        );
+    }
+    track.apply_to_cmdbuf(&mut cmd_patched);
+    // Right-eye dirty tiles must cover the expanded right-edge span (493..540 on row 50)
+    // and left-edge span (0..33 on row 25)!
+    assert_ne!(track.cur_tiles[50] & (1u64 << (493 >> 4)), 0);
+    assert_ne!(track.cur_tiles[25] & 1u64, 0);
+    for y in 150..214 {
+        assert_eq!(track.cur_tiles[y], 0);
+    }
+
+    let mut cmd_direct = CommandBuffer::<1024>::new();
+    let mut ramps_r = [[0u8; 256]; GPU_GRAD_SLOTS];
+    record_edge_clipped(-7.0, &mut cmd_direct, &mut ramps_r, None);
+    assert_eq!(cmd_patched.len_words(), cmd_direct.len_words());
+    for (idx, (&pw, &dw)) in cmd_patched
+        .as_words()
+        .iter()
+        .zip(cmd_direct.as_words().iter())
+        .enumerate()
+    {
+        if pw != dw {
+            let pf = f32::from_bits(pw);
+            let df = f32::from_bits(dw);
+            assert!(
+                pf.is_finite() && df.is_finite() && (pf - df).abs() < 1e-5,
+                "edge-clipped word {idx} mismatch: patched=0x{pw:08X} ({pf}) vs direct=0x{dw:08X} ({df})"
+            );
+        }
+    }
+
+    // 1b. Blit visible in Left eye (+7 -> 0..3) but completely culled in Right eye (-7 -> -14..-11)
+    //     MUST invalidate StereoTrack!
+    let mut cmd = CommandBuffer::<512>::new();
+    let mut ramps = [[0u8; 256]; GPU_GRAD_SLOTS];
+    track.reset(true);
+    {
+        let mut rec = Gpu25DRecorder::new(&mut cmd, &mut ramps, ramp_addrs, target, tess)
+            .with_stereo_track(&mut track);
+        rec.begin_frame(7.0, 0.0);
+        rec.blit_25d(
+            &src,
+            Rect::new(0, 0, 10, 10),
+            &Matrix3::translate(-14.0, 40.0),
+            255,
+            255,
+            ImageMode::Normal,
+            FilterMode::BiLinear,
+            BlendMode::SrcOver,
         )
         .unwrap();
     }
     assert!(
         !track.valid,
-        "right-edge clipped blit must invalidate StereoTrack"
+        "left-visible but right-culled blit must invalidate StereoTrack"
+    );
+
+    // 1c. Verify compute_dirty_row_span returns tight even-aligned bounds across cur | prev_l | prev_r
+    let mut cur_t = [0u64; GPU_VIEWPORT_H];
+    let mut prev_l = [0u64; GPU_VIEWPORT_H];
+    let mut prev_r = [0u64; GPU_VIEWPORT_H];
+    assert_eq!(crate::compute_dirty_row_span(&cur_t, &prev_l, &prev_r), (0, 2));
+    cur_t[41] = 1;
+    prev_l[180] = 1;
+    prev_r[43] = 1;
+    assert_eq!(
+        crate::compute_dirty_row_span(&cur_t, &prev_l, &prev_r),
+        (40, 142)
     );
 
     // 2. Shape culled off right edge in Left eye (+6 -> 542..562) that becomes visible in Right eye

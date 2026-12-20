@@ -157,6 +157,30 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
     }
 
     #[inline]
+    fn include_box(&mut self, min_x: f32, min_y: f32, max_x: f32, max_y: f32) {
+        if !self.has_bounds {
+            self.min_x = min_x;
+            self.max_x = max_x;
+            self.min_y = min_y;
+            self.max_y = max_y;
+            self.has_bounds = true;
+        } else {
+            if min_x < self.min_x {
+                self.min_x = min_x;
+            }
+            if max_x > self.max_x {
+                self.max_x = max_x;
+            }
+            if min_y < self.min_y {
+                self.min_y = min_y;
+            }
+            if max_y > self.max_y {
+                self.max_y = max_y;
+            }
+        }
+    }
+
+    #[inline]
     fn push_words(&mut self, slice: &[u32]) {
         if self.overflowed {
             return;
@@ -272,27 +296,51 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
     }
 
     /// Add a clockwise axis-aligned rectangle `(x, y, w, h)`.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
     pub fn add_rect(&mut self, x: f32, y: f32, w: f32, h: f32) -> &mut Self {
         if w <= 0.0 || h <= 0.0 {
             return self;
         }
-        self.move_to(x, y)
-            .line_to(x + w, y)
-            .line_to(x + w, y + h)
-            .line_to(x, y + h)
-            .close()
+        let x1 = x + w;
+        let y1 = y + h;
+        self.ensure_open();
+        self.include_box(x, y, x1, y1);
+        let xb = x.to_bits();
+        let yb = y.to_bits();
+        let x1b = x1.to_bits();
+        let y1b = y1.to_bits();
+        self.push_words(&[
+            VLC_OP_MOVE, xb, yb,
+            VLC_OP_LINE, x1b, yb,
+            VLC_OP_LINE, x1b, y1b,
+            VLC_OP_LINE, xb, y1b,
+            VLC_OP_CLOSE,
+        ]);
+        self
     }
 
     /// Add a counter-clockwise axis-aligned rectangle `(x, y, w, h)`.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
     pub fn add_rect_ccw(&mut self, x: f32, y: f32, w: f32, h: f32) -> &mut Self {
         if w <= 0.0 || h <= 0.0 {
             return self;
         }
-        self.move_to(x, y)
-            .line_to(x, y + h)
-            .line_to(x + w, y + h)
-            .line_to(x + w, y)
-            .close()
+        let x1 = x + w;
+        let y1 = y + h;
+        self.ensure_open();
+        self.include_box(x, y, x1, y1);
+        let xb = x.to_bits();
+        let yb = y.to_bits();
+        let x1b = x1.to_bits();
+        let y1b = y1.to_bits();
+        self.push_words(&[
+            VLC_OP_MOVE, xb, yb,
+            VLC_OP_LINE, xb, y1b,
+            VLC_OP_LINE, x1b, y1b,
+            VLC_OP_LINE, x1b, yb,
+            VLC_OP_CLOSE,
+        ]);
+        self
     }
 
     /// Add a clockwise rounded rectangle using exact cubic Bézier corners (`KAPPA = 0.55228475`).
@@ -311,17 +359,34 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
         let y0 = y;
         let x1 = x + w;
         let y1 = y + h;
+        let xr0 = (x0 + r).to_bits();
+        let xr1 = (x1 - r).to_bits();
+        let yr0 = (y0 + r).to_bits();
+        let yr1 = (y1 - r).to_bits();
+        let x0b = x0.to_bits();
+        let y0b = y0.to_bits();
+        let x1b = x1.to_bits();
+        let y1b = y1.to_bits();
+        let xk0 = (x0 + r - k).to_bits();
+        let xk1 = (x1 - r + k).to_bits();
+        let yk0 = (y0 + r - k).to_bits();
+        let yk1 = (y1 - r + k).to_bits();
 
-        self.move_to(x0 + r, y0)
-            .line_to(x1 - r, y0)
-            .cubic_to(x1 - r + k, y0, x1, y0 + r - k, x1, y0 + r)
-            .line_to(x1, y1 - r)
-            .cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1)
-            .line_to(x0 + r, y1)
-            .cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r)
-            .line_to(x0, y0 + r)
-            .cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0)
-            .close()
+        self.ensure_open();
+        self.include_box(x0, y0, x1, y1);
+        self.push_words(&[
+            VLC_OP_MOVE, xr0, y0b,
+            VLC_OP_LINE, xr1, y0b,
+            VLC_OP_CUBIC, xk1, y0b, x1b, yk0, x1b, yr0,
+            VLC_OP_LINE, x1b, yr1,
+            VLC_OP_CUBIC, x1b, yk1, xk1, y1b, xr1, y1b,
+            VLC_OP_LINE, xr0, y1b,
+            VLC_OP_CUBIC, xk0, y1b, x0b, yk1, x0b, yr1,
+            VLC_OP_LINE, x0b, yr0,
+            VLC_OP_CUBIC, x0b, yk0, xk0, y0b, xr0, y0b,
+            VLC_OP_CLOSE,
+        ]);
+        self
     }
 
     /// Add a counter-clockwise rounded rectangle contour (for hollow borders/cutouts).
@@ -340,17 +405,34 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
         let y0 = y;
         let x1 = x + w;
         let y1 = y + h;
+        let xr0 = (x0 + r).to_bits();
+        let xr1 = (x1 - r).to_bits();
+        let yr0 = (y0 + r).to_bits();
+        let yr1 = (y1 - r).to_bits();
+        let x0b = x0.to_bits();
+        let y0b = y0.to_bits();
+        let x1b = x1.to_bits();
+        let y1b = y1.to_bits();
+        let xk0 = (x0 + r - k).to_bits();
+        let xk1 = (x1 - r + k).to_bits();
+        let yk0 = (y0 + r - k).to_bits();
+        let yk1 = (y1 - r + k).to_bits();
 
-        self.move_to(x0 + r, y0)
-            .cubic_to(x0 + r - k, y0, x0, y0 + r - k, x0, y0 + r)
-            .line_to(x0, y1 - r)
-            .cubic_to(x0, y1 - r + k, x0 + r - k, y1, x0 + r, y1)
-            .line_to(x1 - r, y1)
-            .cubic_to(x1 - r + k, y1, x1, y1 - r + k, x1, y1 - r)
-            .line_to(x1, y0 + r)
-            .cubic_to(x1, y0 + r - k, x1 - r + k, y0, x1 - r, y0)
-            .line_to(x0 + r, y0)
-            .close()
+        self.ensure_open();
+        self.include_box(x0, y0, x1, y1);
+        self.push_words(&[
+            VLC_OP_MOVE, xr0, y0b,
+            VLC_OP_CUBIC, xk0, y0b, x0b, yk0, x0b, yr0,
+            VLC_OP_LINE, x0b, yr1,
+            VLC_OP_CUBIC, x0b, yk1, xk0, y1b, xr0, y1b,
+            VLC_OP_LINE, xr1, y1b,
+            VLC_OP_CUBIC, xk1, y1b, x1b, yk1, x1b, yr1,
+            VLC_OP_LINE, x1b, yr0,
+            VLC_OP_CUBIC, x1b, yk0, xk1, y0b, xr1, y0b,
+            VLC_OP_LINE, xr0, y0b,
+            VLC_OP_CLOSE,
+        ]);
+        self
     }
 
     /// Add a hollow rounded rectangle border (outer CW + inner CCW inset by `stroke_w`) so it
@@ -385,12 +467,27 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
             return self;
         }
         let k = r * KAPPA;
-        self.move_to(cx + r, cy)
-            .cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r)
-            .cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy)
-            .cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r)
-            .cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy)
-            .close()
+        let cxp = (cx + r).to_bits();
+        let cxm = (cx - r).to_bits();
+        let cyp = (cy + r).to_bits();
+        let cym = (cy - r).to_bits();
+        let cxb = cx.to_bits();
+        let cyb = cy.to_bits();
+        let ckp = (cx + k).to_bits();
+        let ckm = (cx - k).to_bits();
+        let ykp = (cy + k).to_bits();
+        let ykm = (cy - k).to_bits();
+        self.ensure_open();
+        self.include_box(cx - r, cy - r, cx + r, cy + r);
+        self.push_words(&[
+            VLC_OP_MOVE, cxp, cyb,
+            VLC_OP_CUBIC, cxp, ykp, ckp, cyp, cxb, cyp,
+            VLC_OP_CUBIC, ckm, cyp, cxm, ykp, cxm, cyb,
+            VLC_OP_CUBIC, cxm, ykm, ckm, cym, cxb, cym,
+            VLC_OP_CUBIC, ckp, cym, cxp, ykm, cxp, cyb,
+            VLC_OP_CLOSE,
+        ]);
+        self
     }
 
     /// Add a counter-clockwise 4-segment cubic Bézier circle centered at `(cx, cy)` with radius `r`.
@@ -400,12 +497,27 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
             return self;
         }
         let k = r * KAPPA;
-        self.move_to(cx + r, cy)
-            .cubic_to(cx + r, cy - k, cx + k, cy - r, cx, cy - r)
-            .cubic_to(cx - k, cy - r, cx - r, cy - k, cx - r, cy)
-            .cubic_to(cx - r, cy + k, cx - k, cy + r, cx, cy + r)
-            .cubic_to(cx + k, cy + r, cx + r, cy + k, cx + r, cy)
-            .close()
+        let cxp = (cx + r).to_bits();
+        let cxm = (cx - r).to_bits();
+        let cyp = (cy + r).to_bits();
+        let cym = (cy - r).to_bits();
+        let cxb = cx.to_bits();
+        let cyb = cy.to_bits();
+        let ckp = (cx + k).to_bits();
+        let ckm = (cx - k).to_bits();
+        let ykp = (cy + k).to_bits();
+        let ykm = (cy - k).to_bits();
+        self.ensure_open();
+        self.include_box(cx - r, cy - r, cx + r, cy + r);
+        self.push_words(&[
+            VLC_OP_MOVE, cxp, cyb,
+            VLC_OP_CUBIC, cxp, ykm, ckp, cym, cxb, cym,
+            VLC_OP_CUBIC, ckm, cym, cxm, ykm, cxm, cyb,
+            VLC_OP_CUBIC, cxm, ykp, ckm, cyp, cxb, cyp,
+            VLC_OP_CUBIC, ckp, cyp, cxp, ykp, cxp, cyb,
+            VLC_OP_CLOSE,
+        ]);
+        self
     }
 
     /// Add a stroked circle ring centered on radius `r` with thickness `stroke_w`
@@ -446,6 +558,7 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
 
     /// Add a smooth stroked circular arc / gauge ring with optional watertight semicircular
     /// rounded end-caps (single non-self-intersecting CW `+1` contour under `FillRule::NonZero`).
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
     #[allow(clippy::too_many_arguments)]
     pub fn add_arc_stroke_capped(
         &mut self,
@@ -711,6 +824,7 @@ impl<const MAX_WORDS: usize> PathBuf<MAX_WORDS> {
     }
 
     /// Add a filled triangle through `(x0, y0)`, `(x1, y1)`, `(x2, y2)`.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
     pub fn add_triangle(
         &mut self,
         x0: f32,

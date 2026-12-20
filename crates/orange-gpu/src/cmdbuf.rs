@@ -17,10 +17,10 @@ use crate::regs::{
 };
 use crate::{GPU_VIEWPORT_H, GPU_VIEWPORT_W};
 
-/// Maximum stereo-shift word patches stored per Left-eye command buffer (`1024 × 8 B = 8 KiB`).
-pub const MAX_STEREO_PATCHES: usize = 1024;
-/// Maximum dirty-tile rectangles recorded per Left-eye frame (`512 × 8 B = 4 KiB`).
-pub const MAX_TILE_OPS: usize = 512;
+/// Maximum stereo-shift word patches stored per Left-eye command buffer (`2048 × 8 B = 16 KiB`).
+pub const MAX_STEREO_PATCHES: usize = 2048;
+/// Maximum dirty-tile rectangles recorded per Left-eye frame (`768 × 8 B = 6 KiB`).
+pub const MAX_TILE_OPS: usize = 768;
 
 /// Single in-place word patch transforming a Left-eye GPU command buffer into the Right-eye
 /// stereoscopic view without re-running CPU geometry, text layout, or gradient builds.
@@ -56,6 +56,35 @@ pub struct A8GlyphQuad {
 
 /// Bitmask of all `34` horizontal 16-pixel tiles covering `0..540` pixels (`(1 << 34) - 1`).
 pub const ALL_TILES_MASK: u64 = (1u64 << 34) - 1;
+
+/// Compute the even-aligned vertical dirty row window `(y_start, rows)` covering every row
+/// marked dirty in any of `cur`, `prev_left`, or `prev_right`.
+///
+/// Always returns even `y_start` and even `rows` (`2..=GPU_VIEWPORT_H`), guaranteeing that both
+/// newly lit rows and newly cleared rows from the previous frame are refreshed on panel GRAM.
+#[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+pub fn compute_dirty_row_span(
+    cur: &[u64; GPU_VIEWPORT_H],
+    prev_left: &[u64; GPU_VIEWPORT_H],
+    prev_right: &[u64; GPU_VIEWPORT_H],
+) -> (u16, u16) {
+    let mut y_min = GPU_VIEWPORT_H;
+    let mut y_max = 0usize;
+    for y in 0..GPU_VIEWPORT_H {
+        if (cur[y] | prev_left[y] | prev_right[y]) != 0 {
+            if y_min == GPU_VIEWPORT_H {
+                y_min = y;
+            }
+            y_max = y;
+        }
+    }
+    if y_min == GPU_VIEWPORT_H {
+        return (0, 2);
+    }
+    let y0 = y_min & !1;
+    let y1 = (y_max | 1).min(GPU_VIEWPORT_H - 1);
+    (y0 as u16, (y1 - y0 + 1) as u16)
+}
 
 /// Mark 16-pixel horizontal tile bits `[x0..x1)` across rows `[y0..y1)` in `tiles`.
 #[inline]
@@ -155,38 +184,83 @@ impl StereoTrack {
         }
     }
 
-    /// Record a clipped dirty rectangle into `cur_tiles` and (if stereo reuse is active) `tile_ops`.
+    /// Record an unclamped or clipped dirty rectangle into `cur_tiles` and (if stereo reuse is
+    /// active) precomputed clamped Right-eye bounds in `tile_ops`.
     #[inline]
     pub fn record_tile_rect(&mut self, rect: Rect, delta_x: i16) {
         if rect.w <= 0 || rect.h <= 0 {
             return;
         }
-        let x0 = rect.x.clamp(0, GPU_VIEWPORT_W as i32) as usize;
-        let x1 = rect.right().clamp(0, GPU_VIEWPORT_W as i32) as usize;
         let y0 = rect.y.clamp(0, GPU_VIEWPORT_H as i32) as usize;
         let y1 = rect.bottom().clamp(0, GPU_VIEWPORT_H as i32) as usize;
-        if x1 <= x0 || y1 <= y0 {
+        if y1 <= y0 {
             return;
         }
-        mark_tile_span(&mut self.cur_tiles, y0, y1, x0, x1);
+        let lx0 = rect.x.clamp(0, GPU_VIEWPORT_W as i32) as usize;
+        let lx1 = rect.right().clamp(0, GPU_VIEWPORT_W as i32) as usize;
+        if lx1 > lx0 {
+            mark_tile_span(&mut self.cur_tiles, y0, y1, lx0, lx1);
+        }
         if self.valid {
-            if self.tile_op_len < MAX_TILE_OPS {
-                self.tile_ops[self.tile_op_len] = TileOp {
-                    y0: y0 as u8,
-                    y1: y1 as u8,
-                    x0: x0 as u16,
-                    x1: x1 as u16,
-                    delta_x,
-                };
-                self.tile_op_len += 1;
-            } else {
-                self.valid = false;
+            let rx0 = (rect.x + delta_x as i32).clamp(0, GPU_VIEWPORT_W as i32) as usize;
+            let rx1 = (rect.right() + delta_x as i32).clamp(0, GPU_VIEWPORT_W as i32) as usize;
+            if rx1 > rx0 {
+                if self.tile_op_len < MAX_TILE_OPS {
+                    self.tile_ops[self.tile_op_len] = TileOp {
+                        y0: y0 as u8,
+                        y1: y1 as u8,
+                        x0: rx0 as u16,
+                        x1: rx1 as u16,
+                        delta_x: 0,
+                    };
+                    self.tile_op_len += 1;
+                } else {
+                    self.valid = false;
+                }
+            }
+        }
+    }
+
+    /// Record exact separate Left-eye (`left`) and Right-eye (`right`) dirty rectangles.
+    ///
+    /// Preserves exact tile coverage for shapes/glyphs partially clipped against screen or scissor
+    /// boundaries in either eye.
+    #[inline]
+    pub fn record_tile_rects(&mut self, left: Rect, right: Rect) {
+        if left.w > 0 && left.h > 0 {
+            let lx0 = left.x.clamp(0, GPU_VIEWPORT_W as i32) as usize;
+            let lx1 = left.right().clamp(0, GPU_VIEWPORT_W as i32) as usize;
+            let ly0 = left.y.clamp(0, GPU_VIEWPORT_H as i32) as usize;
+            let ly1 = left.bottom().clamp(0, GPU_VIEWPORT_H as i32) as usize;
+            if lx1 > lx0 && ly1 > ly0 {
+                mark_tile_span(&mut self.cur_tiles, ly0, ly1, lx0, lx1);
+            }
+        }
+        if self.valid && right.w > 0 && right.h > 0 {
+            let rx0 = right.x.clamp(0, GPU_VIEWPORT_W as i32) as usize;
+            let rx1 = right.right().clamp(0, GPU_VIEWPORT_W as i32) as usize;
+            let ry0 = right.y.clamp(0, GPU_VIEWPORT_H as i32) as usize;
+            let ry1 = right.bottom().clamp(0, GPU_VIEWPORT_H as i32) as usize;
+            if rx1 > rx0 && ry1 > ry0 {
+                if self.tile_op_len < MAX_TILE_OPS {
+                    self.tile_ops[self.tile_op_len] = TileOp {
+                        y0: ry0 as u8,
+                        y1: ry1 as u8,
+                        x0: rx0 as u16,
+                        x1: rx1 as u16,
+                        delta_x: 0,
+                    };
+                    self.tile_op_len += 1;
+                } else {
+                    self.valid = false;
+                }
             }
         }
     }
 
     /// Record only the 4 thin border bands of a hollow rounded rectangle so its empty interior
-    /// stays clean (`0` bit) in the 32-pixel tile packer mask.
+    /// stays clean (`0` bit) in the 16-pixel tile packer mask.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
     #[allow(clippy::too_many_arguments)]
     pub fn record_hollow_rect(
         &mut self,
@@ -239,8 +313,14 @@ impl StereoTrack {
         }
         self.cur_tiles.fill(0);
         for op in &self.tile_ops[..self.tile_op_len] {
-            let x0 = (op.x0 as i32 + op.delta_x as i32).clamp(0, GPU_VIEWPORT_W as i32) as usize;
-            let x1 = (op.x1 as i32 + op.delta_x as i32).clamp(0, GPU_VIEWPORT_W as i32) as usize;
+            let (x0, x1) = if op.delta_x == 0 {
+                (op.x0 as usize, op.x1 as usize)
+            } else {
+                (
+                    (op.x0 as i32 + op.delta_x as i32).clamp(0, GPU_VIEWPORT_W as i32) as usize,
+                    (op.x1 as i32 + op.delta_x as i32).clamp(0, GPU_VIEWPORT_W as i32) as usize,
+                )
+            };
             if x1 > x0 {
                 mark_tile_span(&mut self.cur_tiles, op.y0 as usize, op.y1 as usize, x0, x1);
             }
@@ -561,26 +641,44 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         rect: Option<Rect>,
         stereo: Option<(&mut StereoTrack, i16)>,
     ) -> Result<(), GpuError> {
+        self.encode_clear_clipped_tracked(target, color, rect, target.bounds(), stereo)
+    }
+
+    /// Encode a clear or partial solid-rect fill clipped against screen-fixed `eff_bounds`,
+    /// preserving bit-exact `StereoTrack` replay even when `raw_rect` crosses `eff_bounds`.
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".itcm.gpu"))]
+    #[inline(never)]
+    pub(crate) fn encode_clear_clipped_tracked(
+        &mut self,
+        target: &SurfaceDesc,
+        color: Rgba8,
+        raw_rect: Option<Rect>,
+        eff_bounds: Rect,
+        stereo: Option<(&mut StereoTrack, i16)>,
+    ) -> Result<(), GpuError> {
         let full = target.bounds();
-        let clear_rect = match rect {
-            Some(r) => match full.intersect(r) {
+        let clear_rect = match raw_rect {
+            Some(r) => match eff_bounds.intersect(r) {
                 Some(inter) => inter,
                 None => {
                     if let Some((track, dx)) = stereo
                         && dx != 0
-                        && r.y < full.bottom()
-                        && r.bottom() > full.y
+                        && r.y < eff_bounds.bottom()
+                        && r.bottom() > eff_bounds.y
                     {
                         let nx0 = r.x + dx as i32;
                         let nx1 = r.right() + dx as i32;
-                        if nx0 < full.right() && nx1 > full.x {
+                        if nx0 < eff_bounds.right() && nx1 > eff_bounds.x {
                             track.invalidate();
                         }
                     }
                     return Ok(());
                 }
             },
-            None => full,
+            None => match full.intersect(eff_bounds) {
+                Some(inter) => inter,
+                None => return Ok(()),
+            },
         };
         // Max words: set_target(6) + PATH_CFG(2) + COLOR(2) + TESS_ORIGIN(2) + CTRL(2) + DATA(4) + FLUSH(2) = 20
         if self.remaining_words() < 20 {
@@ -592,6 +690,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         } else {
             color.to_abgr32()
         };
+        let marks_tiles = target.format != TargetFormat::L8 || color.r != 0;
 
         self.encode_set_target(target, None)?;
         self.push_state(state::PATH_CFG, 0)?;
@@ -602,38 +701,45 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             self.push_state(state::CTRL, 4)?;
             self.push_fast_clear_data(target.stride.saturating_mul(target.height as u32))?;
             if let Some((track, dx)) = stereo {
-                if dx != 0 {
-                    // If caller requested a translated full-screen rect that was clipped to `full`,
-                    // fast linear clear does not shift in stereo.
-                    if let Some(r) = rect
-                        && r != full
-                    {
+                if dx != 0
+                    && let Some(r) = raw_rect
+                {
+                    let raw_r = Rect::new(r.x + dx as i32, r.y, r.w, r.h);
+                    if eff_bounds.intersect(raw_r) != Some(full) {
                         track.invalidate();
                     }
                 }
-                if color.r != 0 {
-                    track.record_tile_rect(full, 0);
+                if marks_tiles {
+                    track.record_tile_rects(full, full);
                 }
             }
         } else {
             self.push_state(state::CTRL, 1)?;
-            let rect_word = self.len + 2;
+            let rect_origin_word = self.len + 2;
+            let rect_extent_word = self.len + 3;
             self.push_rect_data(clear_rect.x, clear_rect.y, clear_rect.w, clear_rect.h)?;
             if let Some((track, dx)) = stereo {
                 if dx != 0 {
-                    let unclipped = match rect {
-                        Some(r) => r.x == clear_rect.x && r.right() == clear_rect.right(),
-                        None => true,
-                    };
-                    let nx0 = clear_rect.x + dx as i32;
-                    let nx1 = clear_rect.right() + dx as i32;
-                    if unclipped && nx0 >= 0 && nx1 <= target.width as i32 {
-                        track.push_packed_x(rect_word, dx);
-                    } else {
-                        track.invalidate();
+                    let src_r = raw_rect.unwrap_or(clear_rect);
+                    let raw_r = Rect::new(src_r.x + dx as i32, src_r.y, src_r.w, src_r.h);
+                    match eff_bounds.intersect(raw_r) {
+                        Some(cr) if cr != full => {
+                            track.push_packed_x(rect_origin_word, (cr.x - clear_rect.x) as i16);
+                            track.push_packed_x(rect_extent_word, (cr.w - clear_rect.w) as i16);
+                            if marks_tiles {
+                                track.record_tile_rects(clear_rect, cr);
+                            }
+                        }
+                        _ => {
+                            track.invalidate();
+                            if marks_tiles {
+                                track.record_tile_rect(clear_rect, 0);
+                            }
+                        }
                     }
+                } else if marks_tiles {
+                    track.record_tile_rects(clear_rect, clear_rect);
                 }
-                track.record_tile_rect(clear_rect, dx);
             }
         }
         self.push_state(state::FLUSH, 0x11)?;
@@ -837,61 +943,109 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             | (1u32 << 24)
             | (if tess_cfg.tess_w_h == 2 { 1u32 << 25 } else { 0 });
 
+        let (eff_w, eff_h) = match clip {
+            Some(c) => (
+                c.right().clamp(0, target.width as i32) as u32,
+                c.bottom().clamp(0, target.height as i32) as u32,
+            ),
+            None => (target.width as u32, target.height as u32),
+        };
+        let dst_size = (eff_h << 16) | eff_w;
         let m = &matrix.m;
-        self.encode_set_target(target, clip)?;
-        self.push_state(state::CTRL, ctrl)?;
-        self.push_state(state::COLOR, color_abgr)?;
-        self.push_state(state::PATH_CFG, path_cfg)?;
-        self.push_state(state::PATH_SCALE, 1.0f32.to_bits())?;
-        self.push_state(state::PATH_BIAS, 0.0f32.to_bits())?;
-        let path_mat2_word = self.len + 3;
-        self.push_states(
-            state::PATH_MAT0,
-            &[
-                m[0][0].to_bits(),
-                m[0][1].to_bits(),
-                m[0][2].to_bits(),
-                m[1][0].to_bits(),
-                m[1][1].to_bits(),
-                m[1][2].to_bits(),
-            ],
-        )?;
-        let tess_tx_word = self.len + 1;
-        self.push_states(state::TESS_TX, &[m[0][2].to_bits(), m[1][2].to_bits()])?;
-        self.push_state(state::FLUSH, 0x0001_1000)?;
-        self.push_state(state::TESS_BLOCKS, tess_cfg.ts_size_a >> 6)?;
-        let tess_origin_word = self.len + 1;
-        self.push_state(
-            state::TESS_ORIGIN,
-            (((bbox.y as u16) as u32) << 16) | ((bbox.x as u16) as u32),
-        )?;
-        self.push_state(
-            state::TESS_SIZE,
-            (((bbox.h as u16) as u32) << 16) | ((bbox.w as u16) as u32),
-        )?;
-        self.push_path_data_terminated(path_words, has_end)?;
-        self.push_state(state::PATH_CFG, 0)?;
+
+        // Direct single-check write of all 36 header words + path payload + 2 trailer words.
+        let i = self.len;
+        let path_mat2_word = i + 19;
+        let tess_tx_word = i + 25;
+        let tess_origin_word = i + 33;
+        let tess_size_word = i + 35;
+
+        let extra = if has_end { 0 } else { 1 };
+        let qwords = (padded_path / 2) as u32;
+        if qwords > 0x0FFF_FFFF {
+            return Err(GpuError::CmdBufferOverflow);
+        }
+
+        let w = &mut self.words;
+        w[i] = CMD_STATE | (4 << 16) | state::DST_CFG;
+        w[i + 1] = target.format as u32;
+        w[i + 2] = target.bus_addr;
+        w[i + 3] = target.stride;
+        w[i + 4] = dst_size;
+        w[i + 5] = CMD_NOP;
+        w[i + 6] = CMD_STATE | (1 << 16) | state::CTRL;
+        w[i + 7] = ctrl;
+        w[i + 8] = CMD_STATE | (1 << 16) | state::COLOR;
+        w[i + 9] = color_abgr;
+        w[i + 10] = CMD_STATE | (1 << 16) | state::PATH_CFG;
+        w[i + 11] = path_cfg;
+        w[i + 12] = CMD_STATE | (1 << 16) | state::PATH_SCALE;
+        w[i + 13] = 1.0f32.to_bits();
+        w[i + 14] = CMD_STATE | (1 << 16) | state::PATH_BIAS;
+        w[i + 15] = 0.0f32.to_bits();
+        w[i + 16] = CMD_STATE | (6 << 16) | state::PATH_MAT0;
+        w[i + 17] = m[0][0].to_bits();
+        w[i + 18] = m[0][1].to_bits();
+        w[i + 19] = m[0][2].to_bits();
+        w[i + 20] = m[1][0].to_bits();
+        w[i + 21] = m[1][1].to_bits();
+        w[i + 22] = m[1][2].to_bits();
+        w[i + 23] = CMD_NOP;
+        w[i + 24] = CMD_STATE | (2 << 16) | state::TESS_TX;
+        w[i + 25] = m[0][2].to_bits();
+        w[i + 26] = m[1][2].to_bits();
+        w[i + 27] = CMD_NOP;
+        w[i + 28] = CMD_STATE | (1 << 16) | state::FLUSH;
+        w[i + 29] = 0x0001_1000;
+        w[i + 30] = CMD_STATE | (1 << 16) | state::TESS_BLOCKS;
+        w[i + 31] = tess_cfg.ts_size_a >> 6;
+        w[i + 32] = CMD_STATE | (1 << 16) | state::TESS_ORIGIN;
+        w[i + 33] = (((bbox.y as u16) as u32) << 16) | ((bbox.x as u16) as u32);
+        w[i + 34] = CMD_STATE | (1 << 16) | state::TESS_SIZE;
+        w[i + 35] = (((bbox.h as u16) as u32) << 16) | ((bbox.w as u16) as u32);
+        w[i + 36] = CMD_DATA | qwords;
+        w[i + 37] = 0;
+        w[i + 38..i + 38 + path_words.len()].copy_from_slice(path_words);
+        for k in path_words.len()..padded_path {
+            w[i + 38 + k] = VLC_OP_END;
+        }
+        let end_i = i + 38 + padded_path;
+        w[end_i] = CMD_STATE | (1 << 16) | state::PATH_CFG;
+        w[end_i + 1] = 0;
+        debug_assert!(extra + path_words.len() <= padded_path);
+        self.len = end_i + 2;
+
+        // On L8 targets, dark scrims (`luma == 0`) and multiplicative masks never illuminate black
+        // (`0x00`) pixels, so skipping dirty-tile bits keeps untouched black tiles out of the packer.
+        let l8_noop_on_black = match blend {
+            BlendMode::Multiply | BlendMode::DstIn => true,
+            BlendMode::SrcOver | BlendMode::None | BlendMode::Screen | BlendMode::Additive => {
+                (color_abgr & 0xFF) == 0
+            }
+            _ => false,
+        };
+        let marks_tiles = record_bbox_tiles && (target.format != TargetFormat::L8 || !l8_noop_on_black);
 
         if let Some((track, dx)) = stereo {
             if dx != 0 {
-                let nx0 = raw.x + dx as i32;
-                let nx1 = raw.right() + dx as i32;
-                // Stereo replay is bit-exact iff the path's unclipped horizontal span stays
-                // strictly inside the screen-fixed `eff_bounds` in BOTH eyes (never shifting `DST_SIZE`).
-                if raw.x >= eff_bounds.x
-                    && raw.right() <= eff_bounds.right()
-                    && nx0 >= eff_bounds.x
-                    && nx1 <= eff_bounds.right()
-                {
-                    track.push_float_add(path_mat2_word, dx as f32);
-                    track.push_float_add(tess_tx_word, dx as f32);
-                    track.push_packed_x(tess_origin_word, dx);
+                let raw_r = Rect::new(raw.x + dx as i32, raw.y, raw.w, raw.h);
+                if let Some(br) = eff_bounds.intersect(raw_r) {
+                    let df = dx as f32;
+                    track.push_float_add(path_mat2_word, df);
+                    track.push_float_add(tess_tx_word, df);
+                    track.push_packed_x(tess_origin_word, (br.x - bbox.x) as i16);
+                    track.push_packed_x(tess_size_word, (br.w - bbox.w) as i16);
+                    if marks_tiles {
+                        track.record_tile_rects(bbox, br);
+                    }
                 } else {
                     track.invalidate();
+                    if marks_tiles {
+                        track.record_tile_rect(bbox, 0);
+                    }
                 }
-            }
-            if record_bbox_tiles {
-                track.record_tile_rect(bbox, dx);
+            } else if marks_tiles {
+                track.record_tile_rects(bbox, bbox);
             }
         }
 
@@ -1084,6 +1238,7 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             state::TESS_ORIGIN,
             (((bbox.y as u16) as u32) << 16) | ((bbox.x as u16) as u32),
         )?;
+        let tess_size_word = self.len + 1;
         self.push_state(
             state::TESS_SIZE,
             (((bbox.h as u16) as u32) << 16) | ((bbox.w as u16) as u32),
@@ -1091,15 +1246,13 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         self.push_path_data_terminated(path_words, has_end)?;
         self.push_state(state::PATH_CFG, 0)?;
 
+        let marks_tiles = target.format != TargetFormat::L8
+            || !matches!(blend, BlendMode::Multiply | BlendMode::DstIn);
+
         if let Some((track, dx)) = stereo {
             if dx != 0 {
-                let nx0 = raw.x + dx as i32;
-                let nx1 = raw.right() + dx as i32;
-                if raw.x >= eff_bounds.x
-                    && raw.right() <= eff_bounds.right()
-                    && nx0 >= eff_bounds.x
-                    && nx1 <= eff_bounds.right()
-                {
+                let raw_r = Rect::new(raw.x + dx as i32, raw.y, raw.w, raw.h);
+                if let Some(br) = eff_bounds.intersect(raw_r) {
                     let df = dx as f32;
                     track.push_float_add(img_base_u_word, -df * deltas.ux);
                     if deltas.vx != 0.0 {
@@ -1107,12 +1260,20 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
                     }
                     track.push_float_add(path_mat2_word, df);
                     track.push_float_add(tess_tx_word, df);
-                    track.push_packed_x(tess_origin_word, dx);
+                    track.push_packed_x(tess_origin_word, (br.x - bbox.x) as i16);
+                    track.push_packed_x(tess_size_word, (br.w - bbox.w) as i16);
+                    if marks_tiles {
+                        track.record_tile_rects(bbox, br);
+                    }
                 } else {
                     track.invalidate();
+                    if marks_tiles {
+                        track.record_tile_rect(bbox, 0);
+                    }
                 }
+            } else if marks_tiles {
+                track.record_tile_rects(bbox, bbox);
             }
-            track.record_tile_rect(bbox, dx);
         }
 
         Ok(true)
@@ -1257,19 +1418,22 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         self.encode_image_source_state(target, src, src_rect, &deltas, filter, pad)?;
         self.push_state(state::PATH_CFG, 0)?;
         let rect_origin_word = self.len + 2;
+        let rect_extent_word = self.len + 3;
         self.push_rect_data(dst_bbox.x, dst_bbox.y, dst_bbox.w, dst_bbox.h)?;
         self.push_state(state::FLUSH, 0x11)?;
+
+        // On L8 targets, Multiply/DstIn masks (e.g. `apply_edge_fade`, `apply_radial_dim`)
+        // satisfy `0 * mask == 0`, so they never turn untouched black tiles non-zero.
+        let marks_tiles = target.format != TargetFormat::L8
+            || !matches!(blend, BlendMode::Multiply | BlendMode::DstIn);
 
         if let Some((track, dx)) = stereo {
             if dx != 0 {
                 let nx0 = unclipped_x0 + dx as i32;
                 let nx1 = unclipped_x1 + dx as i32;
-                // Bit-exact iff the strip/blit does not cross screen-fixed `eff_bounds` in EITHER eye.
-                if unclipped_x0 >= eff_bounds.x
-                    && unclipped_x1 <= eff_bounds.right()
-                    && nx0 >= eff_bounds.x
-                    && nx1 <= eff_bounds.right()
-                {
+                let r_x0 = nx0.max(eff_bounds.x);
+                let r_x1 = nx1.min(eff_bounds.right());
+                if r_x1 > r_x0 {
                     let df = dx as f32;
                     track.push_float_add(img_base_u_word, -df * deltas.ux);
                     if deltas.vx != 0.0 {
@@ -1278,12 +1442,26 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
                     if deltas.wx != 0.0 {
                         track.push_float_add(img_base_w_word, -df * deltas.wx);
                     }
-                    track.push_packed_x(rect_origin_word, dx);
+                    track.push_packed_x(rect_origin_word, (r_x0 - dst_x0) as i16);
+                    track.push_packed_x(
+                        rect_extent_word,
+                        ((r_x1 - r_x0) - (dst_x1 - dst_x0)) as i16,
+                    );
+                    if marks_tiles {
+                        track.record_tile_rects(
+                            dst_bbox,
+                            Rect::new(r_x0, dst_y0, r_x1 - r_x0, dst_y1 - dst_y0),
+                        );
+                    }
                 } else {
                     track.invalidate();
+                    if marks_tiles {
+                        track.record_tile_rect(dst_bbox, 0);
+                    }
                 }
+            } else if marks_tiles {
+                track.record_tile_rects(dst_bbox, dst_bbox);
             }
-            track.record_tile_rect(dst_bbox, dx);
         }
 
         Ok(true)
@@ -1387,6 +1565,16 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         let mut run_y0 = i32::MAX;
         let mut run_x1 = i32::MIN;
         let mut run_y1 = i32::MIN;
+        let mut run_rx0 = i32::MAX;
+        let mut run_rx1 = i32::MIN;
+        let l8_noop_on_black = match blend {
+            BlendMode::Multiply | BlendMode::DstIn => true,
+            BlendMode::SrcOver | BlendMode::Screen | BlendMode::Additive => {
+                (color_abgr & 0xFF) == 0
+            }
+            _ => false,
+        };
+        let marks_tiles = target.format != TargetFormat::L8 || !l8_noop_on_black;
 
         for g in glyphs {
             if g.src_w == 0
@@ -1429,12 +1617,12 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
                 + 12
                 + reserve_words;
             if self.remaining_words() < need {
-                if let Some((track, dx)) = stereo {
+                if let Some((track, _)) = stereo {
                     track.invalidate();
-                    if emitted > 0 && run_x1 > run_x0 && run_y1 > run_y0 {
+                    if emitted > 0 && marks_tiles && run_x1 > run_x0 && run_y1 > run_y0 {
                         track.record_tile_rect(
                             Rect::new(run_x0, run_y0, run_x1 - run_x0, run_y1 - run_y0),
-                            dx,
+                            0,
                         );
                     }
                 }
@@ -1455,47 +1643,85 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             }
 
             if size_changed {
-                prev_sw = g.src_w;
-                prev_sh = g.src_h;
-                prev_inv_sw = 1.0f32 / (g.src_w as f32);
-                prev_inv_sh = 1.0f32 / (g.src_h as f32);
-                prev_ux = inv_scale * prev_inv_sw;
+                if g.src_w != prev_sw {
+                    prev_sw = g.src_w;
+                    prev_inv_sw = 1.0f32 / (g.src_w as f32);
+                    prev_ux = inv_scale * prev_inv_sw;
+                }
+                if g.src_h != prev_sh {
+                    prev_sh = g.src_h;
+                    prev_inv_sh = 1.0f32 / (g.src_h as f32);
+                }
                 let vy = inv_scale * prev_inv_sh;
-                self.push_states(state::IMG_DX_U, &[prev_ux.to_bits(), zero_bits, zero_bits])?;
-                self.push_state(state::IMG_DELTA_EN, 1)?;
-                self.push_states(state::IMG_DY_U, &[zero_bits, vy.to_bits(), zero_bits])?;
-                self.push_state(
-                    state::SRC_SIZE,
-                    ((g.src_h as u32) << 16) | (g.src_w as u32),
-                )?;
+                let si = self.len;
+                let w = &mut self.words;
+                w[si] = CMD_STATE | (3 << 16) | state::IMG_DX_U;
+                w[si + 1] = prev_ux.to_bits();
+                w[si + 2] = zero_bits;
+                w[si + 3] = zero_bits;
+                w[si + 4] = CMD_STATE | (1 << 16) | state::IMG_DELTA_EN;
+                w[si + 5] = 1;
+                w[si + 6] = CMD_STATE | (3 << 16) | state::IMG_DY_U;
+                w[si + 7] = zero_bits;
+                w[si + 8] = vy.to_bits();
+                w[si + 9] = zero_bits;
+                w[si + 10] = CMD_STATE | (1 << 16) | state::SRC_SIZE;
+                w[si + 11] = ((g.src_h as u32) << 16) | (g.src_w as u32);
+                self.len = si + 12;
             }
 
             let u0 = (bias - tx * inv_scale) * prev_inv_sw;
             let v0 = (bias - ty * inv_scale) * prev_inv_sh;
-            let u0_word = self.len + 1;
-            self.push_states(state::IMG_BASE_U, &[u0.to_bits(), v0.to_bits(), one_bits])?;
-            self.push_state(
-                state::SRC_ORIGIN,
-                ((g.src_y as u32) << 16) | (g.src_x as u32),
-            )?;
-            let rect_word = self.len + 2;
-            self.push_rect_data(clip_x0, clip_y0, clip_x1 - clip_x0, clip_y1 - clip_y0)?;
-            self.push_state(state::FLUSH, 0x11)?;
+            let gi = self.len;
+            let u0_word = gi + 1;
+            let rect_word = gi + 8;
+            let origin = (((clip_y0 as i16 as u16) as u32) << 16) | ((clip_x0 as i16 as u16) as u32);
+            let extent = ((((clip_y1 - clip_y0) as u16) as u32) << 16)
+                | (((clip_x1 - clip_x0) as u16) as u32);
+            let w = &mut self.words;
+            w[gi] = CMD_STATE | (3 << 16) | state::IMG_BASE_U;
+            w[gi + 1] = u0.to_bits();
+            w[gi + 2] = v0.to_bits();
+            w[gi + 3] = one_bits;
+            w[gi + 4] = CMD_STATE | (1 << 16) | state::SRC_ORIGIN;
+            w[gi + 5] = ((g.src_y as u32) << 16) | (g.src_x as u32);
+            w[gi + 6] = CMD_DATA | 1;
+            w[gi + 7] = 0;
+            w[gi + 8] = origin;
+            w[gi + 9] = extent;
+            w[gi + 10] = CMD_STATE | (1 << 16) | state::FLUSH;
+            w[gi + 11] = 0x11;
+            self.len = gi + 12;
 
-            if let Some((ref mut track, dx)) = stereo
-                && dx != 0
-            {
-                let nx0 = raw_x0 + dx as i32;
-                let nx1 = raw_x1 + dx as i32;
-                if raw_x0 >= eff_bounds.x
-                    && raw_x1 <= eff_bounds.right()
-                    && nx0 >= eff_bounds.x
-                    && nx1 <= eff_bounds.right()
-                {
-                    track.push_float_add(u0_word, -(dx as f32) * prev_ux);
-                    track.push_packed_x(rect_word, dx);
+            if let Some((ref mut track, dx)) = stereo {
+                if dx != 0 {
+                    let nx0 = raw_x0 + dx as i32;
+                    let nx1 = raw_x1 + dx as i32;
+                    let r_clip_x0 = nx0.max(eff_bounds.x);
+                    let r_clip_x1 = nx1.min(eff_bounds.right());
+                    if r_clip_x1 > r_clip_x0 {
+                        track.push_float_add(u0_word, -(dx as f32) * prev_ux);
+                        track.push_packed_x(rect_word, (r_clip_x0 - clip_x0) as i16);
+                        track.push_packed_x(
+                            rect_word + 1,
+                            ((r_clip_x1 - r_clip_x0) - (clip_x1 - clip_x0)) as i16,
+                        );
+                        if r_clip_x0 < run_rx0 {
+                            run_rx0 = r_clip_x0;
+                        }
+                        if r_clip_x1 > run_rx1 {
+                            run_rx1 = r_clip_x1;
+                        }
+                    } else {
+                        track.invalidate();
+                    }
                 } else {
-                    track.invalidate();
+                    if clip_x0 < run_rx0 {
+                        run_rx0 = clip_x0;
+                    }
+                    if clip_x1 > run_rx1 {
+                        run_rx1 = clip_x1;
+                    }
                 }
             }
 
@@ -1515,14 +1741,18 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         }
 
         if emitted > 0
-            && let Some((track, dx)) = stereo
+            && marks_tiles
+            && let Some((track, _)) = stereo
             && run_x1 > run_x0
             && run_y1 > run_y0
         {
-            track.record_tile_rect(
-                Rect::new(run_x0, run_y0, run_x1 - run_x0, run_y1 - run_y0),
-                dx,
-            );
+            let left_run = Rect::new(run_x0, run_y0, run_x1 - run_x0, run_y1 - run_y0);
+            let right_run = if run_rx1 > run_rx0 {
+                Rect::new(run_rx0, run_y0, run_rx1 - run_rx0, run_y1 - run_y0)
+            } else {
+                Rect::default()
+            };
+            track.record_tile_rects(left_run, right_run);
         }
 
         Ok(emitted)
@@ -1661,6 +1891,8 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         let mut emitted: u16 = 0;
         let mut run_x0 = i32::MAX;
         let mut run_x1 = i32::MIN;
+        let mut run_rx0 = i32::MAX;
+        let mut run_rx1 = i32::MIN;
 
         for (char_idx, ch) in text.chars().enumerate() {
             if ch == ' ' {
@@ -1736,20 +1968,35 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
                 self.push_state(state::FLUSH, 0x11)?;
             }
 
-            if let Some((ref mut track, dx)) = stereo
-                && dx != 0
-            {
-                let nx0 = raw_x0 + dx as i32;
-                let nx1 = raw_x1 + dx as i32;
-                if raw_x0 >= eff_bounds.x
-                    && raw_x1 <= eff_bounds.right()
-                    && nx0 >= eff_bounds.x
-                    && nx1 <= eff_bounds.right()
-                {
-                    track.push_float_add(u0_word, -(dx as f32) * inv_sw);
-                    track.push_packed_x(rect_word, dx);
+            if let Some((ref mut track, dx)) = stereo {
+                if dx != 0 {
+                    let nx0 = raw_x0 + dx as i32;
+                    let nx1 = raw_x1 + dx as i32;
+                    let r_clip_x0 = nx0.max(eff_bounds.x);
+                    let r_clip_x1 = nx1.min(eff_bounds.right());
+                    if r_clip_x1 > r_clip_x0 {
+                        track.push_float_add(u0_word, -(dx as f32) * inv_sw);
+                        track.push_packed_x(rect_word, (r_clip_x0 - clip_x0) as i16);
+                        track.push_packed_x(
+                            rect_word + 1,
+                            ((r_clip_x1 - r_clip_x0) - clip_w) as i16,
+                        );
+                        if r_clip_x0 < run_rx0 {
+                            run_rx0 = r_clip_x0;
+                        }
+                        if r_clip_x1 > run_rx1 {
+                            run_rx1 = r_clip_x1;
+                        }
+                    } else {
+                        track.invalidate();
+                    }
                 } else {
-                    track.invalidate();
+                    if clip_x0 < run_rx0 {
+                        run_rx0 = clip_x0;
+                    }
+                    if clip_x1 > run_rx1 {
+                        run_rx1 = clip_x1;
+                    }
                 }
             }
             emitted = emitted.saturating_add(1);
@@ -1759,10 +2006,16 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             if int_aligned {
                 self.push_state(state::FLUSH, 0x11)?;
             }
-            if let Some((track, dx)) = stereo
+            if let Some((track, _)) = stereo
                 && run_x1 > run_x0
             {
-                track.record_tile_rect(Rect::new(run_x0, clip_y0, run_x1 - run_x0, clip_h), dx);
+                let left_run = Rect::new(run_x0, clip_y0, run_x1 - run_x0, clip_h);
+                let right_run = if run_rx1 > run_rx0 {
+                    Rect::new(run_rx0, clip_y0, run_rx1 - run_rx0, clip_h)
+                } else {
+                    Rect::default()
+                };
+                track.record_tile_rects(left_run, right_run);
             }
         }
 

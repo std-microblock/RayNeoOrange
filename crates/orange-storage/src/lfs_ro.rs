@@ -450,7 +450,7 @@ impl LfsFile {
     }
 }
 
-/// Per-volume CTZ skip-list block-index cache for the active file.
+/// Per-volume CTZ skip-list block-index cache for the active file, keyed by `(head, head_size)`.
 ///
 /// Lazily populated from burst skip-pointer reads during [`LfsVolume::ctz_find`] and during
 /// [`LfsFileStreamer`] sequential streaming, eliminating redundant `O(log N)` CTZ re-walks on
@@ -458,6 +458,7 @@ impl LfsFile {
 #[derive(Debug)]
 struct CtzBlockCache {
     head: u32,
+    head_size: u32,
     head_idx: u32,
     last_idx: u32,
     last_blk: u32,
@@ -469,6 +470,7 @@ impl CtzBlockCache {
     const fn empty() -> Self {
         Self {
             head: LFS_BLOCK_NULL,
+            head_size: 0,
             head_idx: 0,
             last_idx: LFS_BLOCK_NULL,
             last_blk: LFS_BLOCK_NULL,
@@ -476,10 +478,26 @@ impl CtzBlockCache {
         }
     }
 
+    /// Ensure the cache is bound to `(head, head_size)` and return its cached `head_idx`,
+    /// avoiding repeated `ctz_index(block_size, file.size - 1)` division on hot `read_at` calls.
     #[inline]
-    fn bind(&mut self, head: u32, head_idx: u32) {
-        if self.head != head || self.head_idx != head_idx {
+    fn bind_file(&mut self, head: u32, head_size: u32, block_size: usize) -> u32 {
+        if self.head != head || self.head_size != head_size {
+            let head_idx = if head_size > 0 {
+                ctz_index(block_size, head_size - 1).0
+            } else {
+                0
+            };
+            self.bind(head, head_size, head_idx);
+        }
+        self.head_idx
+    }
+
+    #[inline]
+    fn bind(&mut self, head: u32, head_size: u32, head_idx: u32) {
+        if self.head != head || self.head_size != head_size || self.head_idx != head_idx {
             self.head = head;
+            self.head_size = head_size;
             self.head_idx = head_idx;
             self.last_idx = head_idx;
             self.last_blk = head;
@@ -570,6 +588,7 @@ enum StreamerMode {
     },
     Ctz {
         head: u32,
+        file_size: u32,
         head_idx: u32,
         cur_blk: u32,
         cur_idx: u32,
@@ -644,6 +663,7 @@ impl LfsFileStreamer {
             }
             StreamerMode::Ctz {
                 head,
+                file_size,
                 head_idx,
                 cur_blk,
                 cur_idx,
@@ -676,7 +696,7 @@ impl LfsFileStreamer {
                     // Opportunistically cache this block and every skip pointer in Page 0.
                     {
                         let mut cache = vol.ctz_cache.borrow_mut();
-                        cache.bind(*head, *head_idx);
+                        cache.bind(*head, *file_size, *head_idx);
                         cache.record(*cur_idx, *cur_blk);
                         let num_ptrs = (*blk_hdr_len / 4).min(MAX_CTZ_BURST_PTRS);
                         for k in 0..num_ptrs {
@@ -730,7 +750,7 @@ impl LfsFileStreamer {
                     if *cur_idx == 0 {
                         {
                             let mut cache = vol.ctz_cache.borrow_mut();
-                            cache.bind(*head, *head_idx);
+                            cache.bind(*head, *file_size, *head_idx);
                             cache.record(0, *cur_blk);
                         }
                         if *blk_logical_start != 0 || self.bytes_done != self.total {
@@ -826,7 +846,7 @@ impl LfsSeqCursor {
                     let blk = if self.has_cached && self.cached_idx == target_idx {
                         self.cached_blk
                     } else {
-                        let b = vol.ctz_find(head, self.head_idx, target_idx)?;
+                        let b = vol.ctz_find(head, self.file.size, self.head_idx, target_idx)?;
                         self.cached_idx = target_idx;
                         self.cached_blk = b;
                         self.has_cached = true;
@@ -1103,10 +1123,10 @@ impl<R: NandBlockReader> LfsVolume<R> {
                 let (start_idx, last_raw_off) = ctz_index(self.block_size, (total as u32) - 1);
                 let start_blk = if start_idx == head_idx {
                     let mut cache = self.ctz_cache.borrow_mut();
-                    cache.bind(head, head_idx);
+                    cache.bind(head, file.size, head_idx);
                     head
                 } else {
-                    self.ctz_find(head, head_idx, start_idx)?
+                    self.ctz_find(head, file.size, head_idx, start_idx)?
                 };
                 let blk_hdr_len = ctz_header_len(start_idx);
                 let raw_end = last_raw_off + 1;
@@ -1124,6 +1144,7 @@ impl<R: NandBlockReader> LfsVolume<R> {
                 Ok(LfsFileStreamer {
                     mode: StreamerMode::Ctz {
                         head,
+                        file_size: file.size,
                         head_idx,
                         cur_blk: start_blk,
                         cur_idx: start_idx,
@@ -1222,7 +1243,11 @@ impl<R: NandBlockReader> LfsVolume<R> {
                     return self.read_all_streaming(file, &mut out[..to_read], |_, _| {});
                 }
 
-                let (head_idx, _) = ctz_index(self.block_size, file.size - 1);
+                // Bind cache keyed by `(head, file.size)` once per call to reuse cached `head_idx`.
+                let head_idx = self
+                    .ctz_cache
+                    .borrow_mut()
+                    .bind_file(head, file.size, self.block_size);
                 let mut pos = offset;
                 let mut written = 0usize;
 
@@ -1231,7 +1256,7 @@ impl<R: NandBlockReader> LfsVolume<R> {
                     if raw_off >= self.block_size {
                         return Err(StorageError::InvalidFormat);
                     }
-                    let blk = self.ctz_find(head, head_idx, target_idx)?;
+                    let blk = self.ctz_find(head, file.size, head_idx, target_idx)?;
                     let take = (self.block_size - raw_off).min(to_read - written);
                     self.reader
                         .read(blk, raw_off, &mut out[written..written + take])?;
@@ -1552,6 +1577,7 @@ impl<R: NandBlockReader> LfsVolume<R> {
     fn ctz_find(
         &self,
         head_block: u32,
+        head_size: u32,
         head_idx: u32,
         target_idx: u32,
     ) -> Result<u32, StorageError> {
@@ -1561,7 +1587,7 @@ impl<R: NandBlockReader> LfsVolume<R> {
 
         let (mut cur_idx, mut cur_blk) = {
             let mut cache = self.ctz_cache.borrow_mut();
-            cache.bind(head_block, head_idx);
+            cache.bind(head_block, head_size, head_idx);
             if let Some(hit) = cache.get(target_idx) {
                 return Ok(hit);
             }
@@ -1589,7 +1615,7 @@ impl<R: NandBlockReader> LfsVolume<R> {
                 let burst_bytes = burst * 4;
                 self.reader.read(cur_blk, 0, &mut ptr_buf[..burst_bytes])?;
                 let mut cache = self.ctz_cache.borrow_mut();
-                cache.bind(head_block, head_idx);
+                cache.bind(head_block, head_size, head_idx);
                 for k in 0..burst {
                     let step = 1u32 << k;
                     if cur_idx < step {
@@ -1626,7 +1652,7 @@ impl<R: NandBlockReader> LfsVolume<R> {
         }
 
         let mut cache = self.ctz_cache.borrow_mut();
-        cache.bind(head_block, head_idx);
+        cache.bind(head_block, head_size, head_idx);
         cache.record(target_idx, cur_blk);
         Ok(cur_blk)
     }
@@ -1688,16 +1714,29 @@ pub const fn ctz_header_len(block_idx: u32) -> usize {
 /// the `4 * (ctz(index) + 1)` skip-list pointer bytes at the beginning of each block (`index > 0`).
 #[inline]
 pub const fn ctz_index(block_size: usize, off: u32) -> (u32, usize) {
-    let size = off as u64;
     let b = (block_size as u64) - 8;
-    let i0 = size / b;
-    if i0 == 0 {
-        return (0, off as usize);
+    if b <= u32::MAX as u64 {
+        // Fast path: pure 32-bit hardware UDIV on Cortex-M55 (avoids __aeabi_uldivmod).
+        let b32 = b as u32;
+        let i0 = off / b32;
+        if i0 == 0 {
+            return (0, off as usize);
+        }
+        let adj = 4 * ((i0 - 1).count_ones() + 2);
+        let i = (off - adj) / b32;
+        let raw_off = off - b32 * i - 4 * i.count_ones();
+        (i, raw_off as usize)
+    } else {
+        let size = off as u64;
+        let i0 = size / b;
+        if i0 == 0 {
+            return (0, off as usize);
+        }
+        let adj = 4 * (((i0 - 1) as u32).count_ones() as u64 + 2);
+        let i = (size - adj) / b;
+        let raw_off = size - b * i - 4 * ((i as u32).count_ones() as u64);
+        (i as u32, raw_off as usize)
     }
-    let adj = 4 * (((i0 - 1) as u32).count_ones() as u64 + 2);
-    let i = (size - adj) / b;
-    let raw_off = size - b * i - 4 * ((i as u32).count_ones() as u64);
-    (i as u32, raw_off as usize)
 }
 
 #[cfg(test)]
@@ -2457,5 +2496,192 @@ out.write_bytes(fs.context.buffer)
             bytes_read,
             wdt_pets
         );
+    }
+
+    #[test]
+    fn ctz_index_u32_fast_path_matches_u64_reference() {
+        fn ref_u64(block_size: usize, off: u32) -> (u32, usize) {
+            let size = off as u64;
+            let b = (block_size as u64) - 8;
+            let i0 = size / b;
+            if i0 == 0 {
+                return (0, off as usize);
+            }
+            let adj = 4 * (((i0 - 1) as u32).count_ones() as u64 + 2);
+            let i = (size - adj) / b;
+            let raw_off = size - b * i - 4 * ((i as u32).count_ones() as u64);
+            (i as u32, raw_off as usize)
+        }
+
+        for &bs in &[64usize, 512, 4096, 131_072] {
+            let test_offs: &[u32] = &[
+                0,
+                1,
+                (bs - 9) as u32,
+                (bs - 8) as u32,
+                (bs - 1) as u32,
+                bs as u32,
+                (bs * 2 - 4) as u32,
+                (bs * 4 - 16) as u32,
+                (bs * 63).min(u32::MAX as usize) as u32,
+                8_388_608,
+                u32::MAX - 137,
+                u32::MAX - 1,
+                u32::MAX,
+            ];
+            for &off in test_offs {
+                assert_eq!(
+                    ctz_index(bs, off),
+                    ref_u64(bs, off),
+                    "ctz_index mismatch for bs={bs}, off={off}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ctz_64block_ttf_random_access_zero_pointer_reads_after_warmup() {
+        // Simulate an 8 MiB (64 x 128 KiB blocks) CJK TTF (`SourceHanSansCN_Regular.ttf` scale)
+        // plus a secondary CTZ file on the same volume to verify `(head, head_size)` cache keying.
+        let ttf_len: usize = 8_300_000; // 64 blocks (logical indices 0..=63) at 128 KiB/block
+        let aux_len: usize = 300_000;   // 3 blocks (logical indices 0..=2)
+        let tmp_img = std::env::temp_dir().join("orange_storage_test_64blk_ttf_cache.lfs");
+        let gen_script = r#"
+import sys
+from pathlib import Path
+from littlefs import LittleFS
+
+out = Path(sys.argv[1])
+fs = LittleFS(block_size=131072, block_count=80, read_size=8192, prog_size=2048,
+              cache_size=8192, lookahead_size=32, mount=False)
+fs.format()
+fs.mount()
+
+# Deterministic 8.3 MB synthetic TTF payload spanning 64 x 128 KiB CTZ blocks
+ttf = bytearray(8300000)
+for b in range(0, len(ttf), 4096):
+    end = min(b + 4096, len(ttf))
+    tag = (b // 4096) & 0xFFFF
+    lo = tag & 0xFF
+    hi = (tag >> 8) & 0xFF
+    for j in range(b, end):
+        ttf[j] = (lo ^ ((j - b) & 0xFF) ^ ((hi * 31) & 0xFF)) & 0xFF
+
+aux = bytes([((i * 29 + 7) ^ (i >> 8)) & 0xFF for i in range(300000)])
+
+with fs.open("cjk_8mib.ttf", "wb") as f:
+    f.write(ttf)
+with fs.open("aux_3blk.bin", "wb") as f:
+    f.write(aux)
+fs.unmount()
+out.write_bytes(fs.context.buffer)
+"#;
+        run_python_gen(gen_script, &tmp_img);
+        let img = std::fs::read(&tmp_img).expect("read 64-block CTZ image");
+        let _ = std::fs::remove_file(&tmp_img);
+
+        let expected_ttf: Vec<u8> = {
+            let mut v = vec![0u8; ttf_len];
+            for b in (0..ttf_len).step_by(4096) {
+                let end = (b + 4096).min(ttf_len);
+                let tag = (b / 4096) & 0xFFFF;
+                let lo = (tag & 0xFF) as u8;
+                let hi = ((tag >> 8) & 0xFF) as u8;
+                let hi_mix = hi.wrapping_mul(31);
+                for (j, slot) in v[b..end].iter_mut().enumerate() {
+                    *slot = lo ^ (j as u8) ^ hi_mix;
+                }
+            }
+            v
+        };
+        let expected_aux: Vec<u8> = (0..aux_len)
+            .map(|i| (((i * 29 + 7) ^ (i >> 8)) & 0xFF) as u8)
+            .collect();
+
+        let vol = LfsVolume::mount(CountingNandReader::new(img, 131_072))
+            .expect("mount 80-block image");
+        let ttf = vol.open("cjk_8mib.ttf").expect("open cjk_8mib.ttf");
+        let aux = vol.open("aux_3blk.bin").expect("open aux_3blk.bin");
+        assert_eq!(ttf.size() as usize, ttf_len);
+        let (head_idx, _) = ctz_index(131_072, ttf.size() - 1);
+        assert_eq!(head_idx, 63, "expected 64-block CTZ file (indices 0..=63)");
+
+        // Simulated TTF tables living in distinct 128 KiB logical blocks:
+        // cmap (blk 1), hmtx (blk 2), loca (blk 3), and glyf (blks 10, 17, 25, 33, 41, 49, 55, 62).
+        // Offsets are chosen cleanly inside a single 2 KiB page (away from block/page splits)
+        // so each cached `read_at` issues exactly 1 reader call & 1 NAND page read.
+        let table_offsets: &[usize] = &[
+            131_072 + 4096,      // cmap (block 1)
+            2 * 131_072 + 4096,  // hmtx (block 2)
+            3 * 131_072 + 4096,  // loca (block 3)
+            10 * 131_072 + 4096, // glyf (block 10)
+            17 * 131_072 + 4096, // glyf (block 17)
+            25 * 131_072 + 4096, // glyf (block 25)
+            33 * 131_072 + 4096, // glyf (block 33)
+            41 * 131_072 + 4096, // glyf (block 41)
+            49 * 131_072 + 4096, // glyf (block 49)
+            55 * 131_072 + 4096, // glyf (block 55)
+            62 * 131_072 + 4096, // glyf (block 62)
+        ];
+
+        // Phase 1: Warm up each table block once (cold CTZ walk populates the 192-entry block map).
+        let mut buf = [0u8; 128];
+        for &off in table_offsets {
+            let n = vol.read_at(&ttf, off as u32, &mut buf).unwrap();
+            assert_eq!(n, 128);
+            assert_eq!(&buf[..], &expected_ttf[off..off + 128]);
+        }
+
+        // Phase 2: Reset counters and run 200 random TTF table jumps:
+        // cmap -> glyf -> hmtx -> loca -> glyf -> ...
+        // Every single lookup MUST hit the CTZ block cache with ZERO extra block-pointer reads!
+        vol.reader().reset_counts();
+        let jump_pattern: &[usize] = &[
+            0, 3, 1, 2, 7, 0, 10, 1, 2, 4, 0, 8, 2, 5, 1, 9, 0, 6, 2, 3,
+        ];
+        let mut total_payload_bytes = 0usize;
+        let mut total_probes = 0usize;
+        for round in 0..10usize {
+            for (step, &slot) in jump_pattern.iter().enumerate() {
+                // Vary offset within the same block (staying inside a single 2 KiB page).
+                let sub_off = ((round * 7 + step * 3) % 16) * 4096 + 64;
+                let off = table_offsets[slot] + sub_off;
+                let len = 32 + ((round + step) % 4) * 32; // 32..=128 bytes
+                let n = vol.read_at(&ttf, off as u32, &mut buf[..len]).unwrap();
+                assert_eq!(n, len);
+                assert_eq!(
+                    &buf[..len],
+                    &expected_ttf[off..off + len],
+                    "hot random read mismatch at round={round} step={step} off={off}"
+                );
+                total_payload_bytes += len;
+                total_probes += 1;
+            }
+        }
+
+        let (calls, page_reads, bytes_read) = vol.reader().counts();
+        assert_eq!(
+            calls, total_probes,
+            "expected ZERO extra CTZ block-pointer reads after warmup: got {calls} calls for {total_probes} probes"
+        );
+        assert_eq!(
+            page_reads, total_probes,
+            "expected ZERO extra NAND page reads for CTZ pointers: got {page_reads} vs {total_probes}"
+        );
+        assert_eq!(
+            bytes_read, total_payload_bytes,
+            "expected ZERO extra CTZ pointer bytes read: got {bytes_read} vs {total_payload_bytes}"
+        );
+
+        // Phase 3: Switching to a different file rebinds `(head, head_size)` cleanly with no stale entries.
+        let mut aux_buf = [0u8; 96];
+        let aux_off = 150_000usize;
+        assert_eq!(vol.read_at(&aux, aux_off as u32, &mut aux_buf).unwrap(), 96);
+        assert_eq!(&aux_buf[..], &expected_aux[aux_off..aux_off + 96]);
+
+        // Switching back to the 64-block TTF still reads exact bytes.
+        let back_off = table_offsets[5] + 128;
+        assert_eq!(vol.read_at(&ttf, back_off as u32, &mut buf).unwrap(), 128);
+        assert_eq!(&buf[..], &expected_ttf[back_off..back_off + 128]);
     }
 }

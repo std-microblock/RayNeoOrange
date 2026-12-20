@@ -45,7 +45,7 @@ pub use canvas::{Gpu25DRecorder, GpuFrameStats};
 pub use canvas::Gpu25DCanvas;
 pub use cmdbuf::{
     A8GlyphQuad, ALL_TILES_MASK, CommandBuffer, StereoPatch, StereoTrack, TessConfig, TileOp,
-    mark_tile_span,
+    compute_dirty_row_span, mark_tile_span,
 };
 #[cfg(feature = "hardware")]
 pub use driver::{
