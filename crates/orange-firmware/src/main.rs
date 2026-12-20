@@ -394,8 +394,13 @@ async fn watchdog_task() {
         let low_soc = st
             .min_battery_pct()
             .is_some_and(|pct| pct <= CRITICAL_LOW_BATTERY_PCT);
-        let low_mv =
-            st.battery_valid && st.battery_mv > 0 && st.battery_mv < CRITICAL_LOW_BATTERY_MV;
+        // Only engage voltage backup rollback if SOC is unavailable or already <= 20%,
+        // and reject implausible < 2500 mV register glitches so a healthy battery pack never
+        // false-triggers rollback on real silicon.
+        let low_mv = st.battery_valid
+            && st.battery_mv >= 2_500
+            && st.battery_mv < CRITICAL_LOW_BATTERY_MV
+            && st.min_battery_pct().is_none_or(|pct| pct <= 20);
         if low_soc || low_mv {
             low_bat_streak = low_bat_streak.saturating_add(1);
             if low_bat_streak >= LOW_BATTERY_DEBOUNCE_BEATS {
@@ -405,7 +410,10 @@ async fn watchdog_task() {
                     st.battery_right_pct,
                     st.battery_mv
                 );
-                orange_boot::end_trial_and_rollback();
+                let detail = ((st.battery_left_pct as u32) << 24)
+                    | ((st.battery_right_pct as u32) << 16)
+                    | (st.battery_mv as u32);
+                orange_boot::guard::end_trial_and_rollback_with(0x4241_544C, detail); // "BATL"
             }
         } else {
             low_bat_streak = 0;
@@ -695,7 +703,7 @@ fn build_gesture_config(wake_mode_u8: u8, wake_angle_u8: u8, tap_sens_u8: u8) ->
 
 #[embassy_executor::task]
 async fn imu_task() {
-    Timer::after(Duration::from_millis(1_200)).await;
+    Timer::after(Duration::from_millis(1_000)).await;
     orange_boot::watchdog_feed();
 
     let imu = ImuDriver::probe_or_simulated(I2cBus::Bus1, SimMotionProfile::Stationary);
@@ -1508,6 +1516,8 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
         }
     };
 
+    // Yield briefly so bluetooth_task & imu_task stay responsive before NAND LittleFS mount.
+    Timer::after(Duration::from_millis(20)).await;
     // Mount offline CJK TrueType font from SPI NAND `nand_font` (PSRAM or NAND-stream, safe ASCII fallback).
     let mounted_font = mount_offline_font(nand_ok).await;
     let font_ready = mounted_font.is_some();

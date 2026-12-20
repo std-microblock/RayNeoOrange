@@ -277,17 +277,27 @@ pub fn trial_expired(duration_ms: u64) -> bool {
 
 /// Cleanly terminate the trial and trigger warm chip reset back to BOOT2 auto-rollback.
 ///
-/// Records `BootRecord.reason = 7`, emits `[BOOT] trial ended -> rolling back`, cuts panel
-/// supplies via [`display_emergency_off`], and calls [`soc_reset`]`(false)` so BOOT2 sees
-/// `OTAV/PEND` with `attempts >= 1` and automatically restores stock firmware (`1.0.8.13`).
-pub fn end_trial_and_rollback() -> ! {
+/// Records `BootRecord.reason = 7` and writes a non-volatile flight-recorder slot (`0x100`)
+/// with diagnostic `(tag, detail)` so Stock `OrangeDiag` always reports why a rollback occurred.
+pub fn end_trial_and_rollback_with(tag: u32, detail: u32) -> ! {
     unsafe {
         let rec = mem::BOOT_RECORD_ADDR as *mut BootRecord;
+        let stage = read_volatile(&(*rec).stage);
         write_volatile(&mut (*rec).reason, BOOT_REASON_TRIAL_END);
+        crate::record_flight_slot(0x100, BOOT_REASON_TRIAL_END, stage, tag, detail);
     }
     orange_hal::log_println!("[BOOT] trial ended -> rolling back");
     display_emergency_off();
     soc_reset(false)
+}
+
+/// Cleanly terminate the trial and trigger warm chip reset back to BOOT2 auto-rollback.
+///
+/// Records `BootRecord.reason = 7`, emits `[BOOT] trial ended -> rolling back`, cuts panel
+/// supplies via [`display_emergency_off`], and calls [`soc_reset`]`(false)` so BOOT2 sees
+/// `OTAV/PEND` with `attempts >= 1` and automatically restores stock firmware (`1.0.8.13`).
+pub fn end_trial_and_rollback() -> ! {
+    end_trial_and_rollback_with(0x5452_4941, 0) // "TRIA"
 }
 
 // ============================================================================

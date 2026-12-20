@@ -669,6 +669,7 @@ pub async fn mount_offline_font(nand_ok: bool) -> Option<MountedFont> {
     };
 
     orange_boot::watchdog_feed();
+    yield_now().await;
     let mut vol = match LfsVolume::mount(NandPartitionReader::font(&NAND_FLASH, bbt_ref)) {
         Ok(v) => v,
         Err(e) => {
@@ -683,6 +684,7 @@ pub async fn mount_offline_font(nand_ok: bool) -> Option<MountedFont> {
         vol.block_count(),
         vol.block_size() / 1024
     );
+    yield_now().await;
 
     let (candidates, cand_count, root_entries) = collect_font_candidates(&vol);
     log_println!(
@@ -690,8 +692,21 @@ pub async fn mount_offline_font(nand_ok: bool) -> Option<MountedFont> {
         root_entries,
         cand_count
     );
+    yield_now().await;
 
-    let psram_base_ok = probe_uncached_psram_range(64);
+    // Only probe/touch uncached AP PSRAM (`0x3A10_0000`) when `analog_boot()` verified that the
+    // PSRAM PHY DLL is locked (`AnalogState::StockApplied`). On real BES1700 silicon where BOOT2
+    // hands off with unlocked PSRAM PHY DLL (`0x5051 == 0x0020`, `S3=00000402`), touching PSRAM
+    // risks an AHB bus stall; streaming directly via `NandFontSource` mounts in < 50 ms instead!
+    let psram_phy_ready =
+        orange_boot::last_analog_report().state == orange_boot::analog::AnalogState::StockApplied;
+    let psram_base_ok = psram_phy_ready && probe_uncached_psram_range(64);
+    if !psram_phy_ready {
+        log_println!(
+            "[FONT] PSRAM PHY not locked (analog={}) -> direct NAND streaming mode",
+            orange_boot::last_analog_report().state.as_str()
+        );
+    }
     // SAFETY: `NAND_STREAM_CACHE` is owned exclusively by this single-run initializer / `FONT_DATA_SLOT`.
     let nand_cache_ref: &'static RefCell<NandStreamCache> =
         unsafe { &*NAND_STREAM_CACHE.0.get() };
