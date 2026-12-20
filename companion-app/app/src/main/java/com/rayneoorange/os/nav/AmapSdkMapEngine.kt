@@ -129,16 +129,16 @@ class AmapSdkMapEngine(
                 pois += SdkMapPoi(name = shortName, point = geo, typeDes = typeDes)
             }
 
-            // Avoid duplicating buildings on top of the exact same coordinate (<12m)
-            val tooClose = buildings.any { NavGeoMath.haversineMeters(it.center, geo) < 12.0 }
-            if (!tooClose) {
+            // Keep buildings cleanly spaced (>=26m apart) and aligned cleanly instead of cluttered overlapping cubes
+            val tooClose = buildings.any { NavGeoMath.haversineMeters(it.center, geo) < 26.0 }
+            if (!tooClose && buildings.size < 14) {
                 val (wM, dM, hM) = estimateBuildingDims(rawName, typeDes)
                 buildings += SdkMapBuilding(
                     center = geo,
                     widthM = wM,
                     depthM = dM,
                     heightM = hM,
-                    yawDeg = ((rawName.hashCode() and 0x3) * 15).toFloat(),
+                    yawDeg = 0f,
                     label = shortName,
                 )
             }

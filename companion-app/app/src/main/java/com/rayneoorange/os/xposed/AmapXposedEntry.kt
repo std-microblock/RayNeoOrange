@@ -45,7 +45,7 @@ class AmapXposedEntry : IXposedHookLoadPackage {
         const val EXTRA_SOURCE = "source"
         const val EXTRA_TS = "ts"
 
-        private const val LOC_THROTTLE_MS = 220L
+        private const val LOC_THROTTLE_MS = 110L
         private const val MAX_EMIT_POINTS = 600
     }
 

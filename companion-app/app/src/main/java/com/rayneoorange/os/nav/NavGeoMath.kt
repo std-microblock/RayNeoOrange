@@ -339,25 +339,33 @@ object NavGeoMath {
             }
         }
 
-        // Transform real AMap SDK buildings to ego-relative decimeters across full 360° around ego
-        // so turning your head left/right/behind in 3D drone view reveals real surrounding buildings!
+        // Transform real AMap SDK buildings to ego-relative decimeters across full 360° around ego,
+        // keeping a clean >=11m clearance corridor from the route polyline so buildings never clip
+        // across the glowing road or clutter the center view.
         val egoBuildings = sdkBuildings.mapNotNull { b ->
             val (e, n) = toLocalEnMeters(ego, b.center)
             val (xM, zM) = enToEgoMeters(e, n, effectiveHeadingDeg)
             val distSq = xM * xM + zM * zM
-            if (distSq > 135.0 * 135.0 || distSq < 6.0 * 6.0) return@mapNotNull null
+            if (distSq > 135.0 * 135.0 || distSq < 12.0 * 12.0) return@mapNotNull null
+            // Reject buildings sitting directly on top of the active route corridor
+            val onRoute = routeEgo.any { rp ->
+                val dx = xM - rp.xDm * 0.1
+                val dz = zM - rp.zDm * 0.1
+                dx * dx + dz * dz < 11.0 * 11.0
+            }
+            if (onRoute) return@mapNotNull null
             val relYawDeg = wrapAngleDeltaDeg(b.yawDeg - effectiveHeadingDeg)
             distSq to OrangeProtocol.BuildingFootprint(
                 cxDm = (xM * 10.0).roundToInt().coerceIn(-3000, 3000),
                 czDm = (zM * 10.0).roundToInt().coerceIn(-3000, 3000),
-                wDm = (b.widthM * 10f).roundToInt().coerceIn(30, 450),
-                dDm = (b.depthM * 10f).roundToInt().coerceIn(30, 450),
-                hDm = (b.heightM * 10f).roundToInt().coerceIn(50, 800),
+                wDm = (b.widthM * 10f).roundToInt().coerceIn(50, 260),
+                dDm = (b.depthM * 10f).roundToInt().coerceIn(50, 220),
+                hDm = (b.heightM * 10f).roundToInt().coerceIn(60, 420),
                 yawCdeg = (relYawDeg * 100f).roundToInt().coerceIn(-18000, 18000),
             )
         }
             .sortedBy { it.first }
-            .take(OrangeProtocol.MAX_BUILDINGS)
+            .take(10)
             .map { it.second }
 
         // Transform real AMap SDK POIs (shops/landmarks) across full 360° around ego.

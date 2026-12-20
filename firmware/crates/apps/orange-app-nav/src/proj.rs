@@ -24,18 +24,18 @@ use orange_ui::{VIEWPORT_CX, depth};
 pub const NEAR_CLIP_Z: f32 = 2.0;
 
 /// Far clipping plane in camera space (meters) beyond which city geometry is culled.
-pub const FAR_CLIP_Z: f32 = 120.0;
+pub const FAR_CLIP_Z: f32 = 140.0;
 
 /// Distance fog start in camera space (meters).
-pub const FOG_START_M: f32 = 34.0;
+pub const FOG_START_M: f32 = 46.0;
 
 /// Distance fog full fadeout in camera space (meters).
-pub const FOG_END_M: f32 = 108.0;
+pub const FOG_END_M: f32 = 128.0;
 
 /// Aesthetic vertical scale applied to real-world building heights so roofs & street canyons
 /// read cleanly inside the wide `540 × 220` waveguide aspect ratio without intruding into the
 /// top turn header band.
-pub const BUILDING_HEIGHT_SCALE: f32 = 0.38;
+pub const BUILDING_HEIGHT_SCALE: f32 = 0.28;
 
 /// Maximum binocular depth plane (`px`) assigned to 3D city geometry so the world always
 /// remains comfortably behind the `depth::ELEVATED` (`4.0`) focal turn header.
@@ -129,23 +129,23 @@ impl Camera3D {
     pub fn chase_cam(yaw_parallax_deg: f32, eye_sign: f32, parallax_scale: f32) -> Self {
         let wrapped_yaw = wrap_deg_180(yaw_parallax_deg);
         let yaw_rad = wrapped_yaw * (PI / 180.0);
-        // True 3D drone orbit around ego (0, 0, 0) at radius 22m, altitude 16.5m:
-        // At yaw = 0°, camera sits at (0, 16.5, -22) looking toward +Z.
-        // Turning head +90° right orbits drone to (-22, 16.5, 0) looking toward +X (right side buildings!).
-        let orbit_r = 22.0f32;
+        // Elevated 3D drone orbital chase camera around ego (0, 0, 0) at radius 26m, altitude 25m,
+        // pitched down 32° so the route corridor, building footprints/roofs, and surrounding shops
+        // read cleanly without cluttering the narrow 540 × 220 waveguide.
+        let orbit_r = 26.0f32;
         let pos_x_m = -orbit_r * sinf(yaw_rad);
         let pos_z_m = -orbit_r * cosf(yaw_rad);
         Self {
             pos_x_m,
-            pos_y_m: 16.5,
+            pos_y_m: 25.0,
             pos_z_m,
-            pitch_rad: 23.0 * (PI / 180.0),
+            pitch_rad: 32.0 * (PI / 180.0),
             yaw_rad,
-            focal_px: 240.0,
+            focal_px: 235.0,
             cx: VIEWPORT_CX,
-            cy: 148.0,
+            cy: 150.0,
             stereo_half_base_m: 0.42,
-            focus_z_m: 92.0,
+            focus_z_m: 115.0,
             eye_sign: clamp(eye_sign, -1.0, 1.0),
             parallax_scale: clamp(parallax_scale, 0.0, 2.0),
         }

@@ -60,7 +60,7 @@ pub const ANIM_LITE_BANNER: AnimId = anim_id!("nav.lite_banner");
 pub const NEAR_JUNCTION_DIST_M: u32 = 80;
 
 /// Maximum dead-reckoning extrapolation horizon (seconds) between BLE vector frames.
-const MAX_EXTRAPOLATE_S: f32 = 0.45;
+const MAX_EXTRAPOLATE_S: f32 = 0.55;
 
 /// Speed threshold (m/s) above which live navigation is considered actively moving.
 const MOVING_SPEED_EPS_MS: f32 = 0.15;
@@ -428,7 +428,7 @@ impl NavApp {
             }
         };
         self.summary.mode = self.mode;
-        if self.mode != NavDisplayMode::Immersive3D {
+        if self.mode == NavDisplayMode::Lite {
             self.imu_yaw_origin_deg = None;
             self.head_yaw_spring.set_target(0.0);
         }
@@ -480,15 +480,15 @@ impl OrangeApp for NavApp {
 
     fn capabilities(&self) -> AppCapabilities {
         let uses_imu_spatial = self.source != NavSource::Idle
-            && (self.mode == NavDisplayMode::Immersive3D || self.mode_transitioning);
+            && (matches!(self.mode, NavDisplayMode::Immersive3D | NavDisplayMode::Map2D)
+                || self.mode_transitioning);
 
         let demo_moving = self.source == NavSource::Demo && self.frame.speed_cms > 0;
         let active_map_motion = self.source != NavSource::Idle
             && matches!(self.mode, NavDisplayMode::Immersive3D | NavDisplayMode::Map2D)
             && (demo_moving
                 || self.is_live_moving()
-                || (self.mode == NavDisplayMode::Immersive3D
-                    && !self.head_yaw_spring.is_settled(0.05)));
+                || !self.head_yaw_spring.is_settled(0.05));
 
         let continuous_render =
             self.mode_transitioning || self.banner_animating || active_map_motion;
@@ -559,9 +559,10 @@ impl OrangeApp for NavApp {
                 }
             },
             AppInput::ImuMotion { yaw_deg, dt_s, .. } => {
-                // Ignore IMU motion completely in settled Lite/Map2D mode or Idle state.
+                // Ignore IMU motion completely in settled Lite mode or Idle state;
+                // both 3D drone view and 2D map follow head yaw smoothly 1:1.
                 if self.source == NavSource::Idle
-                    || (self.mode != NavDisplayMode::Immersive3D && !self.mode_transitioning)
+                    || (self.mode == NavDisplayMode::Lite && !self.mode_transitioning)
                 {
                     return;
                 }
@@ -630,7 +631,7 @@ impl OrangeApp for NavApp {
                     if self.mode != summary.mode {
                         self.mode = summary.mode;
                         self.mode_transitioning = true;
-                        if self.mode != NavDisplayMode::Immersive3D {
+                        if self.mode == NavDisplayMode::Lite {
                             self.imu_yaw_origin_deg = None;
                             self.head_yaw_spring.set_target(0.0);
                         }
@@ -766,9 +767,9 @@ impl OrangeApp for NavApp {
         self.banner_animating =
             fabsf(banner_val - banner_target) > 1e-3 || fabsf(banner_val - prev_banner) > 1e-4;
 
-        // 3. Advance subtle head-yaw parallax spring only while 3D parallax is active.
+        // 3. Advance head-yaw spring while 3D or 2D head-tracked map is active.
         if self.source == NavSource::Idle
-            || (self.mode != NavDisplayMode::Immersive3D && !self.mode_transitioning)
+            || (self.mode == NavDisplayMode::Lite && !self.mode_transitioning)
         {
             if !self.head_yaw_spring.is_settled(1e-4) || fabsf(self.head_yaw_spring.value()) > 1e-4
             {

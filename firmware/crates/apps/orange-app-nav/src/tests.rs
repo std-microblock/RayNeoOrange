@@ -622,8 +622,8 @@ fn projection_handles_behind_camera_near_plane_and_non_finite_safely() {
     assert!(p.sy >= 0.0 && p.sy <= VIEWPORT_H);
 
     // Points directly behind or on camera plane must return None (zero div-by-zero / NaN)
-    assert!(cam.project_world(0.0, 16.0, -22.0).is_none());
-    assert!(cam.project_world(0.0, 16.0, -22.01).is_none());
+    assert!(cam.project_world(0.0, cam.pos_y_m, cam.pos_z_m).is_none());
+    assert!(cam.project_world(0.0, cam.pos_y_m, cam.pos_z_m - 0.01).is_none());
     assert!(cam.project_world(0.0, 0.0, -100.0).is_none());
     assert!(cam.cam_to_screen(0.0, 0.0, 0.0).is_none());
     assert!(cam.cam_to_screen(10.0, 5.0, -0.0001).is_none());
@@ -2075,8 +2075,47 @@ fn map_2d_mode_renders_top_down_vector_map_and_compass() {
 
     assert_eq!(app.mode(), NavDisplayMode::Map2D);
     assert!((app.map_2d_morph() - 1.0).abs() < 1e-3);
-    assert!(!app.capabilities().uses_imu_spatial);
+    assert!(
+        app.capabilities().uses_imu_spatial,
+        "Map2D must enable IMU spatial tracking so the 2D map rotates with the wearer's head"
+    );
     assert!(!app.capabilities().continuous_render);
+
+    // Turning head +90° right in Map2D must smoothly track head yaw and rotate the 2D map + compass!
+    app.on_input(
+        AppInput::ImuMotion {
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            yaw_rate_dps: 0.0,
+            pitch_rate_dps: 0.0,
+            dt_s: 1.0 / 60.0,
+        },
+        &sys,
+        &mut anim,
+        &mut cmds,
+    );
+    for _ in 0..80 {
+        app.on_input(
+            AppInput::ImuMotion {
+                yaw_deg: 90.0,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+                yaw_rate_dps: 0.0,
+                pitch_rate_dps: 0.0,
+                dt_s: 1.0 / 60.0,
+            },
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        step_frames(&mut app, &sys, &mut anim, 1, 1.0 / 60.0);
+    }
+    assert!(
+        (app.head_yaw_deg() - 90.0).abs() < 3.0,
+        "Map2D head yaw should track full 90° turn, got {}",
+        app.head_yaw_deg()
+    );
 
     let mut backend = MockBackend::new();
     {
@@ -2085,10 +2124,10 @@ fn map_2d_mode_renders_top_down_vector_map_and_compass() {
     }
     backend.assert_all_finite();
 
-    // Must render 2D range rings, compass "N", route/building polygons, ego arrow, and turn header.
+    // Must render compass ring, "N", compass HUD (45° + 90° = 135° 东南), route/building polygons, and no round_caps.
     assert!(
         backend.cmds.iter().any(|c| matches!(c, DrawCmd::StrokeCircle { .. })),
-        "Map2D must draw range rings and compass ring"
+        "Map2D must draw compass ring"
     );
     assert!(
         backend
@@ -2096,6 +2135,13 @@ fn map_2d_mode_renders_top_down_vector_map_and_compass() {
             .iter()
             .any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text == "N")),
         "Map2D must render North compass indicator"
+    );
+    assert!(
+        backend
+            .cmds
+            .iter()
+            .any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text.contains("东南") && text.contains("135°"))),
+        "Map2D compass HUD must reflect heading + head yaw (45° + 90° = 135° 东南)"
     );
     assert!(
         backend.cmds.iter().any(|c| matches!(c, DrawCmd::FillPoly { .. })),

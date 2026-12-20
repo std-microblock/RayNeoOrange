@@ -1324,6 +1324,7 @@ class AmapNavCollector(
 
     private var liveJob: Job? = null
     private var demoJob: Job? = null
+    private var sdkRefreshJob: Job? = null
     private var frameSeq: Int = 0
     @Volatile private var forceResync: Boolean = false
 
@@ -1545,13 +1546,16 @@ class AmapNavCollector(
                 }
 
                 // 3. Refresh real surrounding buildings, shops & current road from ReadyAMapSDK
+                //    ASYNCHRONOUSLY so network queries NEVER stall the 6 Hz BLE vector frame stream!
                 val activeLoc = cachedLocation
                 val mapCtx = if (activeLoc != null && sdkMapEngine != null) {
-                    if (shouldPollRoot) {
-                        sdkMapEngine.refreshContextIfNeeded(activeLoc.point)
-                    } else {
-                        sdkMapEngine.mapContext.value
+                    if (shouldPollRoot && sdkRefreshJob?.isActive != true) {
+                        val centerCopy = activeLoc.point
+                        sdkRefreshJob = scope.launch(Dispatchers.IO) {
+                            sdkMapEngine.refreshContextIfNeeded(centerCopy)
+                        }
                     }
+                    sdkMapEngine.mapContext.value
                 } else {
                     null
                 }
@@ -1659,7 +1663,7 @@ class AmapNavCollector(
                     }
                 }
                 tick++
-                delay(250)
+                delay(160)
             }
         }
     }
@@ -1800,7 +1804,7 @@ class AmapNavCollector(
                 }
 
                 tick++
-                delay(250)
+                delay(160)
             }
         }
     }
