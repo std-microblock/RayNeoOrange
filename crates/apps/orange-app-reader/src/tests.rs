@@ -18,11 +18,12 @@ use orange_ui::{
 
 use crate::{
     BODY_FONT_PX, BOTTOM_PROGRESS_STROKE_W, BOTTOM_PROGRESS_TRACK_ALPHA, BOTTOM_PROGRESS_X0,
-    BOTTOM_PROGRESS_X1, BOTTOM_PROGRESS_Y, CONTENT_X, EDGE_FADE_BOTTOM, EDGE_FADE_TOP,
+    BOTTOM_PROGRESS_X1, BOTTOM_PROGRESS_Y, CONTENT_W, CONTENT_X, EDGE_FADE_BOTTOM, EDGE_FADE_TOP,
     FONT_SIZE_LARGE_PX, FONT_SIZE_SMALL_PX, HUD_ALPHA_AWAKE, HUD_ALPHA_FADED, HUD_FADE_DELAY_S,
     LINE_HEIGHT, MAX_BASE_SPEED_PX_S, MIN_BASE_SPEED_PX_S, PITCH_DOWN_MAX_SPEED_PX_S,
     PITCH_UP_MAX_SPEED_PX_S, ROLL_MAX_SPEED_MULT, ROLL_REWIND_MULT, ReaderApp, ReaderHeadControl,
-    ReaderMode, SAMPLE_CUE_TEXT, TEXT_BUF_CAP, pitch_target_velocity, roll_target_multiplier,
+    ReaderMode, SAMPLE_CUE_TEXT, STANDBY_PROMPT, STANDBY_SUBTITLE, STANDBY_TITLE, TEXT_BUF_CAP,
+    pitch_target_velocity, roll_target_multiplier,
 };
 
 fn hs<const N: usize>(s: &str) -> HString<N> {
@@ -1549,7 +1550,7 @@ fn render_tight_culling_cached_layout_small_font_presets_and_unique_glyph_budget
 
     app.on_enter(&sys);
 
-    // Frame 1: initial layout_dirty == true triggers exact backend rewrap once.
+    // Frame 1: initial layout_dirty == true triggers O(1)-probed fast rewrap once (no per-char SPI NAND reads!).
     let mut b0 = MockBackend::new();
     {
         anim.begin_frame(1.0 / 60.0);
@@ -1559,8 +1560,8 @@ fn render_tight_culling_cached_layout_small_font_presets_and_unique_glyph_budget
     }
     let first_frame_measures = b0.measure_calls.get();
     assert!(
-        first_frame_measures > 50,
-        "expected initial layout_dirty rewrap to measure passage chars, got {first_frame_measures}"
+        (1..=12).contains(&first_frame_measures),
+        "expected O(1) measure_text calls on initial layout_dirty rewrap (<= 12), got {first_frame_measures}"
     );
 
     // Subsequent scrolling frames across all 3 font presets (16, 18, 14 px):
@@ -1651,4 +1652,442 @@ fn render_tight_culling_cached_layout_small_font_presets_and_unique_glyph_budget
             "{expected_sz}px total unique small glyphs ({max_unique_total_small_glyphs}) must stay comfortably inside 315-slot atlas"
         );
     }
+}
+
+/// Realistic proportional SourceHanSansCN / Source Sans Pro width model used to verify that
+/// O(1)-probed line wrapping never overflows `CONTENT_W` on mixed CJK + proportional ASCII text.
+fn source_han_char_width(ch: char, size_px: u8) -> f32 {
+    let sz = f32::from(size_px.max(1));
+    let units = match ch {
+        '\r' | '\n' => 0.0,
+        ' ' | '\u{00A0}' => 250.0,
+        '\t' => 1000.0,
+        'i' | 'l' | 'j' | '.' | ',' | ':' | ';' | '\'' => 260.0,
+        'I' | '|' | '!' => 280.0,
+        'f' | 'r' | 't' | '(' | ')' | '[' | ']' | '{' | '}' | '-' => 340.0,
+        '/' | '\\' | '`' => 370.0,
+        '0'..='9' => 556.0,
+        'a' | 'e' | 'c' | 's' | 'v' | 'x' | 'y' | 'z' | 'k' => 510.0,
+        'b' | 'd' | 'g' | 'h' | 'n' | 'o' | 'p' | 'q' | 'u' => 565.0,
+        'A'..='Z' if !matches!(ch, 'I' | 'M' | 'W') => 695.0,
+        'm' | 'M' => 845.0,
+        'w' => 755.0,
+        'W' => 880.0,
+        '@' => 900.0,
+        '%' => 835.0,
+        '&' => 670.0,
+        c if c.is_ascii() => 540.0,
+        '·' => 500.0,
+        _ => 1000.0,
+    };
+    sz * (units / 1000.0)
+}
+
+#[derive(Default)]
+struct ProportionalFontBackend {
+    measure_calls: Cell<usize>,
+}
+
+impl RenderBackend for ProportionalFontBackend {
+    fn clear(&mut self, _luma: u8) {}
+    fn set_eye(&mut self, _eye_sign: f32, _parallax_scale: f32) {}
+    fn set_depth(&mut self, _depth_px: f32) {}
+    fn set_clip(&mut self, _clip: Option<RectF>) {}
+    fn set_tilt(&mut self, _tilt: Tilt25D) {}
+    fn fill_rect(&mut self, _r: RectF, _radius: f32, _luma: u8, _alpha: u8) {}
+    fn stroke_rect(&mut self, _r: RectF, _radius: f32, _stroke_w: f32, _luma: u8, _alpha: u8) {}
+    fn fill_linear_grad_rect(
+        &mut self,
+        _r: RectF,
+        _radius: f32,
+        _p0: (f32, f32),
+        _p1: (f32, f32),
+        _luma0: u8,
+        _luma1: u8,
+        _alpha0: u8,
+        _alpha1: u8,
+    ) {
+    }
+    fn fill_circle(&mut self, _cx: f32, _cy: f32, _r: f32, _luma: u8, _alpha: u8) {}
+    fn stroke_circle(&mut self, _cx: f32, _cy: f32, _r: f32, _w: f32, _luma: u8, _alpha: u8) {}
+    fn stroke_arc(
+        &mut self,
+        _cx: f32,
+        _cy: f32,
+        _r: f32,
+        _start_rad: f32,
+        _sweep_rad: f32,
+        _stroke_w: f32,
+        _luma: u8,
+        _alpha: u8,
+    ) {
+    }
+    fn stroke_line(
+        &mut self,
+        _x0: f32,
+        _y0: f32,
+        _x1: f32,
+        _y1: f32,
+        _stroke_w: f32,
+        _round_caps: bool,
+        _luma: u8,
+        _alpha: u8,
+    ) {
+    }
+    fn fill_poly(&mut self, _pts: &[(f32, f32)], _luma: u8, _alpha: u8) {}
+    fn stroke_polyline(&mut self, _pts: &[(f32, f32)], _w: f32, _closed: bool, _l: u8, _a: u8) {}
+    fn draw_icon(
+        &mut self,
+        _icon: Icon,
+        _cx: f32,
+        _cy: f32,
+        _size: f32,
+        _rot_rad: f32,
+        _luma: u8,
+        _alpha: u8,
+    ) {
+    }
+    fn draw_text(
+        &mut self,
+        _text: &str,
+        _x: f32,
+        _y: f32,
+        _size_px: u8,
+        _luma: u8,
+        _alpha: u8,
+        _align: TextAlign,
+    ) {
+    }
+    fn draw_text_sweep(
+        &mut self,
+        _text: &str,
+        _x: f32,
+        _y: f32,
+        _size_px: u8,
+        _progress_01: f32,
+        _feather_px: f32,
+        _bright_luma: u8,
+        _dim_luma: u8,
+        _alpha: u8,
+        _align: TextAlign,
+    ) {
+    }
+    fn measure_text(&self, text: &str, size_px: u8) -> (f32, f32) {
+        self.measure_calls.set(self.measure_calls.get() + 1);
+        let mut w = 0.0f32;
+        for ch in text.chars() {
+            w += source_han_char_width(ch, size_px);
+        }
+        (w, f32::from(size_px))
+    }
+    fn apply_radial_dim(&mut self, _cx: f32, _cy: f32, _outer_r: f32, _inner: f32, _a: u8) {}
+    fn apply_edge_fade(&mut self, _left: f32, _right: f32, _top: f32, _bottom: f32) {}
+}
+
+#[test]
+fn fast_rewrap_uses_o1_measure_text_calls_for_long_cjk_and_ascii_passage() {
+    let mut app = ReaderApp::new_standby();
+    let sys = SystemSnapshot {
+        font_ready: true,
+        ..SystemSnapshot::default()
+    };
+    let mut anim = DefaultAnimBank::new();
+    let mut hits: HitTable<32> = HitTable::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    // Stream a ~2.2 KiB mixed Chinese + full-variety ASCII passage (> 550 CJK chars + ASCII!).
+    app.on_protocol(
+        &AppPayload::Reader(ReaderMessage::Meta(BookMeta {
+            book_id: 108,
+            total_bytes: 4096,
+            cur_offset: 0,
+            title: hs("《深空巡航日志与遥远星海观测全集》"),
+            chapter: hs("Chapter 12 · 2026 轨道跃迁"),
+        })),
+        &sys,
+        &mut cmds,
+    );
+    cmds.clear();
+
+    let para_a = "　　星舰 RayNeo-X3 在 2026 年完成了第 42 次轨道校准，主控屏幕亮起幽绿波导微光：Signal=98.6%, Δv=142.5m/s，所有航道参数全部锁定。远方银河如一条静默的河流，缓缓横贯黑暗深空。\n";
+    let para_b = "　　“如果光年之外存在回声，那一定是某位守望者写下的注脚。”日志编号 LOG_07/A-Z (WWW@orbit.io) 记录着每一次微小的脉冲波动，字里行间透出沉静与克制。\n";
+    let mut offset = 0u32;
+    for i in 0..10u32 {
+        let s = if (i & 1) == 0 { para_a } else { para_b };
+        let chunk = AppPayload::Reader(ReaderMessage::Chunk(BookTextChunk {
+            book_id: 108,
+            offset,
+            text: hs(s),
+        }));
+        offset += s.len() as u32;
+        app.on_protocol(&chunk, &sys, &mut cmds);
+    }
+
+    let cjk_count = app
+        .text()
+        .chars()
+        .filter(|&c| crate::wrap::is_cjk_breakable(c))
+        .count();
+    let ascii_count = app.text().chars().filter(char::is_ascii).count();
+    assert!(
+        cjk_count >= 500,
+        "test passage must have >= 500 CJK chars, got {cjk_count}"
+    );
+    assert!(
+        ascii_count >= 150,
+        "test passage must include rich ASCII mix, got {ascii_count}"
+    );
+
+    // Frame 1 cold wrap on proportional SourceHanSansCN metrics: O(1) measure_text calls (<= 20)!
+    let mut b1 = ProportionalFontBackend::default();
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut p = StereoPainter::new(&mut b1);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    let frame1_calls = b1.measure_calls.get();
+    assert!(
+        frame1_calls <= 20,
+        "wrapping {cjk_count} CJK + {ascii_count} ASCII chars must invoke measure_text O(1) times (<= 20), got {frame1_calls}"
+    );
+    assert!(app.line_count() >= 25);
+
+    // Verify EVERY wrapped line fits cleanly inside CONTENT_W across all 3 font presets (16, 18, 14 px)!
+    for &expected_sz in &[BODY_FONT_PX, FONT_SIZE_LARGE_PX, FONT_SIZE_SMALL_PX] {
+        if app.font_size_px() != expected_sz {
+            app.cycle_font_size();
+            let mut bf = ProportionalFontBackend::default();
+            anim.begin_frame(1.0 / 60.0);
+            let mut p = StereoPainter::new(&mut bf);
+            app.render(&mut p, &sys, &mut anim, &mut hits);
+            anim.end_frame();
+            assert!(
+                bf.measure_calls.get() <= 20,
+                "font-size rewrap @ {expected_sz}px must invoke measure_text <= 20 times, got {}",
+                bf.measure_calls.get()
+            );
+        }
+
+        for idx in 0..app.line_count() {
+            let line = app.line_text(idx).unwrap();
+            let actual_w: f32 = line
+                .chars()
+                .map(|ch| source_han_char_width(ch, expected_sz))
+                .sum();
+            let ends_with_closing = line.chars().last().is_some_and(|c| {
+                matches!(
+                    c,
+                    '，' | '。' | '！' | '？' | '、' | '；' | '：' | '）' | '】' | '》' | '」'
+                        | '』' | '”' | '’' | '…' | '—' | ',' | '.' | '!' | '?' | ';' | ':' | ')'
+                        | ']'
+                )
+            });
+            let max_allowed = if ends_with_closing {
+                CONTENT_W + 4.0
+            } else {
+                CONTENT_W + 0.5
+            };
+            assert!(
+                actual_w <= max_allowed,
+                "wrapped line {idx} @ {expected_sz}px overflowed column ({actual_w:.1} > {max_allowed:.1}): {line:?}"
+            );
+        }
+    }
+
+    // Frame 2 steady render must NOT re-wrap (`<= 4` measure_text calls).
+    let mut b2 = ProportionalFontBackend::default();
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut p = StereoPainter::new(&mut b2);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    assert!(
+        b2.measure_calls.get() <= 4,
+        "steady frame must not re-wrap, got {} measure_text calls",
+        b2.measure_calls.get()
+    );
+
+    // Appending another chunk at the same font size reuses cached ASCII probes (<= 8 calls)!
+    let extra = AppPayload::Reader(ReaderMessage::Chunk(BookTextChunk {
+        book_id: 108,
+        offset,
+        text: hs(para_a),
+    }));
+    app.on_protocol(&extra, &sys, &mut cmds);
+    let mut b3 = ProportionalFontBackend::default();
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut p = StereoPainter::new(&mut b3);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    assert!(
+        b3.measure_calls.get() <= 4,
+        "incremental chunk rewrap at same font size should reuse cached probes (<= 4), got {}",
+        b3.measure_calls.get()
+    );
+}
+
+#[test]
+fn new_standby_starts_clean_without_fake_novel_and_transitions_on_legado_sync() {
+    let mut app = ReaderApp::new_standby();
+    let sys = SystemSnapshot {
+        font_ready: true,
+        ..SystemSnapshot::default()
+    };
+    let mut anim = DefaultAnimBank::new();
+    let mut hits: HitTable<32> = HitTable::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut dirty = DirtyTracker::new();
+
+    // 1. Standby starts completely clean: no fake offline sample novel, zero idle wakeups.
+    assert!(app.is_standby());
+    assert!(!app.is_sample());
+    assert_eq!(app.title(), STANDBY_TITLE);
+    assert!(app.chapter().is_empty());
+    assert!(app.text().is_empty());
+    assert_eq!(app.line_count(), 0);
+    assert_eq!(app.progress_permille(), 0);
+    let caps = app.capabilities();
+    assert!(!caps.continuous_render);
+    assert!(!caps.uses_imu_spatial);
+    assert!(!caps.imu_pointer);
+    assert!(!caps.allow_nod_confirm);
+
+    // Entering, receiving controls, and ticking in standby stays rock-steady with zero ShellCmds.
+    app.on_enter(&sys);
+    let standby_hash = hash_of(&app);
+    dirty.update(standby_hash, false, app.capabilities().continuous_render);
+    dirty.mark_rendered();
+
+    app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
+    app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+    app.on_input(AppInput::CrownRotate(2), &sys, &mut anim, &mut cmds);
+    app.on_input(AppInput::NodConfirm, &sys, &mut anim, &mut cmds);
+    app.on_input(imu_motion(-15.0, 12.0, 0.05), &sys, &mut anim, &mut cmds);
+    for _ in 0..20 {
+        app.tick(0.25, &sys, &mut anim, &mut cmds);
+    }
+    assert!(app.is_standby());
+    assert!(cmds.is_empty(), "standby must not emit spurious BLE commands");
+    assert_eq!(hash_of(&app), standby_hash);
+    dirty.update(
+        hash_of(&app),
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    assert!(
+        !dirty.needs_render(),
+        "standby must clock-gate with zero redraws"
+    );
+
+    // 2. Render standby: crisp Chinese Legado prompt, zero cards, zero fake novel chapters, zero measure_text!
+    let mut b_standby = MockBackend::new();
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut p = StereoPainter::new(&mut b_standby);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    assert_eq!(b_standby.rect_count(), 0);
+    assert!(!anim.has_active());
+    assert_eq!(b_standby.measure_calls.get(), 0);
+    assert!(
+        b_standby
+            .cmds
+            .iter()
+            .any(|c| matches!(c, MockCmd::DrawIcon { icon: Icon::AppReader, .. }))
+    );
+    assert!(b_standby.text_cmds().any(|(t, ..)| t == STANDBY_TITLE));
+    assert!(b_standby.text_cmds().any(|(t, ..)| t == STANDBY_PROMPT));
+    assert!(b_standby.text_cmds().any(|(t, ..)| t == STANDBY_SUBTITLE));
+    assert!(
+        !b_standby
+            .text_cmds()
+            .any(|(t, ..)| t.contains("三体") || t.contains("第三章") || t == SAMPLE_CUE_TEXT),
+        "standby must never display fake offline sample novel text"
+    );
+
+    // 3. Legado Meta arrives -> leaves standby, requests initial chunk, enables head control!
+    app.on_protocol(
+        &AppPayload::Reader(ReaderMessage::Meta(BookMeta {
+            book_id: 901,
+            total_bytes: 1_500,
+            cur_offset: 0,
+            title: hs("《诡秘之主》"),
+            chapter: hs("第一章 绯红"),
+        })),
+        &sys,
+        &mut cmds,
+    );
+    assert!(!app.is_standby());
+    assert!(!app.is_sample());
+    assert_eq!(app.book_id(), 901);
+    assert_eq!(app.title(), "《诡秘之主》");
+    assert_eq!(app.chapter(), "第一章 绯红");
+    assert!(app.capabilities().uses_imu_spatial);
+    assert_ne!(hash_of(&app), standby_hash);
+    assert!(matches!(
+        cmds.first(),
+        Some(ShellCmd::RequestReaderChunk {
+            book_id: 901,
+            offset: 0
+        })
+    ));
+    cmds.clear();
+
+    // 4. Legado Chunk arrives -> renders real synced chapters cleanly with zero sample cue!
+    app.on_protocol(
+        &AppPayload::Reader(ReaderMessage::Chunk(BookTextChunk {
+            book_id: 901,
+            offset: 0,
+            text: hs("　　痛！好痛！头好痛！\n　　光怪陆离满是低语的梦境迅速破碎，熟睡中的周明瑞只觉脑袋抽痛异常，仿佛被人用棒子狠狠抡了一下。\n"),
+        })),
+        &sys,
+        &mut cmds,
+    );
+    assert!(app.line_count() >= 3);
+
+    let mut b_active = MockBackend::new();
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut p = StereoPainter::new(&mut b_active);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    assert!(b_active.measure_calls.get() <= 12);
+    assert!(
+        b_active
+            .text_cmds()
+            .any(|(t, ..)| t == "《诡秘之主》 · 第一章 绯红")
+    );
+    assert!(
+        b_active
+            .text_cmds()
+            .any(|(t, ..)| t.contains("痛！好痛！"))
+    );
+    assert!(
+        !b_active
+            .text_cmds()
+            .any(|(t, ..)| t == STANDBY_PROMPT || t == SAMPLE_CUE_TEXT)
+    );
+
+    // 5. Chunk-first arrival directly on a fresh standby instance also transitions cleanly!
+    let mut app_chunk_first = ReaderApp::new_standby();
+    assert!(app_chunk_first.is_standby());
+    app_chunk_first.on_protocol(
+        &AppPayload::Reader(ReaderMessage::Chunk(BookTextChunk {
+            book_id: 902,
+            offset: 0,
+            text: hs("第一行贴耳流转章节内容\n第二行贴耳流转章节内容"),
+        })),
+        &sys,
+        &mut cmds,
+    );
+    assert!(!app_chunk_first.is_standby());
+    assert!(!app_chunk_first.is_sample());
+    assert_eq!(app_chunk_first.book_id(), 902);
+    assert_eq!(app_chunk_first.line_count(), 2);
 }

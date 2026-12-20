@@ -33,12 +33,13 @@ impl Default for OrangeAppSet {
 
 impl OrangeAppSet {
     /// Construct a fresh [`OrangeAppSet`] with all 5 built-in OS applications initialized
-    /// (`NavApp` and `MusicApp` start in honest standby mode until live Companion packets arrive).
+    /// (`NavApp`, `ReaderApp`, and `MusicApp` start in honest standby mode until live Companion
+    /// packets arrive).
     pub fn new() -> Self {
         Self {
             hub: HubApp::new(),
             nav: NavApp::new_standby(),
-            reader: ReaderApp::new(),
+            reader: ReaderApp::new_standby(),
             music: MusicApp::new_standby(),
             settings: SettingsApp::new(),
         }
@@ -51,7 +52,7 @@ impl OrangeAppSet {
         unsafe {
             core::ptr::addr_of_mut!((*ptr).hub).write(HubApp::new());
             core::ptr::addr_of_mut!((*ptr).nav).write(NavApp::new_standby());
-            core::ptr::addr_of_mut!((*ptr).reader).write(ReaderApp::new());
+            core::ptr::addr_of_mut!((*ptr).reader).write(ReaderApp::new_standby());
             core::ptr::addr_of_mut!((*ptr).music).write(MusicApp::new_standby());
             core::ptr::addr_of_mut!((*ptr).settings).write(SettingsApp::new());
             slot.assume_init_mut()

@@ -1631,9 +1631,10 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
 
     let fb = take_stereo_buffers().expect("stereo buffers already taken");
     let mut gfx = init_graphics_buffers().expect("graphics buffers already taken");
-    // Cap per-frame cold glyph rasterizations so brand-new CJK screens hydrate cleanly across
-    // 2-4 frames at ~60 FPS instead of stalling a single frame for >80 ms.
-    gfx.atlas.set_max_misses_per_frame(28);
+    // Cap per-frame cold glyph rasterizations to 16 so cold-opening a dense CJK page (such as
+    // synced Legado text or notifications) stays smooth at ~60 Hz with progressive reveal over
+    // a few frames instead of stalling a single frame with multi-hundred-ms SPI NAND spikes.
+    gfx.atlas.set_max_misses_per_frame(16);
 
     orange_boot::watchdog_feed();
     let mut gpu_opt = match Gpu25DCanvas::init() {

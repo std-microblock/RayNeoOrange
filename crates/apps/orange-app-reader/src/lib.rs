@@ -84,6 +84,12 @@ pub const HEADER_FONT_PX: u8 = 12;
 pub const HUD_FONT_PX: u8 = 11;
 /// Honest footer cue displayed whenever the built-in offline sample passage is active.
 pub const SAMPLE_CUE_TEXT: &str = "示例样章 · 可在手机导入 TXT";
+/// App title displayed in clean standby mode before any Legado book is synced.
+pub const STANDBY_TITLE: &str = "阅读";
+/// Primary centered prompt displayed in clean standby mode.
+pub const STANDBY_PROMPT: &str = "等待手机同步 Legado 阅读";
+/// Concise secondary guidance displayed beneath the standby prompt.
+pub const STANDBY_SUBTITLE: &str = "打开阅读 App 并贴耳流转";
 
 /// Top header vertical center (`14.0 px`).
 const HEADER_Y: f32 = 14.0;
@@ -205,6 +211,12 @@ const MODE_FLASH_DURATION_S: f32 = 1.2;
 const FONT_FLASH_DURATION_S: f32 = 1.0;
 /// Default assumed CJK character width at `BODY_FONT_PX` before backend measurement.
 const DEFAULT_CJK_WIDTH: f32 = BODY_FONT_PX as f32;
+/// Small conservative horizontal margin (`0.98 * CONTENT_W = 372.4 px`) so fast O(1)-probed
+/// wrapped lines never overflow the reading column even with proportional ASCII variance or
+/// hanging CJK closing punctuation.
+const WRAP_SAFETY_MARGIN: f32 = 0.98;
+/// Number of representative ASCII width probe classes cached per font size (`" "`, `"/"`, `"0"`, `"n"`, `"O"`, `"W"`).
+const ASCII_PROBE_COUNT: usize = 6;
 
 /// Head-motion reading control modes for [`ReaderApp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -266,6 +278,7 @@ pub fn roll_target_multiplier(roll_deg: f32) -> f32 {
 #[derive(Debug, Clone)]
 pub struct ReaderApp {
     // --- Book & sliding UTF-8 text buffer ---
+    standby: bool,
     is_sample: bool,
     book_id: u32,
     total_bytes: u32,
@@ -281,6 +294,8 @@ pub struct ReaderApp {
     layout_dirty: bool,
     last_font_ready: bool,
     last_cjk_width: f32,
+    cached_ascii_size_px: u8,
+    cached_ascii_probes: [f32; ASCII_PROBE_COUNT],
     text_revision: u32,
 
     // --- Reading mode & smooth subpixel scroll state ---
@@ -322,13 +337,36 @@ impl Default for ReaderApp {
 
 impl ReaderApp {
     /// Create a new [`ReaderApp`] preloaded with the built-in offline Chinese sample chapter.
+    ///
+    /// Preserved for desktop simulator and unit tests; real glasses firmware uses
+    /// [`Self::new_standby`].
     pub fn new() -> Self {
-        let mut app = Self {
-            is_sample: true,
+        Self::new_demo()
+    }
+
+    /// Create a new [`ReaderApp`] preloaded with the built-in offline Chinese sample chapter
+    /// (`《三体》 · 第三章`) for desktop simulation and unit tests.
+    pub fn new_demo() -> Self {
+        let mut app = Self::new_standby();
+        app.load_sample_passage();
+        app
+    }
+
+    /// Create a new [`ReaderApp`] in clean standby mode with no built-in offline sample novel.
+    ///
+    /// Intended for real glasses firmware so 《阅读》 displays a calm Chinese standby prompt
+    /// (`"等待手机同步 Legado 阅读"`) with zero fake novel chapters and zero idle GPU/IMU wakeups
+    /// until live [`ReaderMessage::Meta`] / [`ReaderMessage::Chunk`] packets arrive from Companion.
+    pub fn new_standby() -> Self {
+        let mut title = String::new();
+        let _ = title.push_str(STANDBY_TITLE);
+        Self {
+            standby: true,
+            is_sample: false,
             book_id: 0,
             total_bytes: 0,
             buf_start_offset: 0,
-            title: String::new(),
+            title,
             chapter: String::new(),
             cached_header: String::new(),
             header_dirty: true,
@@ -336,9 +374,11 @@ impl ReaderApp {
             text_len: 0,
             lines: Vec::new(),
             font_size_px: BODY_FONT_PX,
-            layout_dirty: true,
+            layout_dirty: false,
             last_font_ready: false,
             last_cjk_width: DEFAULT_CJK_WIDTH,
+            cached_ascii_size_px: 0,
+            cached_ascii_probes: [0.0; ASCII_PROBE_COUNT],
             text_revision: 1,
 
             mode: ReaderMode::PitchFollow,
@@ -366,13 +406,12 @@ impl ReaderApp {
             progress_cooldown_s: 0.0,
             requested_offset: None,
             chunk_req_cooldown_s: 0.0,
-        };
-        app.load_sample_passage();
-        app
+        }
     }
 
     /// Load the built-in poetic Chinese sample passage so 《阅读》 works immediately offline.
     fn load_sample_passage(&mut self) {
+        self.standby = false;
         self.is_sample = true;
         self.book_id = 0;
         self.buf_start_offset = 0;
@@ -436,6 +475,11 @@ impl ReaderApp {
     #[inline]
     pub const fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    #[inline]
+    pub const fn is_standby(&self) -> bool {
+        self.standby
     }
 
     #[inline]
@@ -550,6 +594,9 @@ impl ReaderApp {
     /// Returns `true` only when vertical text motion is genuinely advancing (excluding roll
     /// pause plateaus and boundary-clamped top/EOF stalls so GPU & display clocks can sleep).
     fn needs_continuous_render(&self) -> bool {
+        if self.standby {
+            return false;
+        }
         if self.is_crown_scrolling() {
             return true;
         }
@@ -781,7 +828,12 @@ impl ReaderApp {
         self.scroll_y = clamp(self.scroll_y, 0.0, self.max_scroll_y());
     }
 
-    fn rewrap_with_backend<B: RenderBackend>(&mut self, backend: &B) {
+    fn rewrap_with_backend<B: RenderBackend>(&mut self, backend: &B, cjk_adv: f32) {
+        if self.text_len == 0 {
+            self.lines.clear();
+            self.scroll_y = 0.0;
+            return;
+        }
         let lh = self.line_height();
         // Capture current top-line byte anchor before re-wrapping so reading position never jumps.
         let anchor: Option<(u16, f32)> = if self.scroll_y > 0.0 && !self.lines.is_empty() {
@@ -793,11 +845,15 @@ impl ReaderApp {
             None
         };
 
+        let mut metrics =
+            FastWrapMetrics::from_cjk(self.font_size_px, cjk_adv, self.cached_ascii_probes);
         let mut lines = Vec::new();
         {
             let text = self.text();
-            wrap::wrap_lines_with_backend(backend, text, CONTENT_W, self.font_size_px, &mut lines);
+            wrap_lines_fast(backend, &mut metrics, text, CONTENT_W, &mut lines);
         }
+        self.cached_ascii_probes = metrics.ascii_probes;
+        self.cached_ascii_size_px = self.font_size_px;
         self.lines = lines;
 
         if let Some((anchor_byte, frac)) = anchor {
@@ -908,12 +964,12 @@ impl ReaderApp {
 
         self.rewrap_estimated();
         self.layout_dirty = true;
-        self.header_dirty = true;
         self.text_revision = self.text_revision.wrapping_add(1);
     }
 
     fn handle_book_meta(&mut self, meta: &BookMeta, cmds: &mut ShellCmdQueue) {
-        let same_book_in_window = !self.is_sample
+        let same_book_in_window = !self.standby
+            && !self.is_sample
             && self.book_id == meta.book_id
             && meta.cur_offset >= self.buf_start_offset
             && meta.cur_offset <= self.buf_end_offset()
@@ -928,8 +984,13 @@ impl ReaderApp {
             return;
         }
 
-        // New book, replacing offline sample, or seeking outside current sliding window.
+        // New book, transitioning out of standby / offline sample, or seeking outside window.
+        let was_standby = self.standby;
+        self.standby = false;
         self.is_sample = false;
+        if was_standby {
+            self.needs_pitch_calibration = true;
+        }
         self.book_id = meta.book_id;
         self.total_bytes = meta.total_bytes;
         self.buf_start_offset = meta.cur_offset;
@@ -963,8 +1024,10 @@ impl ReaderApp {
     }
 
     fn handle_book_chunk(&mut self, chunk: &BookTextChunk) {
-        if self.is_sample {
-            // Seamlessly switch from offline sample into streamed Companion book even if Chunk arrives first.
+        if self.is_sample || self.standby {
+            // Seamlessly switch from standby or offline sample into streamed Companion book
+            // even if Chunk arrives before Meta.
+            self.standby = false;
             self.is_sample = false;
             self.book_id = chunk.book_id;
             self.buf_start_offset = chunk.offset;
@@ -973,8 +1036,10 @@ impl ReaderApp {
             self.scroll_y = 0.0;
             self.scroll_velocity = 0.0;
             self.crown_scroll_spring.snap(0.0);
+            self.needs_pitch_calibration = true;
             self.total_bytes = chunk.offset.saturating_add(chunk.text.len() as u32);
             self.last_reported_permille = 0;
+            self.header_dirty = true;
         } else if chunk.book_id != self.book_id {
             // Ignore stale chunk from a different book.
             return;
@@ -1140,7 +1205,7 @@ impl ReaderApp {
     }
 
     fn maybe_emit_telemetry(&mut self, cmds: &mut ShellCmdQueue) {
-        if self.is_sample {
+        if self.is_sample || self.standby {
             return;
         }
 
@@ -1185,6 +1250,43 @@ impl ReaderApp {
     }
 
     // --- Rendering helpers ---
+
+    /// Render a crisp, de-cardified Chinese standby screen when no Legado book is synced yet.
+    fn render_standby<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>) {
+        painter.with_abs_depth(depth::CHROME, |p| {
+            p.draw_text(
+                STANDBY_TITLE,
+                CONTENT_X,
+                HEADER_Y,
+                HEADER_FONT_PX,
+                luma::DIM,
+                170,
+                TextAlign::Left,
+            );
+        });
+
+        painter.with_abs_depth(depth::SURFACE, |p| {
+            p.draw_icon(Icon::AppReader, VIEWPORT_CX, 88.0, 24.0, 0.0, luma::DIM, 195);
+            p.draw_text(
+                STANDBY_PROMPT,
+                VIEWPORT_CX,
+                122.0,
+                BODY_FONT_PX,
+                luma::TEXT,
+                215,
+                TextAlign::Center,
+            );
+            p.draw_text(
+                STANDBY_SUBTITLE,
+                VIEWPORT_CX,
+                146.0,
+                HEADER_FONT_PX,
+                luma::DIM,
+                170,
+                TextAlign::Center,
+            );
+        });
+    }
 
     fn render_body<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>) {
         let clip_top = HEADER_HAIRLINE_Y + 1.0;
@@ -1725,6 +1827,14 @@ impl OrangeApp for ReaderApp {
 
     #[inline]
     fn capabilities(&self) -> AppCapabilities {
+        if self.standby {
+            return AppCapabilities {
+                imu_pointer: false,
+                uses_imu_spatial: false,
+                continuous_render: false,
+                allow_nod_confirm: false,
+            };
+        }
         AppCapabilities {
             imu_pointer: false,
             uses_imu_spatial: true,
@@ -1760,6 +1870,9 @@ impl OrangeApp for ReaderApp {
         _anim: &mut DefaultAnimBank,
         cmds: &mut ShellCmdQueue,
     ) {
+        if self.standby {
+            return;
+        }
         match input {
             AppInput::CrownPress => {
                 self.set_mode(self.mode.toggle());
@@ -1870,7 +1983,7 @@ impl OrangeApp for ReaderApp {
         _anim: &mut DefaultAnimBank,
         cmds: &mut ShellCmdQueue,
     ) {
-        if !dt_s.is_finite() || dt_s <= 0.0 {
+        if self.standby || !dt_s.is_finite() || dt_s <= 0.0 {
             return;
         }
         let hud_dt_raw = clamp(dt_s, 0.0, MAX_HUD_DT_S);
@@ -1887,6 +2000,7 @@ impl OrangeApp for ReaderApp {
     }
 
     fn state_hash(&self, hasher: &mut StateHasher) {
+        hasher.write_bool(self.standby);
         hasher.write_u8(self.mode as u8);
         hasher.write_bool(self.paused);
         hasher.write_bool(self.is_sample);
@@ -1934,24 +2048,35 @@ impl OrangeApp for ReaderApp {
         anim: &mut DefaultAnimBank,
         _hits: &mut HitTable<32>,
     ) {
+        if self.standby {
+            self.render_standby(painter);
+            return;
+        }
+
         // Lazily refine pre-wrapped line table ONLY when text, font size, or font metrics change
-        // (never on steady-state or scrolling frames).
+        // (never on steady-state or scrolling frames). Measure `"中"` once to anchor CJK em-width
+        // without per-character SPI NAND `cmap`/`hmtx` lookups across the whole text buffer.
         let font_ready_changed = self.last_font_ready != sys.font_ready;
-        let measured_cjk = painter.measure_text("汉", self.font_size_px).0;
+        let measured_cjk = painter.measure_text("中", self.font_size_px).0;
+        let sz_f = f32::from(self.font_size_px.max(1));
         let effective_cjk = if measured_cjk.is_finite() && measured_cjk > 1.0 {
-            measured_cjk
+            measured_cjk.max(sz_f * 0.85)
         } else {
-            f32::from(self.font_size_px)
+            sz_f
         };
-        if self.layout_dirty
-            || font_ready_changed
-            || libm::fabsf(effective_cjk - self.last_cjk_width) > 0.25
-        {
-            self.rewrap_with_backend(painter.backend());
+        let cjk_changed = libm::fabsf(effective_cjk - self.last_cjk_width) > 0.25;
+        if self.layout_dirty || font_ready_changed || cjk_changed {
+            if font_ready_changed || cjk_changed || self.cached_ascii_size_px != self.font_size_px {
+                self.cached_ascii_probes = [0.0; ASCII_PROBE_COUNT];
+                self.cached_ascii_size_px = self.font_size_px;
+            }
+            self.rewrap_with_backend(painter.backend(), effective_cjk);
             self.last_font_ready = sys.font_ready;
             self.last_cjk_width = effective_cjk;
             self.layout_dirty = false;
-            self.header_dirty = true;
+            if font_ready_changed || cjk_changed {
+                self.header_dirty = true;
+            }
         }
 
         if self.header_dirty {
@@ -2023,21 +2148,355 @@ fn truncate_utf8_len(s: &str, max_bytes: usize) -> usize {
     end
 }
 
-/// Truncate `label` in-place with an ellipsis (`…`) if its measured width exceeds `max_w`.
+/// Truncate `label` in-place with an ellipsis (`…`) if its width exceeds `max_w`, using
+/// O(1) representative probes (`"中"` + lazy ASCII classes) instead of per-character NAND reads.
 fn truncate_to_width<const N: usize, B: RenderBackend>(
     backend: &B,
     label: &mut String<N>,
     size_px: u8,
     max_w: f32,
 ) {
-    let cur_w = backend.measure_text(label.as_str(), size_px).0;
-    if !cur_w.is_finite() || cur_w <= 0.0 || cur_w <= max_w {
+    if label.is_empty() || !max_w.is_finite() || max_w <= 0.0 {
         return;
     }
-    let ellipsis_w = backend.measure_text("…", size_px).0.max(6.0);
-    let target_w = (max_w - ellipsis_w).max(16.0);
-    while !label.is_empty() && backend.measure_text(label.as_str(), size_px).0 > target_w {
-        let _ = label.pop();
+    let mut metrics = FastWrapMetrics::measure_new(backend, size_px);
+    let mut total_w = 0.0f32;
+    for ch in label.chars() {
+        total_w += metrics.char_width(backend, ch);
     }
+    if total_w <= max_w {
+        return;
+    }
+    let ellipsis_w = metrics.cjk_adv.max(6.0);
+    let target_w = (max_w - ellipsis_w).max(16.0);
+    let mut acc_w = 0.0f32;
+    let mut cut_byte = 0usize;
+    for (byte_idx, ch) in label.char_indices() {
+        let adv = metrics.char_width(backend, ch);
+        if acc_w + adv > target_w {
+            break;
+        }
+        acc_w += adv;
+        cut_byte = byte_idx + ch.len_utf8();
+    }
+    label.truncate(cut_byte);
     let _ = label.push('…');
+}
+
+const PROBE_SPACE: usize = 0;
+const PROBE_NARROW: usize = 1;
+const PROBE_DIGIT: usize = 2;
+const PROBE_LOWER: usize = 3;
+const PROBE_UPPER: usize = 4;
+const PROBE_WIDE: usize = 5;
+
+const ASCII_PROBE_STRS: [&str; ASCII_PROBE_COUNT] = [" ", "/", "0", "n", "O", "W"];
+const ASCII_PROBE_CHARS: [char; ASCII_PROBE_COUNT] = [' ', '/', '0', 'n', 'O', 'W'];
+
+/// O(1)-measurement advance estimator for zero-freeze CJK + ASCII line wrapping.
+///
+/// Anchors every fullwidth CJK ideograph / Kana / Hangul / fullwidth punctuation mark to a single
+/// `"中"` measurement (every CJK glyph in `SourceHanSansCN` is strictly `1.0 em`) and lazily
+/// probes at most 6 representative ASCII buckets only when characters from those buckets appear.
+#[derive(Debug, Clone, Copy)]
+struct FastWrapMetrics {
+    size_px: u8,
+    cjk_adv: f32,
+    ascii_probes: [f32; ASCII_PROBE_COUNT],
+}
+
+impl FastWrapMetrics {
+    #[inline]
+    fn from_cjk(size_px: u8, cjk_adv: f32, ascii_probes: [f32; ASCII_PROBE_COUNT]) -> Self {
+        let sz = f32::from(size_px.max(1));
+        let cjk_adv = if cjk_adv.is_finite() && cjk_adv > 1.0 {
+            cjk_adv.max(sz * 0.85)
+        } else {
+            sz
+        };
+        Self {
+            size_px: size_px.max(1),
+            cjk_adv,
+            ascii_probes,
+        }
+    }
+
+    #[inline]
+    fn measure_new<B: RenderBackend>(backend: &B, size_px: u8) -> Self {
+        let measured = backend.measure_text("中", size_px).0;
+        Self::from_cjk(size_px, measured, [0.0; ASCII_PROBE_COUNT])
+    }
+
+    #[inline]
+    fn probe_bucket<B: RenderBackend>(&mut self, backend: &B, bucket: usize) -> f32 {
+        let cached = self.ascii_probes[bucket];
+        if cached > 0.0 {
+            return cached;
+        }
+        let w = backend
+            .measure_text(ASCII_PROBE_STRS[bucket], self.size_px)
+            .0;
+        let adv = if w.is_finite() && w > 0.25 {
+            w
+        } else {
+            wrap::estimated_char_width(ASCII_PROBE_CHARS[bucket], self.size_px)
+        };
+        self.ascii_probes[bucket] = adv;
+        adv
+    }
+
+    #[inline]
+    fn char_width<B: RenderBackend>(&mut self, backend: &B, ch: char) -> f32 {
+        let cp = ch as u32;
+        if ch == '\r' || ch == '\n' {
+            return 0.0;
+        }
+        if ch == '\t' {
+            return self.probe_bucket(backend, PROBE_SPACE) * 4.0;
+        }
+        if cp < 0x20 {
+            return 0.0;
+        }
+        if cp <= 0x7E {
+            let bucket = match ch {
+                ' ' => PROBE_SPACE,
+                'i' | 'l' | 'I' | 'j' | 'f' | 'r' | 't' | '!' | '.' | ',' | ':' | ';' | '\''
+                | '|' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '/' | '\\' => PROBE_NARROW,
+                '0'..='9' => PROBE_DIGIT,
+                'm' | 'w' | 'M' | 'W' | '@' | '%' | '&' => PROBE_WIDE,
+                'A'..='Z' => PROBE_UPPER,
+                _ => PROBE_LOWER,
+            };
+            return self.probe_bucket(backend, bucket);
+        }
+        if ch == '\u{00A0}' {
+            return self.probe_bucket(backend, PROBE_SPACE);
+        }
+        if is_cjk_fullwidth(ch) {
+            return self.cjk_adv;
+        }
+        if is_narrow_non_ascii(ch) {
+            return self.cjk_adv * 0.58;
+        }
+        self.cjk_adv
+    }
+}
+
+/// Returns `true` for CJK ideographs, Kana, Hangul, fullwidth CJK punctuation/forms, and
+/// fullwidth curly quotes/dashes that occupy `1.0 em` (`cjk_adv`) in `SourceHanSansCN`.
+#[inline]
+const fn is_cjk_fullwidth(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x3000..=0x303F     // CJK Symbols and Punctuation (includes '　', '。', '《', '》', ...)
+        | 0x3040..=0x30FF   // Hiragana & Katakana
+        | 0x31F0..=0x31FF   // Katakana Phonetic Extensions
+        | 0x3400..=0x4DBF   // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF   // CJK Unified Ideographs
+        | 0xAC00..=0xD7AF   // Hangul Syllables
+        | 0xF900..=0xFAFF   // CJK Compatibility Ideographs
+        | 0xFE30..=0xFE4F   // CJK Compatibility Forms
+        | 0xFF01..=0xFF60   // Fullwidth ASCII & Punctuation
+        | 0xFFE0..=0xFFE6   // Fullwidth Symbol Variants
+        | 0x20000..=0x2FA1F // CJK Extensions B..F
+    ) || matches!(ch, '“' | '”' | '‘' | '’' | '—' | '…')
+}
+
+/// Returns `true` for non-ASCII Latin, non-fullwidth general punctuation, and halfwidth
+/// Katakana/forms whose advances are narrower than a full CJK em-square.
+#[inline]
+const fn is_narrow_non_ascii(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x0080..=0x024F     // Latin-1 Supplement & Latin Extended-A/B (includes '·', accented Latin)
+        | 0x2000..=0x206F   // General Punctuation (fullwidth “”‘’—… handled above)
+        | 0xFF61..=0xFFDF   // Halfwidth CJK Punctuation, Katakana & Hangul
+        | 0xFFE8..=0xFFEE   // Halfwidth Arrows & Forms
+    )
+}
+
+/// Opening punctuation that should stay attached to the following character (avoid line-end orphan).
+#[inline]
+const fn is_opening_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '（' | '【' | '《' | '「' | '『' | '〈' | '〔' | '“' | '‘' | '(' | '[' | '{'
+    )
+}
+
+/// Closing/pause punctuation that should not begin a new line if avoidable (CJK kinsoku).
+#[inline]
+const fn is_closing_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '！'
+            | '？'
+            | '、'
+            | '；'
+            | '：'
+            | '）'
+            | '】'
+            | '》'
+            | '」'
+            | '』'
+            | '〉'
+            | '〕'
+            | '”'
+            | '’'
+            | '…'
+            | '—'
+            | ','
+            | '.'
+            | '!'
+            | '?'
+            | ';'
+            | ':'
+            | ')'
+            | ']'
+    )
+}
+
+/// Zero-allocation CJK-aware line wrapper backed by [`FastWrapMetrics`], invoking
+/// `backend.measure_text` at most O(1) times across an entire multi-KiB UTF-8 buffer.
+fn wrap_lines_fast<B: RenderBackend>(
+    backend: &B,
+    metrics: &mut FastWrapMetrics,
+    text: &str,
+    max_width: f32,
+    out: &mut Vec<LineSpan, MAX_LINES>,
+) {
+    out.clear();
+    if text.is_empty() {
+        return;
+    }
+
+    let max_w = if max_width.is_finite() && max_width > 1.0 {
+        (max_width * WRAP_SAFETY_MARGIN).max(1.0)
+    } else {
+        1.0
+    };
+
+    let mut para_offset = 0usize;
+    let total_len = text.len();
+
+    while para_offset <= total_len && out.len() < MAX_LINES {
+        let rest = &text[para_offset..];
+        let (raw_para, next_para_offset) = match rest.find('\n') {
+            Some(nl) => (&rest[..nl], para_offset + nl + 1),
+            None => (rest, total_len + 1),
+        };
+
+        let para_len = raw_para
+            .strip_suffix('\r')
+            .map_or(raw_para.len(), str::len);
+        let para = &raw_para[..para_len];
+
+        if para.is_empty() {
+            // Preserve intentional blank paragraph line unless it is a trailing EOF newline.
+            if next_para_offset <= total_len {
+                let _ = out.push(LineSpan::new(para_offset, para_offset));
+            }
+            para_offset = next_para_offset;
+            continue;
+        }
+
+        let mut line_start = 0usize;
+        while line_start < para.len() && out.len() < MAX_LINES {
+            let mut cur_w = 0.0f32;
+            let mut last_break: Option<(usize, usize)> = None;
+            let mut split_at: Option<(usize, usize)> = None;
+
+            let sub = &para[line_start..];
+            for (rel_idx, ch) in sub.char_indices() {
+                let abs_idx = line_start + rel_idx;
+                let ch_end = abs_idx + ch.len_utf8();
+                let adv = metrics.char_width(backend, ch);
+
+                let is_space = ch == ' ' || ch == '\t';
+                let is_cjk = wrap::is_cjk_breakable(ch);
+
+                // Permit breaking right before a CJK character (unless it's closing punctuation
+                // that should hang onto the previous character).
+                if is_cjk && !is_closing_punct(ch) && abs_idx > line_start {
+                    let trimmed_end =
+                        line_start + para[line_start..abs_idx].trim_end_matches([' ', '\t']).len();
+                    if trimmed_end > line_start {
+                        last_break = Some((trimmed_end, abs_idx));
+                    }
+                }
+
+                // Allow tiny hanging allowance (0.45 * adv) for closing punctuation so periods
+                // and commas stay cleanly on the current line instead of starting the next line.
+                let limit = if is_closing_punct(ch) {
+                    max_w + adv * 0.45
+                } else {
+                    max_w
+                };
+
+                if !is_space && abs_idx > line_start && cur_w + adv > limit {
+                    if let Some(brk) = last_break {
+                        split_at = Some(brk);
+                    } else {
+                        split_at = Some((abs_idx, abs_idx));
+                    }
+                    break;
+                }
+
+                cur_w += adv;
+
+                if is_space {
+                    let trimmed_end =
+                        line_start + para[line_start..abs_idx].trim_end_matches([' ', '\t']).len();
+                    let mut next_start = ch_end;
+                    while next_start < para.len() {
+                        let b = para.as_bytes()[next_start];
+                        if b == b' ' || b == b'\t' {
+                            next_start += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if trimmed_end > line_start {
+                        last_break = Some((trimmed_end, next_start));
+                    }
+                } else if (is_cjk || is_closing_punct(ch)) && !is_opening_punct(ch) {
+                    last_break = Some((ch_end, ch_end));
+                }
+            }
+
+            if let Some((end, next)) = split_at {
+                let _ = out.push(LineSpan::new(para_offset + line_start, para_offset + end));
+                // Guaranteed strict forward progress (`next > line_start`).
+                line_start = if next > line_start {
+                    next
+                } else {
+                    line_start
+                        + para[line_start..]
+                            .chars()
+                            .next()
+                            .map_or(1, char::len_utf8)
+                };
+                while line_start < para.len() {
+                    let b = para.as_bytes()[line_start];
+                    if b == b' ' || b == b'\t' {
+                        line_start += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                let trimmed_len = para[line_start..].trim_end_matches([' ', '\t']).len();
+                let _ = out.push(LineSpan::new(
+                    para_offset + line_start,
+                    para_offset + line_start + trimmed_len,
+                ));
+                break;
+            }
+        }
+
+        para_offset = next_para_offset;
+    }
 }
