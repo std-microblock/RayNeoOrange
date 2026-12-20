@@ -9,6 +9,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -75,52 +76,6 @@ class LegadoBridgeTest {
         assertEquals(0, LegadoBridge.utf8OffsetToUtf16Pos(sample, -10))
         assertEquals(rawUtf8.size, LegadoBridge.utf16PosToUtf8Offset(sample, 999))
         assertEquals(sample.length, LegadoBridge.utf8OffsetToUtf16Pos(sample, 999))
-    }
-
-    @Test
-    fun md5Encode16AndBookCachePathFormulasMatchLegadoMd3BookHelp() {
-        // MD5("") = d41d8cd98f00b204e9800998ecf8427e -> substring(8, 24) = 8f00b204e9800998
-        assertEquals("8f00b204e9800998", LegadoBridge.md5Encode16(""))
-        // MD5("hello") = 5d41402abc4b2a76b9719d911017c592 -> substring(8, 24) = bc4b2a76b9719d91
-        assertEquals("bc4b2a76b9719d91", LegadoBridge.md5Encode16("hello"))
-
-        val bookUrl = "https://example.com/books/starlight-01"
-        val urlHash16 = LegadoBridge.md5Encode16(bookUrl)
-        assertEquals(16, urlHash16.length)
-
-        // Short name with forbidden filename characters: \ / : * ? " < > | . are stripped
-        val dirtyName = """星/海:漂*流?"<a|b>.txt"""
-        // Cleaned: "星海漂流abtxt" (9 chars exactly)
-        assertEquals("星海漂流abtxt$urlHash16", LegadoBridge.computeBookFolder(dirtyName, bookUrl))
-
-        // Long CJK name truncated to first 9 chars after sanitization
-        val longName = "诡秘之主第一部小丑卷完结珍藏版"
-        assertEquals("诡秘之主第一部小丑$urlHash16", LegadoBridge.computeBookFolder(longName, bookUrl))
-
-        // Chapter stem: %05d-<md5Encode16(title)>
-        val title = "第一章 绯红"
-        val expectedStem = "00000-${LegadoBridge.md5Encode16(title)}"
-        assertEquals(expectedStem, LegadoBridge.computeChapterStem(0, title))
-        assertEquals("00042-${LegadoBridge.md5Encode16(title)}", LegadoBridge.computeChapterStem(42, title))
-        assertEquals("12345-${LegadoBridge.md5Encode16(title)}", LegadoBridge.computeChapterStem(12345, title))
-
-        // Candidate cache paths: Legado-MD3 nested <stem>/<stem>.nb first, legacy flat <stem>.nb second
-        val paths = LegadoBridge.buildChapterCachePaths(
-            packageName = "io.legato.kazusa",
-            bookName = longName,
-            bookUrl = bookUrl,
-            chapterIndex = 7,
-            chapterTitle = title,
-        )
-        val expectedFolder = "诡秘之主第一部小丑$urlHash16"
-        val stem7 = "00007-${LegadoBridge.md5Encode16(title)}"
-        assertEquals(
-            listOf(
-                "/storage/emulated/0/Android/data/io.legato.kazusa/files/book_cache/$expectedFolder/$stem7/$stem7.nb",
-                "/storage/emulated/0/Android/data/io.legato.kazusa/files/book_cache/$expectedFolder/$stem7.nb",
-            ),
-            paths,
-        )
     }
 
     @Test
@@ -365,9 +320,14 @@ class LegadoBridgeTest {
                 "io.legado.app.release",
                 "io.legado.app.debug",
                 "io.legado.app",
+                "io.legado.app.beta",
+                "com.gedoor.monkeybook",
             ),
             RootPowerController.LEGADO_PACKAGES.toList(),
         )
+        assertTrue(RootPowerController.isLegadoPackage("io.legato.kazusa"))
+        assertTrue(RootPowerController.isLegadoPackage("io.legado.app.release"))
+        assertFalse(RootPowerController.isLegadoPackage("com.tencent.mm"))
 
         val book = LegadoBook(
             bookUrl = "https://example.com/book?name=O'Reilly",
@@ -407,17 +367,57 @@ class LegadoBridgeTest {
         assertEquals(321, postJson.getInt("durChapterPos"))
         assertEquals(1700000123456L, postJson.getLong("durChapterTime"))
         assertEquals("第11章 '引语'", postJson.getString("durChapterTitle"))
+    }
 
-        val sql = LegadoBridge.buildRootProgressUpdateSql(
-            bookUrl = book.bookUrl,
-            chapterIndex = 10,
-            utf16Pos = 321,
-            chapterTitle = "第11章 '引语'",
-            timeMs = 1700000123456L,
+    @Test
+    fun providerBookInsertPatchPreservesAllBookFieldsAndUpdatesProgress() {
+        val shelfJson = """
+            {
+              "isSuccess": true,
+              "data": [
+                {
+                  "bookUrl": "https://example.com/book/42",
+                  "tocUrl": "https://example.com/book/42/toc",
+                  "origin": "https://src.example.com",
+                  "originName": "测试书源",
+                  "name": "诡秘之主",
+                  "author": "爱潜水的乌贼",
+                  "durChapterIndex": 12,
+                  "durChapterPos": 150,
+                  "durChapterTitle": "第13章 旧进度",
+                  "durChapterTime": 1700000000000,
+                  "totalChapterNum": 1432,
+                  "group": 4,
+                  "type": 8,
+                  "customIntro": "保留自定义简介"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = LegadoBridge.parseBookshelfReturnData(shelfJson)
+        assertEquals(1, parsed.size)
+        assertNotNull(parsed[0].rawBookJson)
+
+        val extracted = LegadoBridge.extractRawBookJsonFromShelf(shelfJson, "https://example.com/book/42")
+        assertNotNull(extracted)
+
+        val patched = LegadoBridge.patchBookJsonProgress(
+            rawBookJson = extracted!!,
+            chapterIndex = 13,
+            utf16Pos = 987,
+            chapterTitle = "第14章 新进度",
+            timeMs = 1700000999999L,
         )
-        assertTrue(sql.contains("durChapterIndex=10"))
-        assertTrue(sql.contains("durChapterPos=321"))
-        assertTrue(sql.contains("durChapterTitle='第11章 ''引语'''"))
-        assertTrue(sql.contains("WHERE bookUrl='https://example.com/book?name=O''Reilly';"))
+        assertNotNull(patched)
+        val obj = JSONObject(patched!!)
+        assertEquals("https://example.com/book/42", obj.getString("bookUrl"))
+        assertEquals("https://example.com/book/42/toc", obj.getString("tocUrl"))
+        assertEquals(4, obj.getInt("group"))
+        assertEquals("保留自定义简介", obj.getString("customIntro"))
+        assertEquals(13, obj.getInt("durChapterIndex"))
+        assertEquals(987, obj.getInt("durChapterPos"))
+        assertEquals("第14章 新进度", obj.getString("durChapterTitle"))
+        assertEquals(1700000999999L, obj.getLong("durChapterTime"))
     }
 }

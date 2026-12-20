@@ -9,8 +9,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 data class ForegroundAppInfo(
@@ -55,17 +53,16 @@ class RootPowerController(
             "io.legado.app.release",
             "io.legado.app.debug",
             "io.legado.app",
+            "io.legado.app.beta",
+            "com.gedoor.monkeybook",
         )
 
+        fun isLegadoPackage(packageName: String?): Boolean {
+            val pkg = packageName?.trim().orEmpty()
+            return pkg.isNotEmpty() && pkg in LEGADO_PACKAGES
+        }
+
         private val COMPONENT_REGEX = Regex("""([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/([a-zA-Z0-9_.$]+)""")
-        private val LEGADO_HOME_TAB_LABELS = setOf("书架", "发现", "订阅", "我的", "RSS")
-        private val LEGADO_BOOL_ACTIVE_KEYS = listOf("hasActiveReadBookRoute", "isUiActive")
-        private val LEGADO_REF_ACTIVE_KEYS = listOf(
-            "activeReadBookRoute",
-            "activeReadBookInputHandler",
-            "renderCallBack",
-            "callBack",
-        )
 
         fun isLegadoReaderActivityName(activityName: String): Boolean {
             if (activityName.isBlank()) return false
@@ -135,130 +132,6 @@ class RootPowerController(
                 extractFromLine(line, skipSystemUi = false)?.let { return it }
             }
             return null
-        }
-
-        /**
-         * Inspects an ArtSeek `query` dump of Legado's `MainActivity` or `ReadBook` singleton to
-         * determine whether the reading canvas is currently active (`true`), explicitly inactive
-         * (`false`), or indeterminate (`null`).
-         */
-        internal fun parseLegadoReadingStateFromDump(queryJson: JSONObject): Boolean? {
-            if (queryJson.has("ok") && !queryJson.optBoolean("ok", false)) return null
-            val objects = ArrayList<JSONObject>()
-            collectJsonObjects(queryJson.opt("data"), objects)
-            if (objects.isEmpty()) return null
-
-            var sawExplicitFalse = false
-            for (obj in objects) {
-                val fields = obj.optJSONObject("fields") ?: obj
-
-                for (key in LEGADO_BOOL_ACTIVE_KEYS) {
-                    if (!fields.has(key) || fields.isNull(key)) continue
-                    val truthy = when (val v = fields.opt(key)) {
-                        is Boolean -> v
-                        is Number -> v.toInt() != 0
-                        is String -> v.equals("true", ignoreCase = true) || v == "1"
-                        else -> false
-                    }
-                    if (truthy) return true
-                    sawExplicitFalse = true
-                }
-
-                for (key in LEGADO_REF_ACTIVE_KEYS) {
-                    if (!fields.has(key)) continue
-                    val raw = fields.opt(key)
-                    val nonNullRef = when (raw) {
-                        null, JSONObject.NULL -> false
-                        is JSONObject -> raw.length() > 0 && !raw.optBoolean("isNull", false)
-                        is String -> {
-                            val t = raw.trim()
-                            t.isNotEmpty() && !t.equals("null", ignoreCase = true) && t != "0x0" && t != "0"
-                        }
-                        is Number -> raw.toLong() != 0L
-                        else -> true
-                    }
-                    if (nonNullRef) return true
-                    sawExplicitFalse = true
-                }
-            }
-            return if (sawExplicitFalse) false else null
-        }
-
-        /**
-         * Inspects an ArtSeek visible view `tree` response for Legado to detect active reading
-         * surfaces (`reader_content` / `ReadView` / `PageView` / `ReaderCanvas`) while rejecting
-         * Bookshelf / Discover / Mine bottom-navigation tabs.
-         */
-        internal fun parseLegadoReadingStateFromTree(treeJson: JSONObject): Boolean {
-            if (treeJson.has("ok") && !treeJson.optBoolean("ok", false)) return false
-            var foundReaderSurface = false
-            val homeTabsSeen = LinkedHashSet<String>()
-
-            fun walk(node: Any?) {
-                when (node) {
-                    is JSONObject -> {
-                        if (!AmapNavCollector.isNodeVisible(node)) return
-                        val cls = node.optString("className", "")
-                        val resName = node.optString("resName", "")
-                        val id = node.optString("id", "")
-                        val tag = node.optString("testTag", "")
-                        val desc = node.optString("desc", "")
-                        val text = node.optString("text", "").trim()
-
-                        if (text in LEGADO_HOME_TAB_LABELS) {
-                            homeTabsSeen += text
-                        }
-                        if (desc.trim() in LEGADO_HOME_TAB_LABELS) {
-                            homeTabsSeen += desc.trim()
-                        }
-
-                        if (resName.contains("reader_content", ignoreCase = true) ||
-                            id.contains("reader_content", ignoreCase = true) ||
-                            tag.contains("reader_content", ignoreCase = true) ||
-                            desc.contains("reader_content", ignoreCase = true) ||
-                            cls.contains("ReadView", ignoreCase = true) ||
-                            cls.contains("PageView", ignoreCase = true) ||
-                            cls.contains("ReaderCanvas", ignoreCase = true) ||
-                            cls.contains("ReadBook", ignoreCase = true)
-                        ) {
-                            foundReaderSurface = true
-                        }
-
-                        for (childKey in listOf("data", "roots", "tree", "children")) {
-                            if (node.has(childKey)) {
-                                walk(node.opt(childKey))
-                            }
-                        }
-                    }
-                    is JSONArray -> {
-                        for (i in 0 until node.length()) {
-                            walk(node.opt(i))
-                        }
-                    }
-                }
-            }
-
-            walk(treeJson.opt("data") ?: treeJson)
-            if (homeTabsSeen.size >= 2) return false
-            return foundReaderSurface
-        }
-
-        private fun collectJsonObjects(node: Any?, out: MutableList<JSONObject>) {
-            when (node) {
-                is JSONArray -> {
-                    for (i in 0 until node.length()) {
-                        collectJsonObjects(node.opt(i), out)
-                    }
-                }
-                is JSONObject -> {
-                    if (node.has("items") || node.has("results")) {
-                        collectJsonObjects(node.opt("items"), out)
-                        collectJsonObjects(node.opt("results"), out)
-                    } else {
-                        out += node
-                    }
-                }
-            }
         }
     }
 
@@ -341,57 +214,10 @@ class RootPowerController(
     }
 
     /**
-     * Verifies whether the user is genuinely on a Legado reading page (NOT Bookshelf / Discover / Mine tabs).
-     * - Classic upstream Legado: checks whether `activityName` contains `ReadBook` / `ReaderActivity`.
-     * - Single-activity Compose Legado-MD3 (`io.legato.kazusa`): inspects `MainActivity.activeReadBookRoute` /
-     *   `hasActiveReadBookRoute`, `ReadBook.isUiActive`, and visible view tree (`reader_content`) via ArtSeek.
+     * Checks whether the foreground app is one of the known Legado packages.
      */
-    suspend fun isLegadoReadingPage(fg: ForegroundAppInfo?): Boolean = withContext(Dispatchers.IO) {
-        if (fg == null || fg.packageName !in LEGADO_PACKAGES) return@withContext false
-
-        // 1. Dedicated reader activity (classic Legado)
-        if (isLegadoReaderActivityName(fg.activityName)) {
-            return@withContext true
-        }
-
-        // 2. Single-activity Compose Legado-MD3: verify active reading route via ArtSeek
-        val art = artSeekClient
-        if (art != null && art.status.value is ArtSeekStatus.Ready) {
-            // 2a. MainActivity instance holds `activeReadBookRoute` & `activeReadBookInputHandler`
-            val mainSpec = ArtSeekWire.buildScanDumpQuerySpec(
-                typePattern = "*ui.main.MainActivity",
-                limit = 4,
-                dumpDepth = 1,
-                collection = true,
-            )
-            val mainDump = art.query(fg.packageName, mainSpec).getOrNull()
-            val mainVerdict = mainDump?.let { parseLegadoReadingStateFromDump(it) }
-            if (mainVerdict != null) {
-                return@withContext mainVerdict
-            }
-
-            // 2b. ReadBook singleton (`isUiActive` / `renderCallBack` / `callBack`)
-            val readBookSpec = ArtSeekWire.buildScanDumpQuerySpec(
-                typePattern = "*model.ReadBook",
-                limit = 4,
-                dumpDepth = 1,
-                collection = true,
-            )
-            val rbDump = art.query(fg.packageName, readBookSpec).getOrNull()
-            val rbVerdict = rbDump?.let { parseLegadoReadingStateFromDump(it) }
-            if (rbVerdict != null) {
-                return@withContext rbVerdict
-            }
-
-            // 2c. Visible view tree (`reader_content` / `ReadView` vs bookshelf tabs)
-            val treeJson = art.tree(fg.packageName, maxDepth = 14).getOrNull()
-            if (treeJson != null) {
-                return@withContext parseLegadoReadingStateFromTree(treeJson)
-            }
-        }
-
-        false
-    }
+    fun isLegadoReadingPage(fg: ForegroundAppInfo?): Boolean =
+        fg != null && isLegadoPackage(fg.packageName)
 
     /**
      * Checks whether [expectedPackage] still has an active window/activity in ArtSeek

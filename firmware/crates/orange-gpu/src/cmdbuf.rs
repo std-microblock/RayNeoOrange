@@ -1567,6 +1567,13 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
         let mut run_y1 = i32::MIN;
         let mut run_rx0 = i32::MAX;
         let mut run_rx1 = i32::MIN;
+        // Track unflushed horizontal bounds in BOTH eyes so non-overlapping glyphs share a single
+        // GPU pipeline run and only emit `FLUSH 0x11` when a padded quad actually overlaps a
+        // previously unflushed glyph (plus one trailing `FLUSH 0x11` at run end).
+        let mut flush_l_x0 = i32::MAX;
+        let mut flush_l_x1 = i32::MIN;
+        let mut flush_r_x0 = i32::MAX;
+        let mut flush_r_x1 = i32::MIN;
         let l8_noop_on_black = match blend {
             BlendMode::Multiply | BlendMode::DstIn => true,
             BlendMode::SrcOver | BlendMode::Screen | BlendMode::Additive => {
@@ -1611,12 +1618,36 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
                 continue;
             }
 
+            // Precompute Right-eye clipped X span (if stereo replay is active) so overlap flushing
+            // guarantees zero PE read-after-write hazards in BOTH eyes.
+            let (r_clip_x0, r_clip_x1, stereo_dx) = match stereo {
+                Some((_, dx)) if dx != 0 => {
+                    let nx0 = raw_x0 + dx as i32;
+                    let nx1 = raw_x1 + dx as i32;
+                    (nx0.max(eff_bounds.x), nx1.min(eff_bounds.right()), dx)
+                }
+                _ => (clip_x0, clip_x1, 0),
+            };
+            let overlaps_l = flush_l_x1 > flush_l_x0 && clip_x0 < flush_l_x1 && clip_x1 > flush_l_x0;
+            let overlaps_r = stereo_dx != 0
+                && r_clip_x1 > r_clip_x0
+                && flush_r_x1 > flush_r_x0
+                && r_clip_x0 < flush_r_x1
+                && r_clip_x1 > flush_r_x0;
+            let needs_pre_flush = overlaps_l || overlaps_r;
+
             let size_changed = g.src_w != prev_sw || g.src_h != prev_sh;
+            // Reserve +2 words for the trailing `FLUSH 0x11` emitted at the end of the run.
             let need = (if !header_emitted { 22 } else { 0 })
+                + (if needs_pre_flush { 2 } else { 0 })
                 + (if size_changed { 12 } else { 0 })
-                + 12
+                + 10
+                + 2
                 + reserve_words;
             if self.remaining_words() < need {
+                if emitted > 0 {
+                    let _ = self.push_state(state::FLUSH, 0x11);
+                }
                 if let Some((track, _)) = stereo {
                     track.invalidate();
                     if emitted > 0 && marks_tiles && run_x1 > run_x0 && run_y1 > run_y0 {
@@ -1640,6 +1671,17 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
                 self.push_state(state::SRC_STRIDE, atlas_src.stride)?;
                 self.push_state(state::PATH_CFG, 0)?;
                 header_emitted = true;
+            }
+
+            if needs_pre_flush {
+                let fi = self.len;
+                self.words[fi] = CMD_STATE | (1 << 16) | state::FLUSH;
+                self.words[fi + 1] = 0x11;
+                self.len = fi + 2;
+                flush_l_x0 = i32::MAX;
+                flush_l_x1 = i32::MIN;
+                flush_r_x0 = i32::MAX;
+                flush_r_x1 = i32::MIN;
             }
 
             if size_changed {
@@ -1689,16 +1731,17 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
             w[gi + 7] = 0;
             w[gi + 8] = origin;
             w[gi + 9] = extent;
-            w[gi + 10] = CMD_STATE | (1 << 16) | state::FLUSH;
-            w[gi + 11] = 0x11;
-            self.len = gi + 12;
+            self.len = gi + 10;
+
+            if clip_x0 < flush_l_x0 {
+                flush_l_x0 = clip_x0;
+            }
+            if clip_x1 > flush_l_x1 {
+                flush_l_x1 = clip_x1;
+            }
 
             if let Some((ref mut track, dx)) = stereo {
                 if dx != 0 {
-                    let nx0 = raw_x0 + dx as i32;
-                    let nx1 = raw_x1 + dx as i32;
-                    let r_clip_x0 = nx0.max(eff_bounds.x);
-                    let r_clip_x1 = nx1.min(eff_bounds.right());
                     if r_clip_x1 > r_clip_x0 {
                         track.push_float_add(u0_word, -(dx as f32) * prev_ux);
                         track.push_packed_x(rect_word, (r_clip_x0 - clip_x0) as i16);
@@ -1711,6 +1754,12 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
                         }
                         if r_clip_x1 > run_rx1 {
                             run_rx1 = r_clip_x1;
+                        }
+                        if r_clip_x0 < flush_r_x0 {
+                            flush_r_x0 = r_clip_x0;
+                        }
+                        if r_clip_x1 > flush_r_x1 {
+                            flush_r_x1 = r_clip_x1;
                         }
                     } else {
                         track.invalidate();
@@ -1738,6 +1787,13 @@ impl<const MAX_WORDS: usize> CommandBuffer<MAX_WORDS> {
                 run_y1 = clip_y1;
             }
             emitted = emitted.saturating_add(1);
+        }
+
+        if emitted > 0 {
+            let fi = self.len;
+            self.words[fi] = CMD_STATE | (1 << 16) | state::FLUSH;
+            self.words[fi + 1] = 0x11;
+            self.len = fi + 2;
         }
 
         if emitted > 0

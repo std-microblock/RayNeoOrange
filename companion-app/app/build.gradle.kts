@@ -33,8 +33,8 @@ val appVersionCode = (project.findProperty("versionCode") as String?)?.trim()?.t
 
 android {
     namespace = "com.rayneoorange.os"
-    compileSdk = 35
-    buildToolsVersion = "35.0.0"
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.rayneoorange.os"
@@ -114,6 +114,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+    implementation("com.github.TwTwilight:ReadyAMapSDK:v1.0.4")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 

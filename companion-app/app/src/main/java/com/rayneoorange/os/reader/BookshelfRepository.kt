@@ -19,7 +19,7 @@ import kotlinx.coroutines.withContext
  * Pure Legado (`D:\legado-with-MD3` / upstream Legado) streaming & bidirectional progress engine
  * for RayNeoOrange Reader (`0xF1 / 0x03`).
  *
- * - Syncs bookshelf, TOC, and chapter bodies directly via [LegadoBridge] (WebService -> ContentProvider -> Root SQLite).
+ * - Syncs bookshelf, TOC, and chapter bodies directly via [LegadoBridge] (WebService -> ContentProvider).
  * - Streams UTF-8 safe 360-byte chunks to glasses with automatic next-chapter prefetching.
  * - Debounces and writes glasses `ReaderProgress` back to Legado's `(durChapterIndex, durChapterPos)`.
  */
@@ -111,6 +111,9 @@ class BookshelfRepository(
 
     private val _lastProgress = MutableStateFlow<OrangeProtocol.ReaderProgress?>(null)
     val lastProgress: StateFlow<OrangeProtocol.ReaderProgress?> = _lastProgress.asStateFlow()
+
+    private val _lastWriteBackStatus = MutableStateFlow<String?>(null)
+    val lastWriteBackStatus: StateFlow<String?> = _lastWriteBackStatus.asStateFlow()
 
     private val legadoRefreshMutex = Mutex()
     private val legadoPrefetchMutex = Mutex()
@@ -299,21 +302,21 @@ class BookshelfRepository(
         okMeta && sentAnyChunk
     }
 
-    suspend fun flushPendingLegadoProgress() = withContext(Dispatchers.IO) {
+    suspend fun flushPendingLegadoProgress(): Boolean = withContext(Dispatchers.IO) {
         val toFlush = legadoWriteBackMutex.withLock {
             legadoWriteBackJob?.cancel()
             legadoWriteBackJob = null
             val pending = pendingLegadoWriteBack
             pendingLegadoWriteBack = null
             pending
-        } ?: return@withContext
+        } ?: return@withContext false
 
         val alreadyWritten = legadoWriteBackMutex.withLock {
             lastWrittenBookUrl == toFlush.book.bookUrl &&
                 lastWrittenChapterIndex == toFlush.chapterIndex &&
                 lastWrittenUtf16Pos == toFlush.utf16Pos
         }
-        if (alreadyWritten) return@withContext
+        if (alreadyWritten) return@withContext true
 
         val ok = legadoBridge.saveBookProgress(
             book = toFlush.book,
@@ -329,8 +332,48 @@ class BookshelfRepository(
                 lastWrittenBookUrl = toFlush.book.bookUrl
                 lastWrittenChapterIndex = toFlush.chapterIndex
                 lastWrittenUtf16Pos = toFlush.utf16Pos
+                _lastWriteBackStatus.value = "已回写第 ${toFlush.chapterIndex + 1} 章"
+            } else {
+                // Preserve unsynced progress if no newer update arrived so next pause/tick retries.
+                if (pendingLegadoWriteBack == null) {
+                    pendingLegadoWriteBack = toFlush
+                }
+                _lastWriteBackStatus.value = "进度回写失败（建议在阅读中开启 Web 服务）"
             }
         }
+        ok
+    }
+
+    /**
+     * Forces an immediate write-back of the current active glasses reading position to Legado.
+     */
+    suspend fun syncCurrentProgressNow(): Boolean = withContext(Dispatchers.IO) {
+        val flushed = flushPendingLegadoProgress()
+        if (flushed) return@withContext true
+        val session = activeLegadoSession ?: return@withContext false
+        val prog = _lastProgress.value?.takeIf { it.bookId == session.bookId } ?: return@withContext false
+        val resolved = session.resolvePosition(prog.offset)
+        val nowMs = System.currentTimeMillis()
+        val ok = legadoBridge.saveBookProgress(
+            book = session.book,
+            chapterIndex = resolved.chapterIndex,
+            utf16Pos = resolved.utf16Pos,
+            chapterTitle = resolved.chapterTitle,
+            timeMs = nowMs,
+            installedPkg = _legadoInstalledPkg.value,
+        )
+        legadoWriteBackMutex.withLock {
+            lastWriteBackMs = nowMs
+            if (ok) {
+                lastWrittenBookUrl = session.book.bookUrl
+                lastWrittenChapterIndex = resolved.chapterIndex
+                lastWrittenUtf16Pos = resolved.utf16Pos
+                _lastWriteBackStatus.value = "已回写第 ${resolved.chapterIndex + 1} 章"
+            } else {
+                _lastWriteBackStatus.value = "进度回写失败（建议在阅读中开启 Web 服务）"
+            }
+        }
+        ok
     }
 
     private suspend fun handleChunkRequest(bookId: Long, requestedOffset: Long) {

@@ -200,27 +200,12 @@ class NotificationWhitelistPolicyTest {
         assertTrue(RootPowerController.isLegadoReaderActivityName("io.legado.app.ui.book.read.ReadBookActivity"))
         assertFalse(RootPowerController.isLegadoReaderActivityName("io.legado.app.ui.main.MainActivity"))
 
-        // ArtSeek MainActivity dump: active reading route vs bookshelf tab
-        val activeReadDump = JSONObject(
-            """{"ok":true,"data":[{"className":"io.legado.app.ui.main.MainActivity","fields":{"activeReadBookRoute":{"bookUrl":"https://x"},"hasActiveReadBookRoute":true}}]}""",
-        )
-        assertEquals(true, RootPowerController.parseLegadoReadingStateFromDump(activeReadDump))
-
-        val bookshelfDump = JSONObject(
-            """{"ok":true,"data":[{"className":"io.legado.app.ui.main.MainActivity","fields":{"activeReadBookRoute":null,"hasActiveReadBookRoute":false}}]}""",
-        )
-        assertEquals(false, RootPowerController.parseLegadoReadingStateFromDump(bookshelfDump))
-
-        // Tree check: reader_content passes, bookshelf tabs rejected
-        val readerTree = JSONObject(
-            """{"ok":true,"data":{"roots":[{"tree":{"className":"DecorView","effectiveVisible":true,"children":[{"className":"AndroidComposeView","resName":"reader_content","effectiveVisible":true}]}}]}}""",
-        )
-        assertTrue(RootPowerController.parseLegadoReadingStateFromTree(readerTree))
-
-        val bookshelfTree = JSONObject(
-            """{"ok":true,"data":{"roots":[{"tree":{"className":"DecorView","effectiveVisible":true,"children":[{"text":"书架","effectiveVisible":true},{"text":"发现","effectiveVisible":true},{"text":"我的","effectiveVisible":true}]}}]}}""",
-        )
-        assertFalse(RootPowerController.parseLegadoReadingStateFromTree(bookshelfTree))
+        // Hardcoded Legado package check (no ArtSeek guessing)
+        val power = RootPowerController()
+        assertTrue(power.isLegadoReadingPage(ForegroundAppInfo("io.legato.kazusa", "io.legado.app.ui.main.MainActivity")))
+        assertTrue(power.isLegadoReadingPage(ForegroundAppInfo("io.legado.app.release", "io.legado.app.ui.book.read.ReadBookActivity")))
+        assertFalse(power.isLegadoReadingPage(ForegroundAppInfo("com.tencent.mm", ".ui.LauncherUI")))
+        assertFalse(power.isLegadoReadingPage(null))
     }
 
     private fun isBitOn(bits: ByteArray, x: Int, y: Int): Boolean {

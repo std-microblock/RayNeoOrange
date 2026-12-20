@@ -474,10 +474,12 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
             };
         }
 
-        // Enforce per-frame cold-miss budget BEFORE reading `glyf` or touching atlas cells.
+        // Enforce per-frame cold-miss budget BEFORE reading `cmap`/`hmtx`/`glyf` or touching
+        // atlas cells: use `adv_cache` if warm, otherwise an O(1) zero-I/O advance estimate so
+        // deferred glyphs on a cold CJK page never trigger hundreds of SPI NAND reads on frame 1.
         if self.max_misses_per_frame > 0 && self.frame_misses >= self.max_misses_per_frame {
             self.frame_deferred = true;
-            let advance_x = self.char_advance_font(font_id, font, data, ch, size_px);
+            let advance_x = self.cached_or_estimated_advance(effective_font_id, font, ch, size_px);
             return GlyphEntry {
                 advance_x,
                 ..Default::default()
@@ -613,6 +615,38 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
 
         entry
+    }
+
+    /// Zero-I/O advance lookup for deferred glyphs: returns the exact cached advance from
+    /// `adv_cache` if present, or an O(1) fullwidth/ASCII estimate without touching `FontData`.
+    #[inline]
+    fn cached_or_estimated_advance(
+        &self,
+        effective_font_id: u8,
+        font: Option<&TtfFont>,
+        ch: char,
+        size_px: u8,
+    ) -> f32 {
+        if let Some(f) = font
+            && effective_font_id < FALLBACK_FONT_ID
+        {
+            let adv_key = pack_adv_key(ch, effective_font_id);
+            let idx = hash_u32(adv_key) & ADV_CACHE_MASK;
+            let raw = self.adv_cache[idx].get();
+            if (raw & ADV_SLOT_VALID) != 0 && (raw as u32) == adv_key {
+                if (raw & ADV_SLOT_TTF_HIT) != 0 {
+                    let adv_units = ((raw >> 32) & 0xFFFF) as u16;
+                    return adv_units as f32 * f.scale_for_px(size_px as f32);
+                }
+                return fallback_advance_x(ch, size_px);
+            }
+        }
+        let cp = ch as u32;
+        if cp >= 0x2E80 {
+            size_px as f32
+        } else {
+            fallback_advance_x(ch, size_px)
+        }
     }
 
     /// Clear the `usable × usable` interior of a cell to `0x00`.

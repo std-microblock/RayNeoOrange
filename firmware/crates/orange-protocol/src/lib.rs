@@ -453,7 +453,11 @@ mod tests {
             Maneuver::Roundabout,
             Maneuver::Arrive,
         ];
-        let modes = [NavDisplayMode::Immersive3D, NavDisplayMode::Lite];
+        let modes = [
+            NavDisplayMode::Immersive3D,
+            NavDisplayMode::Map2D,
+            NavDisplayMode::Lite,
+        ];
 
         let mut buf = [0u8; MAX_PAYLOAD_BYTES];
         for (idx, maneuver) in maneuvers.into_iter().enumerate() {
@@ -463,7 +467,7 @@ mod tests {
                 remaining_m: 3_450,
                 remaining_min: 14,
                 near_junction: idx % 2 == 0,
-                mode: modes[idx % 2],
+                mode: modes[idx % modes.len()],
                 road_name: hs("复兴中路"),
                 eta_text: hs("20:25 到达"),
             });

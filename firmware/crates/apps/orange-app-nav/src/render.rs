@@ -167,8 +167,10 @@ fn fill_mitered_strip_const_w<B: RenderBackend>(
 /// Snapshots of animated visual parameters passed into render functions.
 #[derive(Debug, Clone, Copy)]
 pub struct NavRenderParams {
-    /// Nonlinear mode morph factor (`0.0` = pure `Immersive3D`, `1.0` = pure `Lite`).
+    /// Nonlinear mode morph factor (`0.0` = map view, `1.0` = pure `Lite`).
     pub mode_morph: f32,
+    /// Nonlinear 3D <-> 2D map morph factor (`0.0` = `Immersive3D`, `1.0` = `Map2D`).
+    pub map_2d_morph: f32,
     /// Lite near-junction banner spring value (`0.0` hidden at `y = -44`, `1.0` visible at `y = 18`).
     pub banner_t: f32,
     /// Smoothed ego forward interpolation offset (meters) between BLE vector updates.
@@ -195,7 +197,8 @@ pub fn render_immersive_3d<B: RenderBackend>(
     params: &NavRenderParams,
 ) {
     let m = clamp01(params.mode_morph);
-    let imm_alpha = 1.0 - smoothstep(0.0, 0.72, m);
+    let m2d = clamp01(params.map_2d_morph);
+    let imm_alpha = (1.0 - smoothstep(0.0, 0.72, m)) * (1.0 - smoothstep(0.0, 0.72, m2d));
     if imm_alpha <= 0.01 {
         return;
     }
@@ -266,8 +269,15 @@ pub fn render_immersive_3d<B: RenderBackend>(
             imm_alpha,
         );
 
-        // 6. Crisp Bottom Ego Delta Arrow with soft translucent halo.
-        draw_ego_arrow(p, frame, params.ego_yaw_rad, use_backend_depth, imm_alpha);
+        // 6. Crisp Bottom Ego Delta Arrow rotated by -head_yaw so forward route direction stays clear.
+        draw_ego_arrow(
+            p,
+            frame,
+            params.ego_yaw_rad,
+            params.head_yaw_deg,
+            use_backend_depth,
+            imm_alpha,
+        );
     });
 
     // 7. Soft horizon & border waveguide fade BEFORE crisp foreground HUD typography!
@@ -295,6 +305,7 @@ pub fn render_immersive_3d<B: RenderBackend>(
         .with_opacity(imm_alpha);
     painter.with_layer(header_props, |p| {
         draw_top_focal_turn_header(p, summary);
+        draw_drone_compass_hud(p, frame.heading_cdeg, params.head_yaw_deg);
     });
 
     // 10. Bottom ETA line on `depth::SURFACE` (`"18:50 到达 · 1.4公里 · 3分钟"`).
@@ -1274,31 +1285,42 @@ fn draw_pois<B: RenderBackend>(
                 p.fill_poly(&diamond, luma::BRIGHT, icon_alpha);
             }
 
-            // Position label cleanly outward from road center so it never overlaps the glowing route!
+            // Position shop/POI label inside a clean black knockout plate (blank margin around text)
+            // so shop names stay razor-sharp and never blend into 3D building wireframes behind them!
             let label = poi.name.as_str();
             let (tw, _) = p.measure_text(label, 13);
-            let gap = diamond_sz * 0.65 + 4.0;
-            let (tx, align) = if item.sx >= VIEWPORT_CX {
+            let gap = diamond_sz * 0.58 + 4.0;
+            let pad_x = 5.5f32;
+            let box_w = tw + pad_x * 2.0;
+            let box_h = 19.0f32;
+            let (box_x, tx, align) = if item.sx >= VIEWPORT_CX {
                 let x = item.sx + gap;
-                if x + tw <= VIEWPORT_W - 24.0 {
-                    (x, TextAlign::Left)
+                if x + box_w <= VIEWPORT_W - 18.0 {
+                    (x, x + pad_x, TextAlign::Left)
                 } else {
-                    ((item.sx - gap).max(24.0 + tw), TextAlign::Right)
+                    let rx = (item.sx - gap).max(18.0 + box_w);
+                    (rx - box_w, rx - pad_x, TextAlign::Right)
                 }
             } else {
-                let x = item.sx - gap;
-                if x - tw >= 24.0 {
-                    (x, TextAlign::Right)
+                let rx = item.sx - gap;
+                if rx - box_w >= 18.0 {
+                    (rx - box_w, rx - pad_x, TextAlign::Right)
                 } else {
-                    ((item.sx + gap).min(VIEWPORT_W - 24.0 - tw), TextAlign::Left)
+                    let x = (item.sx + gap).min(VIEWPORT_W - 18.0 - box_w);
+                    (x, x + pad_x, TextAlign::Left)
                 }
             };
+            let plate = RectF::new(box_x, item.sy - box_h * 0.5, box_w, box_h);
+            let plate_alpha = luma::scale_alpha(244, item.fog);
+            // Crisp zero-radius knockout blank plate: clears 3D building lines behind shop text
+            // while keeping GC265 command word usage minimal!
+            p.fill_rect(plate, 0.0, luma::BG, plate_alpha);
             p.draw_text(
                 label,
                 tx,
                 item.sy,
                 13,
-                luma::TEXT,
+                luma::BRIGHT,
                 text_alpha,
                 align,
             );
@@ -1306,23 +1328,22 @@ fn draw_pois<B: RenderBackend>(
     }
 }
 
-/// Draw the crisp bottom ego heading chevron (`Icon::EgoArrow`) with a sleek translucent glow halo
-/// (`54w` halo + `54w` icon = `108w`).
+/// Draw the crisp bottom ego heading chevron (`Icon::EgoArrow`) with a sleek translucent glow halo.
+/// Rotates by `-head_yaw_deg` in 3D drone look-around mode so the wearer always sees where
+/// forward travel is relative to their current head gaze!
 fn draw_ego_arrow<B: RenderBackend>(
     painter: &mut StereoPainter<'_, B>,
     frame: &NavVectorFrame,
     ego_yaw_rad: f32,
+    head_yaw_deg: f32,
     use_backend_depth: bool,
     depth_scale: f32,
 ) {
     let cx = VIEWPORT_CX;
     let cy = 178.0;
-    // Gentle micro-tilt coupled to heading interpolation / heading sway (clamped to ±10°).
-    let sway_rad = clamp(
-        ego_yaw_rad * 0.45 + ((frame.heading_cdeg as f32) * 0.01 * (PI / 180.0)) * 0.12,
-        -0.18,
-        0.18,
-    );
+    // Rotate ego chevron to show travel direction relative to current head gaze (`-head_yaw`).
+    let _ = frame;
+    let sway_rad = -(head_yaw_deg * (PI / 180.0)) + clamp(ego_yaw_rad * 0.45, -0.25, 0.25);
     let d_px = if use_backend_depth {
         3.2 * depth_scale
     } else {
@@ -1354,6 +1375,55 @@ fn draw_ego_arrow<B: RenderBackend>(
         p.fill_poly(&cutout_pts, luma::BG, 220);
         p.draw_icon(Icon::EgoArrow, cx, cy, ego_sz, sway_rad, luma::BRIGHT, 255);
     });
+}
+
+/// Draw a compact drone-HUD compass readout directly below the top turn header showing the
+/// wearer's true magnetic/GPS facing direction (`北/东北/东/东南/南/西南/西/西北` + degrees)
+/// and a relative route-heading pointer when looking off-axis in 360° drone view.
+fn draw_drone_compass_hud<B: RenderBackend>(
+    painter: &mut StereoPainter<'_, B>,
+    heading_cdeg: i16,
+    head_yaw_deg: f32,
+) {
+    use core::fmt::Write as _;
+    use heapless::String;
+
+    let raw_deg = (heading_cdeg as f32) * 0.01 + head_yaw_deg;
+    let mut norm_deg = raw_deg % 360.0;
+    if norm_deg < 0.0 {
+        norm_deg += 360.0;
+    }
+    let deg_int = ((libm::roundf(norm_deg) as i32) % 360 + 360) % 360;
+    let cardinal = match ((deg_int + 22) / 45) % 8 {
+        0 => "北",
+        1 => "东北",
+        2 => "东",
+        3 => "东南",
+        4 => "南",
+        5 => "西南",
+        6 => "西",
+        _ => "西北",
+    };
+
+    let mut label: String<24> = String::new();
+    let rel_look = crate::proj::wrap_deg_180(head_yaw_deg);
+    if libm::fabsf(rel_look) >= 12.0 {
+        let dir_hint = if rel_look > 0.0 { "←路线" } else { "路线→" };
+        let _ = write!(label, "{cardinal} {deg_int}° · {dir_hint}");
+    } else {
+        let _ = write!(label, "{cardinal} {deg_int}°");
+    }
+
+    let cy = 50.0;
+    painter.draw_text(
+        label.as_str(),
+        VIEWPORT_CX,
+        cy,
+        11,
+        luma::TEXT,
+        225,
+        TextAlign::Center,
+    );
 }
 
 /// Measure total horizontal width occupied by the centered top focal turn header so corner
@@ -1494,6 +1564,282 @@ fn draw_top_focal_turn_header<B: RenderBackend>(
         240,
         TextAlign::Left,
     );
+}
+
+/// Render `NavDisplayMode::Map2D`: crisp top-down orthographic 2D waveguide vector map
+/// driven by real ego-relative route polyline, 2D building footprints, nearby POIs, heading-up
+/// ego chevron, rotating north compass, elevated turn header, and bottom ETA bar.
+pub fn render_map_2d<B: RenderBackend>(
+    painter: &mut StereoPainter<'_, B>,
+    summary: &NavSummary,
+    frame: &NavVectorFrame,
+    sys: &SystemSnapshot,
+    params: &NavRenderParams,
+) {
+    let m = clamp01(params.mode_morph);
+    let m2d = clamp01(params.map_2d_morph);
+    let map_alpha = (1.0 - smoothstep(0.0, 0.72, m)) * smoothstep(0.22, 0.92, m2d);
+    if map_alpha <= 0.01 {
+        return;
+    }
+
+    const EGO_X: f32 = VIEWPORT_CX;
+    const EGO_Y: f32 = 158.0;
+    const SCALE_PX_PER_M: f32 = 1.65;
+    const TOP_CLIP_Y: f32 = 44.0;
+    const BOT_CLIP_Y: f32 = 186.0;
+
+    let world_to_2d = |wx: f32, wz: f32| -> (f32, f32) {
+        (EGO_X + wx * SCALE_PX_PER_M, EGO_Y - wz * SCALE_PX_PER_M)
+    };
+
+    let map_layer = VisualProps::IDENTITY
+        .with_depth(depth::SURFACE)
+        .with_opacity(map_alpha);
+
+    painter.with_layer(map_layer, |p| {
+        // 1. Subtle 2D range rings (40m & 80m) and center axis crosshair for clear spatial scale.
+        p.stroke_circle(EGO_X, EGO_Y, 40.0 * SCALE_PX_PER_M, 1.0, luma::SUBTLE, 42);
+        p.stroke_circle(EGO_X, EGO_Y, 80.0 * SCALE_PX_PER_M, 1.0, luma::FAINT, 34);
+        p.stroke_line(
+            EGO_X,
+            TOP_CLIP_Y + 4.0,
+            EGO_X,
+            BOT_CLIP_Y - 4.0,
+            1.0,
+            false,
+            luma::FAINT,
+            26,
+        );
+
+        // 2. Real 2D building footprints (top-down rotated rectangles, capped to 14 nearest).
+        let mut drawn_bld = 0usize;
+        for b in frame.buildings.iter() {
+            if drawn_bld >= 14 {
+                break;
+            }
+            let cx_raw = (b.cx_dm as f32) * 0.1;
+            let cz_raw = (b.cz_dm as f32) * 0.1;
+            let (cwx, cwz) = transform_ego_xz(cx_raw, cz_raw, params.ego_dz_m, params.ego_yaw_rad);
+            let (csx, csy) = world_to_2d(cwx, cwz);
+            if csx < 16.0 || csx > VIEWPORT_W - 16.0 || csy < TOP_CLIP_Y || csy > BOT_CLIP_Y {
+                continue;
+            }
+            let hw = clamp((b.w_dm as f32) * 0.05, 1.5, 28.0);
+            let hd = clamp((b.d_dm as f32) * 0.05, 1.5, 28.0);
+            let yaw = (b.yaw_cdeg as f32) * 0.01 * (PI / 180.0);
+            let cos_b = libm::cosf(yaw);
+            let sin_b = libm::sinf(yaw);
+            let corners_local = [(-hw, -hd), (hw, -hd), (hw, hd), (-hw, hd)];
+            let mut poly = [(0.0f32, 0.0f32); 4];
+            for (i, &(lx, lz)) in corners_local.iter().enumerate() {
+                let rx = cx_raw + lx * cos_b + lz * sin_b;
+                let rz = cz_raw - lx * sin_b + lz * cos_b;
+                let (wx, wz) = transform_ego_xz(rx, rz, params.ego_dz_m, params.ego_yaw_rad);
+                poly[i] = world_to_2d(wx, wz);
+            }
+            p.fill_poly(&poly, luma::FAINT, 150);
+            p.stroke_line(poly[0].0, poly[0].1, poly[1].0, poly[1].1, 1.0, false, luma::DIM, 96);
+            p.stroke_line(poly[1].0, poly[1].1, poly[2].0, poly[2].1, 1.0, false, luma::DIM, 96);
+            drawn_bld += 1;
+        }
+
+        // 3. Real 2D glowing route polyline + animated flow chevrons.
+        if frame.route.len() >= 2 {
+            let mut pts = [(0.0f32, 0.0f32); MAX_ROUTE_POINTS];
+            let mut p_len = 0usize;
+            for rp in frame.route.iter().take(MAX_ROUTE_POINTS) {
+                let (wx, wz) = transform_ego_xz(
+                    (rp.x_dm as f32) * 0.1,
+                    (rp.z_dm as f32) * 0.1,
+                    params.ego_dz_m,
+                    params.ego_yaw_rad,
+                );
+                let (sx, sy) = world_to_2d(wx, wz);
+                let clamped_x = clamp(sx, 14.0, VIEWPORT_W - 14.0);
+                let clamped_y = clamp(sy, TOP_CLIP_Y, BOT_CLIP_Y);
+                if p_len == 0
+                    || libm::hypotf(clamped_x - pts[p_len - 1].0, clamped_y - pts[p_len - 1].1)
+                        >= 3.0
+                {
+                    pts[p_len] = (clamped_x, clamped_y);
+                    p_len += 1;
+                }
+            }
+            if p_len >= 2 {
+                let capped = p_len.min(16);
+                fill_mitered_strip_const_w(p, &pts[..capped], 5.8, luma::DIM, 72);
+                fill_mitered_strip_const_w(p, &pts[..capped], 2.5, luma::BRIGHT, 236);
+
+                // Compute arc length for 2D flow chevrons.
+                let mut cum = [0.0f32; 16];
+                for i in 1..capped {
+                    cum[i] = cum[i - 1]
+                        + libm::hypotf(pts[i].0 - pts[i - 1].0, pts[i].1 - pts[i - 1].1);
+                }
+                let total_len = cum[capped - 1];
+                if total_len >= 24.0 {
+                    for k in 0..3 {
+                        let u = if params.is_moving {
+                            let raw = (params.route_pulse_phase + (k as f32) / 3.0) % 1.0;
+                            let wrapped = if raw < 0.0 { raw + 1.0 } else { raw };
+                            lerp(0.14, 0.86, wrapped)
+                        } else {
+                            0.24 + (k as f32) * 0.26
+                        };
+                        let target = u * total_len;
+                        let mut seg = 0usize;
+                        while seg + 1 < capped - 1 && cum[seg + 1] < target {
+                            seg += 1;
+                        }
+                        let span = (cum[seg + 1] - cum[seg]).max(1e-3);
+                        let frac = clamp01((target - cum[seg]) / span);
+                        let px = lerp(pts[seg].0, pts[seg + 1].0, frac);
+                        let py = lerp(pts[seg].1, pts[seg + 1].1, frac);
+                        let dx = pts[seg + 1].0 - pts[seg].0;
+                        let dy = pts[seg + 1].1 - pts[seg].1;
+                        let slen = libm::hypotf(dx, dy).max(1e-3);
+                        let tx = dx / slen;
+                        let ty = dy / slen;
+                        let rx = -ty;
+                        let ry = tx;
+                        let sz = 5.0f32;
+                        let tri = [
+                            (px + tx * sz, py + ty * sz),
+                            (px - tx * sz * 0.55 + rx * sz * 0.78, py - ty * sz * 0.55 + ry * sz * 0.78),
+                            (px - tx * sz * 0.55 - rx * sz * 0.78, py - ty * sz * 0.55 - ry * sz * 0.78),
+                        ];
+                        p.fill_poly(&tri, luma::BRIGHT, 245);
+                    }
+                }
+            }
+        }
+
+        // 4. Real nearby POIs with collision culling.
+        let mut placed = [(0.0f32, 0.0f32); MAX_RENDERED_POIS];
+        let mut placed_n = 0usize;
+        for poi in frame.pois.iter().take(MAX_POIS) {
+            if placed_n >= MAX_RENDERED_POIS || poi.name.is_empty() {
+                continue;
+            }
+            let (wx, wz) = transform_ego_xz(
+                (poi.x_dm as f32) * 0.1,
+                (poi.z_dm as f32) * 0.1,
+                params.ego_dz_m,
+                params.ego_yaw_rad,
+            );
+            let (sx, sy) = world_to_2d(wx, wz);
+            if sx < 26.0 || sx > VIEWPORT_W - 26.0 || sy < TOP_CLIP_Y + 6.0 || sy > BOT_CLIP_Y - 6.0
+            {
+                continue;
+            }
+            let overlaps = placed[..placed_n]
+                .iter()
+                .any(|&(px, py)| libm::fabsf(px - sx) < 68.0 && libm::fabsf(py - sy) < 16.0);
+            if overlaps {
+                continue;
+            }
+            placed[placed_n] = (sx, sy);
+            placed_n += 1;
+
+            let r = 3.8f32;
+            let diamond = [(sx, sy - r), (sx + r, sy), (sx, sy + r), (sx - r, sy)];
+            p.fill_poly(&diamond, luma::BRIGHT, 235);
+            let label = poi.name.as_str();
+            let (tw, _) = p.measure_text(label, 12);
+            let pad_x = 5.0f32;
+            let box_w = tw + pad_x * 2.0;
+            let box_h = 17.0f32;
+            let (box_x, tx, align) = if sx >= EGO_X {
+                if sx + 7.0 + box_w <= VIEWPORT_W - 18.0 {
+                    (sx + 7.0, sx + 7.0 + pad_x, TextAlign::Left)
+                } else {
+                    let rx = (sx - 7.0).max(18.0 + box_w);
+                    (rx - box_w, rx - pad_x, TextAlign::Right)
+                }
+            } else if sx - 7.0 - box_w >= 18.0 {
+                (sx - 7.0 - box_w, sx - 7.0 - pad_x, TextAlign::Right)
+            } else {
+                let x = (sx + 7.0).min(VIEWPORT_W - 18.0 - box_w);
+                (x, x + pad_x, TextAlign::Left)
+            };
+            let plate = RectF::new(box_x, sy - box_h * 0.5, box_w, box_h);
+            p.fill_rect(plate, 0.0, luma::BG, 244);
+            p.draw_text(label, tx, sy, 12, luma::BRIGHT, 235, align);
+        }
+
+        // 5. Ego heading-up chevron at (EGO_X, EGO_Y).
+        let halo = [
+            (EGO_X, EGO_Y - 12.0),
+            (EGO_X + 9.5, EGO_Y + 9.5),
+            (EGO_X, EGO_Y + 5.0),
+            (EGO_X - 9.5, EGO_Y + 9.5),
+        ];
+        p.fill_poly(&halo, luma::BG, 225);
+        p.draw_icon(Icon::EgoArrow, EGO_X, EGO_Y, 18.0, 0.0, luma::BRIGHT, 255);
+
+        // 6. Compact rotating North compass indicator (top-right inside map band).
+        let comp_cx = VIEWPORT_W - 34.0;
+        let comp_cy = 62.0;
+        let north_rad = -((frame.heading_cdeg as f32) * 0.01 * (PI / 180.0));
+        let nx = libm::sinf(north_rad);
+        let ny = -libm::cosf(north_rad);
+        p.stroke_circle(comp_cx, comp_cy, 11.0, 1.0, luma::DIM, 110);
+        p.stroke_line(
+            comp_cx,
+            comp_cy,
+            comp_cx + nx * 8.0,
+            comp_cy + ny * 8.0,
+            1.4,
+            false,
+            luma::BRIGHT,
+            230,
+        );
+        p.draw_text(
+            "N",
+            comp_cx,
+            comp_cy + 16.0,
+            10,
+            luma::DIM,
+            180,
+            TextAlign::Center,
+        );
+    });
+
+    if map_alpha > 0.04 {
+        painter.apply_edge_fade(
+            26.0 * map_alpha,
+            26.0 * map_alpha,
+            56.0 * map_alpha,
+            22.0 * map_alpha,
+        );
+    }
+
+    let header_w = measure_top_focal_turn_header_width(painter, summary);
+    draw_corner_status_whispers(painter, sys, header_w, m);
+
+    let header_props = VisualProps::IDENTITY
+        .with_depth(depth::ELEVATED)
+        .with_opacity(map_alpha);
+    painter.with_layer(header_props, |p| {
+        draw_top_focal_turn_header(p, summary);
+    });
+
+    let eta_props = VisualProps::IDENTITY
+        .with_depth(depth::SURFACE)
+        .with_opacity(map_alpha);
+    painter.with_layer(eta_props, |p| {
+        let eta_line = format_eta_line(summary, sys);
+        p.draw_text(
+            eta_line.as_str(),
+            VIEWPORT_CX,
+            207.0,
+            13,
+            luma::TEXT,
+            225,
+            TextAlign::Center,
+        );
+    });
 }
 
 /// Render `NavDisplayMode::Lite` (轻打扰模式):

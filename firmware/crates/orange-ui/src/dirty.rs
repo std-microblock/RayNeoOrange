@@ -118,7 +118,7 @@ pub struct DirtyTracker {
     pub force_redraw: bool,
     /// Target frame interval (ms) while animations are actively moving (~60 Hz default).
     active_frame_ms: u32,
-    /// Target frame interval (ms) during steady continuous rendering (~30 Hz default).
+    /// Target frame interval (ms) during steady continuous rendering (~60 Hz default).
     continuous_frame_ms: u32,
     /// Sleep interval (ms) when completely idle with GPU & display clocks powered down.
     idle_sleep_ms: u32,
@@ -134,8 +134,8 @@ impl Default for DirtyTracker {
 impl DirtyTracker {
     /// Default frame interval while animations are active (`16 ms` ≈ 60 Hz).
     pub const DEFAULT_ACTIVE_FRAME_MS: u32 = 16;
-    /// Default frame interval during steady continuous rendering (`33 ms` ≈ 30 Hz).
-    pub const DEFAULT_CONTINUOUS_FRAME_MS: u32 = 33;
+    /// Default frame interval during steady continuous rendering (`16 ms` ≈ 60 Hz).
+    pub const DEFAULT_CONTINUOUS_FRAME_MS: u32 = 16;
     /// Default deep-idle sleep interval when nothing requires redraw (`2000 ms`).
     pub const DEFAULT_IDLE_SLEEP_MS: u32 = 2_000;
     /// Upper bound for smart next-minute idle sleep when completely static (`5000 ms`).
@@ -222,7 +222,7 @@ impl DirtyTracker {
     ///
     /// - `0 ms`: immediate wakeup when state changed or `force_redraw` is set.
     /// - `active_frame_ms` (`16 ms`): high-smoothness 60 Hz cadence while springs/tweens move.
-    /// - `continuous_frame_ms` (`33 ms`): steady 30 Hz cadence for live nav/lyrics streams.
+    /// - `continuous_frame_ms` (`16 ms`): steady 60 Hz cadence for live nav/lyrics/reader streams.
     /// - `idle_sleep_ms` (`2000 ms` default): low-power idle sleep when nothing needs redraw.
     #[inline]
     pub const fn recommended_sleep_ms(&self) -> u32 {

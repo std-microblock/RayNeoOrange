@@ -116,21 +116,29 @@ impl Default for Camera3D {
 }
 
 impl Camera3D {
-    /// Default elevated chase camera tuned for `540 × 220` AR waveguides.
+    /// Elevated 3D drone orbital chase camera tuned for `540 × 220` AR waveguides.
     ///
-    /// - `yaw_parallax_deg`: subtle head-yaw look-around offset in degrees (clamped to `±12°`).
+    /// Orbits freely 360° around the ego anchor as the wearer turns their head (`yaw_parallax_deg`
+    /// in `[-180°, +180°]`), allowing full natural look-around inspection of surrounding 3D buildings,
+    /// streets, and shops on the left, right, and behind.
+    ///
+    /// - `yaw_parallax_deg`: head-yaw look-around angle in degrees (`-180.0..=180.0`).
     /// - `eye_sign`: `+1.0` Left eye, `-1.0` Right eye, `0.0` when stereo disparity is
     ///   delegated to `StereoPainter::with_abs_depth`.
     /// - `parallax_scale`: global user stereo intensity (`0.0..=1.6`).
     pub fn chase_cam(yaw_parallax_deg: f32, eye_sign: f32, parallax_scale: f32) -> Self {
-        let clamped_yaw = clamp(yaw_parallax_deg, -12.0, 12.0);
-        let yaw_rad = clamped_yaw * (PI / 180.0);
-        // Subtle lateral dolly paired with head yaw creates an authentic AR window feel.
-        let lateral_x = clamped_yaw * 0.14;
+        let wrapped_yaw = wrap_deg_180(yaw_parallax_deg);
+        let yaw_rad = wrapped_yaw * (PI / 180.0);
+        // True 3D drone orbit around ego (0, 0, 0) at radius 22m, altitude 16.5m:
+        // At yaw = 0°, camera sits at (0, 16.5, -22) looking toward +Z.
+        // Turning head +90° right orbits drone to (-22, 16.5, 0) looking toward +X (right side buildings!).
+        let orbit_r = 22.0f32;
+        let pos_x_m = -orbit_r * sinf(yaw_rad);
+        let pos_z_m = -orbit_r * cosf(yaw_rad);
         Self {
-            pos_x_m: lateral_x,
-            pos_y_m: 16.0,
-            pos_z_m: -22.0,
+            pos_x_m,
+            pos_y_m: 16.5,
+            pos_z_m,
             pitch_rad: 23.0 * (PI / 180.0),
             yaw_rad,
             focal_px: 240.0,

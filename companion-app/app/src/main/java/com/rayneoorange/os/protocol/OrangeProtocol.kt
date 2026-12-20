@@ -671,7 +671,8 @@ object OrangeProtocol {
 
     enum class NavDisplayMode(val wireValue: Int) {
         IMMERSIVE_3D(0),
-        LITE(1);
+        LITE(1),
+        MAP_2D(2);
 
         companion object {
             fun fromWire(v: Int): NavDisplayMode =

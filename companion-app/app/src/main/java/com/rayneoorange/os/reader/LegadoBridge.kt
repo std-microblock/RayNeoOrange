@@ -1,9 +1,8 @@
 package com.rayneoorange.os.reader
 
+import android.content.ContentValues
 import android.content.Context
-import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
-import android.os.Process
 import com.rayneoorange.os.protocol.OrangeProtocol
 import com.rayneoorange.os.root.RootPowerController
 import kotlinx.coroutines.Dispatchers
@@ -11,19 +10,13 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.io.File
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
-import java.nio.ByteBuffer
-import java.nio.charset.Charset
-import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
-import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 data class LegadoBook(
     val bookUrl: String,
@@ -38,6 +31,7 @@ data class LegadoBook(
     val originName: String = "",
     val charset: String = "UTF-8",
     val type: Int = 8,
+    val rawBookJson: String? = null,
 )
 
 data class LegadoChapter(
@@ -49,7 +43,6 @@ data class LegadoChapter(
 enum class LegadoSyncTier(val label: String) {
     WEB_SERVICE(LegadoBridge.SYNC_SOURCE_WEB_SERVICE),
     CONTENT_PROVIDER(LegadoBridge.SYNC_SOURCE_CONTENT_PROVIDER),
-    ROOT_SQLITE(LegadoBridge.SYNC_SOURCE_ROOT_SQLITE),
     NOT_INSTALLED(LegadoBridge.SYNC_SOURCE_NOT_INSTALLED),
     EMPTY(LegadoBridge.SYNC_SOURCE_EMPTY),
 }
@@ -231,10 +224,10 @@ class LegadoStreamBuffer(
 }
 
 /**
- * 3-Tier bridge to Legado (`D:\legado-with-MD3` / upstream Legado) supporting:
+ * 2-Tier bridge to Legado (`D:\legado-with-MD3` / upstream Legado) supporting:
  * - **Tier A**: Built-in WebService (`http://127.0.0.1:1122`) for read + live `ReadBook.webBookProgress` write-back.
- * - **Tier B**: Exported `ReaderProvider` ContentProvider (`content://<pkg>.readerProvider/...`) — zero-config, no Root, no WebService.
- * - **Tier C**: Root SQLite (`legado.db`) + `.nb` chapter cache fallback + Root SQLite `UPDATE books` write-back.
+ * - **Tier B**: Exported `ReaderProvider` ContentProvider (`content://<pkg>.readerProvider/...`) — zero-config,
+ *   no Root, no WebService, safe Room DB read + `book/insert` progress write-back.
  */
 class LegadoBridge(
     private val context: Context,
@@ -255,11 +248,9 @@ class LegadoBridge(
 
         const val SYNC_SOURCE_WEB_SERVICE = "阅读 WebService"
         const val SYNC_SOURCE_CONTENT_PROVIDER = "阅读 ContentProvider"
-        const val SYNC_SOURCE_ROOT_SQLITE = "阅读 Root 书库"
         const val SYNC_SOURCE_NOT_INSTALLED = "未检测到阅读"
         const val SYNC_SOURCE_EMPTY = "阅读暂无书籍"
 
-        private val LEGADO_FILE_NAME_REGEX = Regex("""[\\/:*?"<>|.]""")
         private val HTML_BR_REGEX = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
         private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
         private val HTML_ENTITY_REGEX = Regex("""&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);""")
@@ -315,55 +306,6 @@ class LegadoBridge(
             else -> 4
         }
 
-        /** Lowercase 32-char hex MD5 matching Legado `MD5Utils.md5Encode`. */
-        fun md5Encode32(input: String): String {
-            val digest = MessageDigest.getInstance("MD5").digest(input.toByteArray(Charsets.UTF_8))
-            val sb = StringBuilder(32)
-            for (b in digest) {
-                sb.append(String.format(Locale.US, "%02x", b.toInt() and 0xFF))
-            }
-            return sb.toString()
-        }
-
-        /** 16-char middle MD5 slice matching Legado `MD5Utils.md5Encode16`. */
-        fun md5Encode16(input: String): String = md5Encode32(input).substring(8, 24)
-
-        /**
-         * Exact book cache folder formula matching `D:\legado-with-MD3` `Book.getFolderNameNoCache()`:
-         * `name.replace(Regex("[\\\\/:*?\"<>|.]"), "").take(9) + md5Encode16(bookUrl)`.
-         */
-        fun computeBookFolder(bookName: String, bookUrl: String): String {
-            val clean = bookName.replace(LEGADO_FILE_NAME_REGEX, "")
-            val prefix = clean.take(9)
-            return prefix + md5Encode16(bookUrl)
-        }
-
-        /**
-         * Exact chapter cache stem matching `D:\legado-with-MD3` `BookChapter.getFileName()` without suffix:
-         * `String.format(Locale.US, "%05d-%s", chapterIndex, md5Encode16(chapterTitle))`.
-         */
-        fun computeChapterStem(chapterIndex: Int, chapterTitle: String): String =
-            String.format(Locale.US, "%05d-%s", chapterIndex, md5Encode16(chapterTitle))
-
-        /**
-         * Candidate `.nb` cache paths for a chapter (Legado-MD3 nested path first, legacy flat path second).
-         */
-        fun buildChapterCachePaths(
-            packageName: String,
-            bookName: String,
-            bookUrl: String,
-            chapterIndex: Int,
-            chapterTitle: String,
-        ): List<String> {
-            val bookFolder = computeBookFolder(bookName, bookUrl)
-            val stem = computeChapterStem(chapterIndex, chapterTitle)
-            val base = "/storage/emulated/0/Android/data/$packageName/files/book_cache/$bookFolder"
-            return listOf(
-                "$base/$stem/$stem.nb",
-                "$base/$stem.nb",
-            )
-        }
-
         /**
          * Deterministic u32 book ID (`>= 0x8000_0000`) for a Legado `bookUrl` so it never collides
          * with local Companion `BookItem.bookId` values (`<= 0x7FFF_FFFF`).
@@ -415,6 +357,7 @@ class LegadoBridge(
                         originName = o.optStringOrEmpty("originName"),
                         charset = o.optStringOrEmpty("charset", "UTF-8").ifBlank { "UTF-8" },
                         type = type,
+                        rawBookJson = o.toString(),
                     ),
                 )
             }
@@ -543,27 +486,49 @@ class LegadoBridge(
             .put("durChapterTitle", chapterTitle)
             .toString()
 
-        fun buildRootProgressUpdateSql(
-            bookUrl: String,
+        /**
+         * Updates only the 4 reading-progress fields inside a full Legado `Book` JSON object
+         * (from `books/query` or `/getBookshelf`) so it can be written back losslessly via
+         * `ReaderProvider` `content://<pkg>.readerProvider/book/insert` (`BookController.saveBook`).
+         */
+        fun patchBookJsonProgress(
+            rawBookJson: String,
             chapterIndex: Int,
             utf16Pos: Int,
             chapterTitle: String,
             timeMs: Long,
-        ): String {
-            val safeTitle = sqlEscape(chapterTitle)
-            val safeUrl = sqlEscape(bookUrl)
-            return "PRAGMA busy_timeout=3000; " +
-                "UPDATE books SET " +
-                "durChapterIndex=${chapterIndex.coerceAtLeast(0)}, " +
-                "durChapterPos=${utf16Pos.coerceAtLeast(0)}, " +
-                "durChapterTitle='$safeTitle', " +
-                "durChapterTime=$timeMs " +
-                "WHERE bookUrl='$safeUrl';"
+        ): String? {
+            if (rawBookJson.isBlank()) return null
+            return runCatching {
+                val obj = JSONObject(rawBookJson)
+                if (obj.optStringOrEmpty("bookUrl").isBlank()) return null
+                obj.put("durChapterIndex", chapterIndex.coerceAtLeast(0))
+                obj.put("durChapterPos", utf16Pos.coerceAtLeast(0))
+                obj.put("durChapterTitle", chapterTitle)
+                obj.put("durChapterTime", timeMs)
+                obj.toString()
+            }.getOrNull()
         }
 
-        private fun sqlEscape(value: String): String = value.replace("'", "''")
-
-        private fun shellSingleQuote(value: String): String = value.replace("'", "'\\''")
+        /**
+         * Finds and returns the raw JSON object string for [bookUrl] inside a Legado
+         * `ReturnData` bookshelf JSON payload.
+         */
+        fun extractRawBookJsonFromShelf(shelfReturnDataJson: String, bookUrl: String): String? {
+            if (shelfReturnDataJson.isBlank() || bookUrl.isBlank()) return null
+            return runCatching {
+                val root = JSONObject(shelfReturnDataJson)
+                if (!root.optBoolean("isSuccess", false)) return null
+                val arr = root.optJSONArray("data") ?: return null
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    if (o.optStringOrEmpty("bookUrl").trim() == bookUrl) {
+                        return o.toString()
+                    }
+                }
+                null
+            }.getOrNull()
+        }
 
         private fun JSONObject.optStringOrEmpty(key: String, fallback: String = ""): String =
             if (isNull(key)) fallback else optString(key, fallback)
@@ -579,8 +544,7 @@ class LegadoBridge(
     }
 
     /**
-     * Detects the first installed Legado package in priority order
-     * (`io.legato.kazusa` -> `io.legato.kazusa.debug` -> upstream packages).
+     * Detects the first installed Legado package in priority order from [RootPowerController.LEGADO_PACKAGES].
      */
     fun detectInstalledPackage(): String? {
         val pm = context.packageManager
@@ -668,36 +632,6 @@ class LegadoBridge(
             }
         }
 
-        if (tierRespondedEmpty) {
-            return@withContext LegadoShelfResult(
-                installedPackage = installedPkg,
-                books = emptyList(),
-                sourceLabel = SYNC_SOURCE_EMPTY,
-                tier = LegadoSyncTier.EMPTY,
-            )
-        }
-
-        // Tier C: Root SQLite fallback (/data/data/<pkg>/databases/legado.db)
-        val rootBooks = queryRootBookshelf(installedPkg)
-        if (rootBooks != null) {
-            return@withContext if (rootBooks.isNotEmpty()) {
-                onLog("[Legado] Root SQLite ($installedPkg) 同步书架成功 (${rootBooks.size} 本)")
-                LegadoShelfResult(
-                    installedPackage = installedPkg,
-                    books = rootBooks,
-                    sourceLabel = SYNC_SOURCE_ROOT_SQLITE,
-                    tier = LegadoSyncTier.ROOT_SQLITE,
-                )
-            } else {
-                LegadoShelfResult(
-                    installedPackage = installedPkg,
-                    books = emptyList(),
-                    sourceLabel = SYNC_SOURCE_EMPTY,
-                    tier = LegadoSyncTier.EMPTY,
-                )
-            }
-        }
-
         LegadoShelfResult(
             installedPackage = installedPkg,
             books = emptyList(),
@@ -707,7 +641,7 @@ class LegadoBridge(
     }
 
     /**
-     * Loads the chapter table of contents for [book] via Tier A -> Tier B -> Tier C.
+     * Loads the chapter table of contents for [book] via Tier A -> Tier B.
      */
     suspend fun fetchChapterList(
         book: LegadoBook,
@@ -737,13 +671,12 @@ class LegadoBridge(
             if (parsed.isNotEmpty()) return@withContext parsed
         }
 
-        // Tier C: Root SQLite
-        queryRootChapterList(pkg, book.bookUrl).orEmpty()
+        emptyList()
     }
 
     /**
      * Loads the plain body text of [chapterIndex] for [book] via:
-     * Tier A (`format=semantic` with plain-string fallback) -> Tier B (ReaderProvider) -> Tier C (`.nb` cache).
+     * Tier A (`format=semantic` with plain-string fallback) -> Tier B (ReaderProvider).
      */
     suspend fun fetchChapterContent(
         book: LegadoBook,
@@ -778,28 +711,14 @@ class LegadoBridge(
 
         // Tier B: ContentProvider
         val providerRaw = queryProviderBookContent(pkg, book.bookUrl, chapterIndex)
-        val providerParsed = providerRaw?.let { parseContentReturnData(it) }
-        if (!providerParsed.isNullOrBlank()) {
-            return@withContext providerParsed
-        }
-
-        // Tier C: Root `.nb` cache fallback
-        val resolvedTitle = chapterTitle.ifBlank {
-            if (chapterIndex == book.durChapterIndex) book.durChapterTitle else ""
-        }
-        if (resolvedTitle.isNotBlank()) {
-            val cached = readCachedNbFile(pkg, book, chapterIndex, resolvedTitle)
-            if (!cached.isNullOrBlank()) {
-                return@withContext normalizeChapterBody(cached)
-            }
-        }
-        null
+        providerRaw?.let { parseContentReturnData(it) }?.takeIf { it.isNotBlank() }
     }
 
     /**
-     * Writes reading progress back to Legado:
-     * 1. Tier A: `POST /saveBookProgress` (updates DB AND live `ReadBook.webBookProgress`).
-     * 2. Tier C fallback: Root SQLite `UPDATE books SET ... WHERE bookUrl=...`.
+     * Writes reading progress back to Legado using a 2-tier pipeline:
+     * 1. **Tier A**: WebService `POST /saveBookProgress` (updates Room DB, WebDAV, AND live `ReadBook.webBookProgress`).
+     * 2. **Tier B**: Exported `ReaderProvider` ContentProvider (`book/progress/insert` + `book/insert` with full
+     *    patched `Book` JSON -> `BookController.saveBook()`, updating Room DB + WebDAV with zero Root/WebService).
      */
     suspend fun saveBookProgress(
         book: LegadoBook,
@@ -810,25 +729,41 @@ class LegadoBridge(
         installedPkg: String? = null,
     ): Boolean = withContext(Dispatchers.IO) {
         val safeTitle = chapterTitle.ifBlank { book.durChapterTitle.ifBlank { "第 ${chapterIndex + 1} 章" } }
+        val safeChapterIdx = chapterIndex.coerceAtLeast(0)
+        val safeUtf16Pos = utf16Pos.coerceAtLeast(0)
 
-        // Tier A: WebService POST /saveBookProgress
+        // Tier A: WebService POST /saveBookProgress (also sets live ReadBook.webBookProgress)
         if (isWebServiceReachable()) {
-            val payload = buildSaveProgressJson(book, chapterIndex, utf16Pos, safeTitle, timeMs)
+            val payload = buildSaveProgressJson(book, safeChapterIdx, safeUtf16Pos, safeTitle, timeMs)
             val resp = httpPostJson("$webBaseUrl/saveBookProgress", payload)
             val ok = resp != null && runCatching { JSONObject(resp).optBoolean("isSuccess", false) }.getOrDefault(false)
             if (ok) {
-                onLog("[Legado] 进度已回写 WebService: ${book.name} #${chapterIndex + 1} pos=$utf16Pos")
+                onLog("[Legado] 进度已回写 WebService: ${book.name} #${safeChapterIdx + 1} pos=$safeUtf16Pos")
                 return@withContext true
             }
         }
 
-        // Tier C: Root SQLite UPDATE fallback
-        val pkg = installedPkg ?: detectInstalledPackage() ?: return@withContext false
-        val okRoot = writeRootProgress(pkg, book.bookUrl, chapterIndex, utf16Pos, safeTitle, timeMs)
-        if (okRoot) {
-            onLog("[Legado] 进度已回写 Root SQLite: ${book.name} #${chapterIndex + 1} pos=$utf16Pos")
+        val pkg = installedPkg ?: detectInstalledPackage()
+        if (pkg == null) {
+            onLog("[WARN] [Legado] 进度回写失败: 未检测到阅读应用")
+            return@withContext false
         }
-        okRoot
+
+        // Tier B: Exported ReaderProvider ContentProvider (zero-config, no Root, no WebService)
+        val okProvider = writeProviderProgress(
+            pkg = pkg,
+            book = book,
+            chapterIndex = safeChapterIdx,
+            utf16Pos = safeUtf16Pos,
+            chapterTitle = safeTitle,
+            timeMs = timeMs,
+        )
+        if (okProvider) {
+            onLog("[Legado] 进度已回写 ContentProvider ($pkg): ${book.name} #${safeChapterIdx + 1} pos=$safeUtf16Pos")
+        } else {
+            onLog("[WARN] [Legado] 进度回写失败 ($pkg): ${book.name} #${safeChapterIdx + 1} pos=$safeUtf16Pos")
+        }
+        okProvider
     }
 
     // -------------------------------------------------------------------------
@@ -927,205 +862,73 @@ class LegadoBridge(
         return queryProviderResultColumn(uri)
     }
 
+    private fun writeProviderProgress(
+        pkg: String,
+        book: LegadoBook,
+        chapterIndex: Int,
+        utf16Pos: Int,
+        chapterTitle: String,
+        timeMs: Long,
+    ): Boolean {
+        // B1: Try `book/progress/insert` first (supported by forks that wired SaveBookProgress URI;
+        // harmless no-op returning null on upstream Legado / Legado-MD3 where only `book/insert` is registered).
+        runCatching {
+            val progressUri = Uri.Builder()
+                .scheme("content")
+                .authority("$pkg.readerProvider")
+                .appendPath("book")
+                .appendPath("progress")
+                .appendPath("insert")
+                .build()
+            val progressValues = ContentValues().apply {
+                put("json", buildSaveProgressJson(book, chapterIndex, utf16Pos, chapterTitle, timeMs))
+            }
+            context.contentResolver.insert(progressUri, progressValues)
+        }
+
+        // B2: Fetch the latest full Book JSON from `books/query` (falling back to cached rawBookJson),
+        // patch only the 4 progress fields, and call `book/insert` (`BookController.saveBook`).
+        val latestShelfJson = queryProviderBookshelf(pkg)
+        val baseBookJson = latestShelfJson?.let { extractRawBookJsonFromShelf(it, book.bookUrl) }
+            ?: book.rawBookJson
+            ?: return false
+
+        val patchedJson = patchBookJsonProgress(
+            rawBookJson = baseBookJson,
+            chapterIndex = chapterIndex,
+            utf16Pos = utf16Pos,
+            chapterTitle = chapterTitle,
+            timeMs = timeMs,
+        ) ?: return false
+
+        val insertOk = runCatching {
+            val bookInsertUri = Uri.Builder()
+                .scheme("content")
+                .authority("$pkg.readerProvider")
+                .appendPath("book")
+                .appendPath("insert")
+                .build()
+            val values = ContentValues().apply {
+                put("json", patchedJson)
+            }
+            context.contentResolver.insert(bookInsertUri, values)
+            true
+        }.getOrDefault(false)
+        if (!insertOk) return false
+
+        // Verify persisted progress via a fast Binder read-back from `books/query`
+        val verifyShelfJson = queryProviderBookshelf(pkg) ?: return true
+        val verifiedBook = parseBookshelfReturnData(verifyShelfJson)
+            .firstOrNull { it.bookUrl == book.bookUrl }
+            ?: return true
+        return verifiedBook.durChapterIndex == chapterIndex && verifiedBook.durChapterPos == utf16Pos
+    }
+
     private fun queryProviderResultColumn(uri: Uri): String? = runCatching {
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             if (!cursor.moveToFirst()) return@use null
             val colIdx = cursor.getColumnIndex("result").takeIf { it >= 0 } ?: 0
             cursor.getString(colIdx)
         }
-    }.getOrNull()
-
-    // -------------------------------------------------------------------------
-    // Tier C — Root SQLite snapshot & `.nb` cache helpers
-    // -------------------------------------------------------------------------
-
-    private fun <T> withRootDatabaseSnapshot(pkg: String, block: (SQLiteDatabase) -> T): T? {
-        if (pkg !in RootPowerController.LEGADO_PACKAGES) return null
-        val snapshotDir = File(context.cacheDir, "legado_db_snap").apply { mkdirs() }
-        val snapDb = File(snapshotDir, "legado_${System.nanoTime()}.db")
-        val snapWal = File("${snapDb.absolutePath}-wal")
-        val snapShm = File("${snapDb.absolutePath}-shm")
-        val srcDb = "/data/data/$pkg/databases/legado.db"
-        val uid = Process.myUid()
-
-        val copyCmd = buildString {
-            append("cp -f '$srcDb' '${snapDb.absolutePath}' || exit 1; ")
-            append("[ -f '${srcDb}-wal' ] && cp -f '${srcDb}-wal' '${snapWal.absolutePath}'; ")
-            append("[ -f '${srcDb}-shm' ] && cp -f '${srcDb}-shm' '${snapShm.absolutePath}'; ")
-            append("chown $uid:$uid '${snapDb.absolutePath}' && chmod 600 '${snapDb.absolutePath}'; ")
-            append("[ -f '${snapWal.absolutePath}' ] && chown $uid:$uid '${snapWal.absolutePath}' && chmod 600 '${snapWal.absolutePath}'; ")
-            append("[ -f '${snapShm.absolutePath}' ] && chown $uid:$uid '${snapShm.absolutePath}' && chmod 600 '${snapShm.absolutePath}'; ")
-            append("exit 0")
-        }
-
-        return try {
-            if (execSuExitCode(copyCmd, timeoutSec = 4) != 0 || !snapDb.exists()) {
-                return null
-            }
-            // Open temp snapshot RW so SQLite can cleanly replay any copied -wal journal without touching Legado's live DB.
-            val db = SQLiteDatabase.openDatabase(
-                snapDb.absolutePath,
-                null,
-                SQLiteDatabase.OPEN_READWRITE,
-            )
-            db.use(block)
-        } catch (_: Throwable) {
-            null
-        } finally {
-            snapDb.delete()
-            snapWal.delete()
-            snapShm.delete()
-        }
-    }
-
-    private fun queryRootBookshelf(pkg: String): List<LegadoBook>? = withRootDatabaseSnapshot(pkg) { db ->
-        val list = mutableListOf<LegadoBook>()
-        val sql = """
-            SELECT bookUrl, name, author, durChapterIndex, durChapterPos,
-                   durChapterTitle, durChapterTime, totalChapterNum,
-                   origin, originName, charset, type
-            FROM books
-            WHERE (type & $NON_TEXT_BOOK_TYPE_MASK) = 0
-            ORDER BY durChapterTime DESC
-        """.trimIndent()
-        db.rawQuery(sql, null).use { c ->
-            while (c.moveToNext()) {
-                val url = c.getString(0)?.trim().orEmpty()
-                if (url.isEmpty()) continue
-                list.add(
-                    LegadoBook(
-                        bookUrl = url,
-                        name = c.getString(1)?.ifBlank { "未命名书籍" } ?: "未命名书籍",
-                        author = c.getString(2).orEmpty(),
-                        durChapterIndex = c.getInt(3).coerceAtLeast(0),
-                        durChapterPos = c.getInt(4).coerceAtLeast(0),
-                        durChapterTitle = c.getString(5).orEmpty(),
-                        durChapterTime = c.getLong(6),
-                        totalChapterNum = c.getInt(7).coerceAtLeast(0),
-                        origin = c.getString(8).orEmpty(),
-                        originName = c.getString(9).orEmpty(),
-                        charset = c.getString(10)?.ifBlank { "UTF-8" } ?: "UTF-8",
-                        type = c.getInt(11),
-                    ),
-                )
-            }
-        }
-        list
-    }
-
-    private fun queryRootChapterList(pkg: String, bookUrl: String): List<LegadoChapter>? =
-        withRootDatabaseSnapshot(pkg) { db ->
-            val list = mutableListOf<LegadoChapter>()
-            val sql = """
-                SELECT "index", title, url
-                FROM chapters
-                WHERE bookUrl = ?
-                ORDER BY "index" ASC
-            """.trimIndent()
-            db.rawQuery(sql, arrayOf(bookUrl)).use { c ->
-                while (c.moveToNext()) {
-                    val idx = c.getInt(0).coerceAtLeast(0)
-                    val title = c.getString(1)?.ifBlank { "第 ${idx + 1} 章" } ?: "第 ${idx + 1} 章"
-                    val url = c.getString(2).orEmpty()
-                    list.add(LegadoChapter(index = idx, title = title, url = url))
-                }
-            }
-            list
-        }
-
-    private fun readCachedNbFile(
-        pkg: String,
-        book: LegadoBook,
-        chapterIndex: Int,
-        chapterTitle: String,
-    ): String? {
-        val candidates = buildChapterCachePaths(pkg, book.name, book.bookUrl, chapterIndex, chapterTitle)
-        for (path in candidates) {
-            val direct = runCatching {
-                val f = File(path)
-                if (f.isFile && f.canRead()) f.readBytes() else null
-            }.getOrNull()
-            val rawBytes = direct ?: execSuReadBytes(
-                "[ -f '${shellSingleQuote(path)}' ] && cat '${shellSingleQuote(path)}'",
-                timeoutSec = 4,
-            )
-            if (rawBytes != null && rawBytes.isNotEmpty()) {
-                val decoded = decodeBookBytes(rawBytes, book.charset)
-                if (decoded.isNotBlank()) return decoded
-            }
-        }
-        return null
-    }
-
-    private fun writeRootProgress(
-        pkg: String,
-        bookUrl: String,
-        chapterIndex: Int,
-        utf16Pos: Int,
-        chapterTitle: String,
-        timeMs: Long,
-    ): Boolean {
-        if (pkg !in RootPowerController.LEGADO_PACKAGES) return false
-        val sql = buildRootProgressUpdateSql(bookUrl, chapterIndex, utf16Pos, chapterTitle, timeMs)
-        val dbPath = "/data/data/$pkg/databases/legado.db"
-        val runner = "for b in sqlite3 /system/bin/sqlite3 /system/xbin/sqlite3 /data/local/tmp/sqlite3; do " +
-            "if command -v \$b >/dev/null 2>&1 || [ -x \$b ]; then exec \$b '$dbPath'; fi; done; exit 127"
-        return runCatching {
-            val proc = ProcessBuilder("su", "-c", runner)
-                .redirectErrorStream(true)
-                .start()
-            proc.outputStream.use { out ->
-                out.write(sql.toByteArray(Charsets.UTF_8))
-                out.write('\n'.code)
-                out.flush()
-            }
-            if (!proc.waitFor(5, TimeUnit.SECONDS)) {
-                proc.destroyForcibly()
-                return@runCatching false
-            }
-            proc.exitValue() == 0
-        }.getOrDefault(false)
-    }
-
-    private fun decodeBookBytes(raw: ByteArray, preferredCharset: String): String {
-        val utf8Decoder = Charsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
-        return runCatching {
-            utf8Decoder.decode(ByteBuffer.wrap(raw)).toString()
-        }.getOrElse {
-            runCatching {
-                if (preferredCharset.isNotBlank() && !preferredCharset.equals("UTF-8", ignoreCase = true)) {
-                    String(raw, Charset.forName(preferredCharset))
-                } else {
-                    String(raw, Charset.forName("GB18030"))
-                }
-            }.getOrElse {
-                String(raw, Charsets.UTF_8)
-            }
-        }
-    }
-
-    private fun execSuExitCode(command: String, timeoutSec: Long): Int = runCatching {
-        val proc = ProcessBuilder("su", "-c", command)
-            .redirectErrorStream(true)
-            .start()
-        if (!proc.waitFor(timeoutSec, TimeUnit.SECONDS)) {
-            proc.destroyForcibly()
-            return -1
-        }
-        proc.exitValue()
-    }.getOrDefault(-1)
-
-    private fun execSuReadBytes(command: String, timeoutSec: Long): ByteArray? = runCatching {
-        val proc = ProcessBuilder("su", "-c", command)
-            .redirectErrorStream(false)
-            .start()
-        val bytes = proc.inputStream.use { it.readBytes() }
-        if (!proc.waitFor(timeoutSec, TimeUnit.SECONDS)) {
-            proc.destroyForcibly()
-            return null
-        }
-        if (proc.exitValue() == 0 && bytes.isNotEmpty()) bytes else null
     }.getOrNull()
 }

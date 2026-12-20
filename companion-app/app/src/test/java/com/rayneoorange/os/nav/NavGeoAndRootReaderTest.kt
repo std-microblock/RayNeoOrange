@@ -1,0 +1,133 @@
+package com.rayneoorange.os.nav
+
+import com.rayneoorange.os.protocol.OrangeProtocol
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.abs
+
+class NavGeoAndRootReaderTest {
+
+    @Test
+    fun `wgs84ToGcj02 shifts mainland China coordinates and preserves overseas coordinates`() {
+        val shanghaiGcj = NavGeoMath.wgs84ToGcj02(31.2304, 121.4737)
+        assertTrue(shanghaiGcj.isValid())
+        assertTrue(abs(shanghaiGcj.lat - 31.2304) > 0.0005)
+        assertTrue(abs(shanghaiGcj.lng - 121.4737) > 0.002)
+
+        val tokyo = NavGeoMath.wgs84ToGcj02(35.6762, 139.6503)
+        assertEquals(35.6762, tokyo.lat, 1e-6)
+        assertEquals(139.6503, tokyo.lng, 1e-6)
+    }
+
+    @Test
+    fun `buildRealNavPacket computes real turn maneuver, true heading, and 360 degree surrounding buildings and shops`() {
+        val ego = GeoPoint(31.2198, 121.4648)
+        // Route goes North 60m then turns right (East) 80m
+        val northTurn = GeoPoint(31.2198 + 60.0 / 111_320.0, 121.4648)
+        val eastEnd = GeoPoint(northTurn.lat, northTurn.lng + 80.0 / (111_320.0 * kotlin.math.cos(Math.toRadians(ego.lat))))
+
+        // Place buildings on ALL sides (front, right, left, behind) to verify 360° drone look-around coverage
+        val bFront = SdkMapBuilding(GeoPoint(ego.lat + 35.0 / 111_320.0, ego.lng + 15.0 / 95_000.0), 16f, 14f, 24f, 0f, "前楼")
+        val bRight = SdkMapBuilding(GeoPoint(ego.lat, ego.lng + 30.0 / 95_000.0), 18f, 12f, 28f, 0f, "右楼")
+        val bBehind = SdkMapBuilding(GeoPoint(ego.lat - 28.0 / 111_320.0, ego.lng - 12.0 / 95_000.0), 14f, 14f, 20f, 0f, "后楼")
+        val shopRight = SdkMapPoi("星巴克", GeoPoint(ego.lat + 5.0 / 111_320.0, ego.lng + 22.0 / 95_000.0))
+
+        val (summary, frame) = NavGeoMath.buildRealNavPacket(
+            seq = 7,
+            location = LocationFix(point = ego, headingDeg = 0f, speedMs = 1.4f, source = "高德 Root 定位"),
+            routePoints = listOf(ego, northTurn, eastEnd),
+            stepHints = emptyList(),
+            sdkBuildings = listOf(bFront, bRight, bBehind),
+            sdkPois = listOf(shopRight),
+            mode = OrangeProtocol.NavDisplayMode.MAP_2D,
+            travelMode = NavTravelMode.WALK,
+            fallbackRoadName = "复兴中路",
+        )
+
+        assertEquals(OrangeProtocol.NavDisplayMode.MAP_2D, summary.mode)
+        assertEquals(OrangeProtocol.Maneuver.TURN_RIGHT, summary.maneuver)
+        assertTrue("distToTurnM should be ~60m, got ${summary.distToTurnM}", summary.distToTurnM in 50L..70L)
+        assertTrue("remainingM should be ~140m, got ${summary.remainingM}", summary.remainingM in 125L..155L)
+        assertEquals("复兴中路", summary.roadName)
+
+        // All 3 buildings (including behind ego!) and the right-side shop must be included for 360° drone view
+        assertEquals(3, frame.buildings.size)
+        assertTrue(frame.buildings.any { it.czDm < 0 })
+        assertEquals(1, frame.pois.size)
+        assertEquals("星巴克", frame.pois[0].name)
+        assertEquals(0, frame.headingCdeg)
+    }
+
+    @Test
+    fun `root location and route parsers extract valid coordinates without UI view tree scraping`() {
+        val locQuery = JSONObject().put(
+            "ok",
+            true,
+        ).put(
+            "data",
+            JSONArray().put(
+                JSONObject().put(
+                    "fields",
+                    JSONObject()
+                        .put("latitude", 31.2215)
+                        .put("longitude", 121.4662)
+                        .put("bearing", 88.5)
+                        .put("speed", 4.2),
+                ),
+            ),
+        )
+        val fix = AmapRootLocRouteReader.parseLocationFromQuery(locQuery)
+        assertNotNull(fix)
+        assertEquals(31.2215, fix!!.point.lat, 1e-5)
+        assertEquals(121.4662, fix.point.lng, 1e-5)
+        assertEquals(88.5f, fix.headingDeg, 0.1f)
+
+        val routeQuery = JSONObject().put(
+            "ok",
+            true,
+        ).put(
+            "data",
+            JSONArray().put(
+                JSONObject()
+                    .put("\$class", "com.amap.api.navi.model.AMapNaviPath")
+                    .put(
+                        "fields",
+                        JSONObject().put(
+                            "coordList",
+                            JSONArray()
+                                .put(JSONObject().put("lat", 31.2215).put("lon", 121.4662))
+                                .put(JSONObject().put("lat", 31.2225).put("lon", 121.4662))
+                                .put(JSONObject().put("lat", 31.2225).put("lon", 121.4680)),
+                        ),
+                    ),
+            ),
+        )
+        val route = AmapRootLocRouteReader.parseRouteFromQuery(routeQuery)
+        assertNotNull(route)
+        assertTrue(route!!.active)
+        assertEquals(3, route.points.size)
+    }
+
+    @Test
+    fun `protocol NavDisplayMode MAP_2D roundtrips cleanly`() {
+        val msg = OrangeProtocol.NavMessage.Summary(
+            OrangeProtocol.NavSummary(
+                maneuver = OrangeProtocol.Maneuver.TURN_LEFT,
+                distToTurnM = 85,
+                remainingM = 950,
+                remainingMin = 6,
+                nearJunction = false,
+                mode = OrangeProtocol.NavDisplayMode.MAP_2D,
+                roadName = "淮海中路",
+                etaText = "约 6 分钟",
+            ),
+        )
+        val encoded = msg.encode()
+        val decoded = OrangeProtocol.NavMessage.decode(encoded) as OrangeProtocol.NavMessage.Summary
+        assertEquals(OrangeProtocol.NavDisplayMode.MAP_2D, decoded.summary.mode)
+    }
+}

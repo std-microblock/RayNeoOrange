@@ -1195,6 +1195,17 @@ fn apply_os_event_shell(
                 shell.system_mut().imu_pitch_x10 =
                     (pitch_deg * 10.0).clamp(-1800.0, 1800.0) as i16;
             }
+            // In Reader (when Quick Panel is closed), `display_ui_task` immediately calls
+            // `shell.tick(frame_dt_s)` on the same loop iteration; passing `dt_s = 0.0` updates
+            // pitch/roll attitude cleanly without letting bursty inter-event `motion_dt_s` (up to
+            // 100 ms after brief stillness) jump `scroll_y` and freeze subsequent frames via
+            // `imu_credit_s`.
+            let eff_dt_s = if shell.active_app() == AppId::Reader && !shell.quick_panel().is_open()
+            {
+                0.0
+            } else {
+                dt_s
+            };
             shell.handle_input(
                 ShellInput::ImuMotion {
                     yaw_deg,
@@ -1202,7 +1213,7 @@ fn apply_os_event_shell(
                     roll_deg,
                     yaw_rate_dps,
                     pitch_rate_dps,
-                    dt_s,
+                    dt_s: eff_dt_s,
                 },
                 apps,
             );
@@ -1698,6 +1709,16 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
     let font_ready = mounted_font.is_some();
     let font_ref: Option<&TtfFont> = mounted_font.as_ref().map(|m| &m.ttf);
     let font_data_ref: Option<&FirmwareFontData> = mounted_font.as_ref().map(|m| m.data);
+
+    // Adapt per-frame cold glyph rasterization cap to the active font backing store:
+    // - PSRAM (zero-latency RAM): 16 glyphs/frame hydrates a full screen in ~10 frames (< 2 ms/frame).
+    // - SPI NAND streaming: 4 glyphs/frame fits inside the ~4–5 ms `scan_R` overlap window so
+    //   continuous 60 Hz scrolling never stutters when new CJK lines enter the bottom fade zone.
+    if let Some(ref mf) = mounted_font
+        && !mf.in_psram
+    {
+        gfx.atlas.set_max_misses_per_frame(4);
+    }
 
     // Construct OrangeAppSet + OrangeShell inside a `#[inline(never)]` helper so LLVM never
     // hoists one-time init temporaries into `display_ui_task`'s persistent async stack frame.

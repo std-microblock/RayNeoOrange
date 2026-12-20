@@ -105,6 +105,7 @@ import com.rayneoorange.os.ble.GlassesBleClient
 import com.rayneoorange.os.handoff.EarTouchFusionEngine
 import com.rayneoorange.os.handoff.ProjectionFloatingBallService
 import com.rayneoorange.os.handoff.ProjectionKind
+import com.rayneoorange.os.nav.AmapSdkMapView
 import com.rayneoorange.os.notify.AppIconExtractor
 import com.rayneoorange.os.protocol.OrangeProtocol
 import com.rayneoorange.os.reader.LegadoBook
@@ -240,6 +241,8 @@ fun NavDetailScreen(
 
     val prefs by app.settingsStore.state.collectAsState()
     val liveNav by app.navCollector.liveNavSummary.collectAsState()
+    val currentLoc by app.navCollector.currentLocation.collectAsState()
+    val activeRoute by app.navCollector.activeRoutePoints.collectAsState()
     val navDemo by app.navCollector.demoActive.collectAsState()
     val navSource by app.navCollector.lastSource.collectAsState()
     val artStatus by app.artSeekClient.status.collectAsState()
@@ -281,6 +284,55 @@ fun NavDetailScreen(
                 .padding(horizontal = 16.dp),
         ) {
             Spacer(Modifier.height(4.dp))
+
+            // Block 0: Live ReadyAMapSDK 3D / 2D Interactive Map Preview
+            val is3dMap = prefs.navDisplayMode != OrangeProtocol.NavDisplayMode.MAP_2D
+            SurfaceBlock(
+                cornerRadius = 20.dp,
+                contentPadding = PaddingValues(0.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp)
+                        .clip(RoundedCornerShape(20.dp)),
+                ) {
+                    AmapSdkMapView(
+                        location = currentLoc,
+                        routePoints = activeRoute,
+                        is3d = is3dMap,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(OrangeColors.SurfaceRaised.copy(alpha = 0.88f))
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        TonalChip(
+                            label = "3D",
+                            active = is3dMap,
+                            onClick = {
+                                app.settingsStore.setNavDisplayMode(OrangeProtocol.NavDisplayMode.IMMERSIVE_3D)
+                                app.navCollector.pushDisplayModeUpdate(OrangeProtocol.NavDisplayMode.IMMERSIVE_3D)
+                            },
+                        )
+                        TonalChip(
+                            label = "2D",
+                            active = !is3dMap,
+                            onClick = {
+                                app.settingsStore.setNavDisplayMode(OrangeProtocol.NavDisplayMode.MAP_2D)
+                                app.navCollector.pushDisplayModeUpdate(OrangeProtocol.NavDisplayMode.MAP_2D)
+                            },
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
 
             // Block 1: Live Navigation Status & Quick Projection Actions
             SurfaceBlock(
@@ -404,8 +456,9 @@ fun NavDetailScreen(
             ) {
                 SegmentedPillControl(
                     options = listOf(
-                        OrangeProtocol.NavDisplayMode.IMMERSIVE_3D to "3D 沉浸导航",
-                        OrangeProtocol.NavDisplayMode.LITE to "轻打扰极简箭头",
+                        OrangeProtocol.NavDisplayMode.IMMERSIVE_3D to "3D 地图",
+                        OrangeProtocol.NavDisplayMode.MAP_2D to "2D 地图",
+                        OrangeProtocol.NavDisplayMode.LITE to "轻打扰",
                     ),
                     selected = prefs.navDisplayMode,
                     onSelect = { mode ->
@@ -417,10 +470,13 @@ fun NavDetailScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = if (prefs.navDisplayMode == OrangeProtocol.NavDisplayMode.LITE) {
-                        "仅在视野上方保留转向箭头与路口距离，保持日常视线通透"
-                    } else {
-                        "呈现完整 2.5D 立体路线、路口预告与建筑轮廓，适合复杂路况"
+                    text = when (prefs.navDisplayMode) {
+                        OrangeProtocol.NavDisplayMode.IMMERSIVE_3D ->
+                            "真 3D 无人机 360° 环视视角：支持自由扭头看周边真实建筑、实时方位罗盘与留白店铺牌"
+                        OrangeProtocol.NavDisplayMode.MAP_2D ->
+                            "高德 2D 俯视平面矢量地图：清晰呈现真实路网折线、建筑平面轮廓、店铺与北向指北针"
+                        OrangeProtocol.NavDisplayMode.LITE ->
+                            "仅在视野上方保留转向箭头与路口距离，保持日常视线通透"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = OrangeColors.InkSecondary,
@@ -428,15 +484,15 @@ fun NavDetailScreen(
             }
 
             // Block 3: ArtSeek Root Navigation Hook
-            SectionKicker(title = "深度采集引擎")
+            SectionKicker(title = "定位与路径引擎")
 
             SurfaceBlock(
                 cornerRadius = 20.dp,
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
             ) {
                 SettingToggleRow(
-                    title = "ArtSeek Root 导航采集",
-                    subtitle = "优先通过 ArtSeek 引擎读取高德实时导航状态",
+                    title = "Root 仅读高德位置与路径",
+                    subtitle = "Root 仅采集当前位置与导航路径；3D/2D 地图、周边建筑与店铺由高德 SDK 提供",
                     checked = prefs.artSeekAmapHookEnabled,
                     onCheckedChange = { app.settingsStore.setArtSeekAmapHook(it) },
                 )
@@ -1096,6 +1152,7 @@ fun ReaderDetailScreen(
     val legadoStatusRaw by app.bookshelf.legadoStatus.collectAsState()
     val activeLegadoBookUrl by app.bookshelf.activeLegadoBookUrl.collectAsState()
     val isSyncing by app.bookshelf.isSyncing.collectAsState()
+    val lastWriteBackStatus by app.bookshelf.lastWriteBackStatus.collectAsState()
 
     val legadoStatusNullable: String? = legadoStatusRaw
     val legadoStatus: String = legadoStatusNullable.orEmpty()
@@ -1166,7 +1223,14 @@ fun ReaderDetailScreen(
                             color = OrangeColors.InkPrimary,
                         )
                         Text(
-                            text = legadoStatus.ifBlank { "等待连接 Legado 同步书架" },
+                            text = buildString {
+                                append(legadoStatus.ifBlank { "等待连接 Legado 同步书架" })
+                                val wb = lastWriteBackStatus
+                                if (!wb.isNullOrBlank()) {
+                                    append(" · ")
+                                    append(wb)
+                                }
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (sortedBooks.isNotEmpty()) OrangeColors.Emerald else OrangeColors.InkSecondary,
                             maxLines = 2,
@@ -1269,7 +1333,7 @@ fun ReaderDetailScreen(
                             color = OrangeColors.InkPrimary,
                         )
                         Text(
-                            text = "在手机上打开阅读 (Legado) 并开启 Web 服务或授予 Root 权限后自动同步",
+                            text = "在手机上安装阅读 (Legado) 并添加书籍后自动同步（开启 Web 服务可实时同步正在阅读的页面）",
                             style = MaterialTheme.typography.bodySmall,
                             color = OrangeColors.InkSecondary,
                             textAlign = TextAlign.Center,

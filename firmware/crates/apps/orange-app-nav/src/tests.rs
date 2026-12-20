@@ -763,7 +763,9 @@ fn protocol_ingestion_switches_from_demo_to_live_emits_hint_and_stops_cleanly() 
     )));
     cmds.clear();
 
-    // Local Crown override to Lite must NOT be overwritten by repeating 1 Hz Summary with same mode
+    // Local Crown override (`Immersive3D -> Map2D -> Lite`) must NOT be overwritten by repeating 1 Hz Summary
+    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    assert_eq!(app.mode(), NavDisplayMode::Map2D);
     app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
     assert_eq!(app.mode(), NavDisplayMode::Lite);
 
@@ -821,8 +823,8 @@ fn crown_switching_morphs_smoothly_and_lite_stationary_disables_continuous_rende
     );
     cmds.clear();
 
-    // Crown rotates -> Immersive3D -> Lite (mode_transitioning keeps continuous_render = true!)
-    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    // Crown rotates backward -> Immersive3D -> Lite (mode_transitioning keeps continuous_render = true!)
+    app.on_input(AppInput::CrownRotate(-1), &sys, &mut anim, &mut cmds);
     assert_eq!(app.mode(), NavDisplayMode::Lite);
     assert!(app.capabilities().continuous_render);
 
@@ -879,8 +881,8 @@ fn crown_switching_morphs_smoothly_and_lite_stationary_disables_continuous_rende
     dirty.update(h2.finish(), anim.has_active(), app.capabilities().continuous_render);
     assert!(!dirty.needs_render(), "static Lite mode must sleep GPU on IMU jitter");
 
-    // Rotate crown back -> Lite -> Immersive3D
-    app.on_input(AppInput::CrownRotate(-1), &sys, &mut anim, &mut cmds);
+    // Rotate crown forward -> Lite -> Immersive3D
+    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
     assert_eq!(app.mode(), NavDisplayMode::Immersive3D);
     assert!(app.capabilities().continuous_render);
     step_frames(&mut app, &sys, &mut anim, 70, 1.0 / 60.0);
@@ -1282,8 +1284,8 @@ fn mock_backend_renders_ultra_transparent_lite_mode_and_dual_eye_stereo_shift() 
         "left eye POI ({left_poi_x}) must shift right vs right eye ({right_poi_x})"
     );
 
-    // Switch to Lite mode and settle (far from junction: dist = 200m > 80m)
-    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    // Switch to Lite mode (`Immersive3D -> Lite` via -1) and settle (far from junction: dist = 200m > 80m)
+    app.on_input(AppInput::CrownRotate(-1), &sys, &mut anim, &mut cmds);
     step_frames(&mut app, &sys, &mut anim, 70, 1.0 / 60.0);
 
     let mut lite_backend = MockBackend::new();
@@ -1473,7 +1475,7 @@ fn corner_whispers_avoid_wide_turn_header_and_fade_in_lite_mode() {
         &sys,
         &mut cmds,
     );
-    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    app.on_input(AppInput::CrownRotate(-1), &sys, &mut anim, &mut cmds);
     step_frames(&mut app, &sys, &mut anim, 5, 1.0 / 60.0);
     let mut morph_backend = MockBackend::new();
     {
@@ -1933,7 +1935,7 @@ fn new_standby_starts_without_fake_demo_activates_on_live_nav_and_returns_to_sta
     app.on_enter(&sys);
     app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
     app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
-    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    app.on_input(AppInput::CrownRotate(-1), &sys, &mut anim, &mut cmds);
     step_frames(&mut app, &sys, &mut anim, 5, 1.0 / 60.0);
     assert_eq!(app.source(), NavSource::Idle);
     assert!(!app.is_active());
@@ -2007,7 +2009,9 @@ fn new_standby_starts_without_fake_demo_activates_on_live_nav_and_returns_to_sta
         DrawCmd::DrawText { text, .. } if text.contains("瑞金二路")
     )));
 
-    // Crown switch to Lite guidance also works cleanly during live navigation.
+    // Crown switch to Map2D then Lite guidance also works cleanly during live navigation.
+    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    assert_eq!(app.mode(), NavDisplayMode::Map2D);
     app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
     assert_eq!(app.mode(), NavDisplayMode::Lite);
     step_frames(&mut app, &sys, &mut anim, 60, 1.0 / 60.0);
@@ -2043,4 +2047,184 @@ fn new_standby_starts_without_fake_demo_activates_on_live_nav_and_returns_to_sta
         c,
         DrawCmd::DrawText { text, .. } if text == "未在导航"
     )));
+}
+
+#[test]
+fn map_2d_mode_renders_top_down_vector_map_and_compass() {
+    let mut app = NavApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut hits = HitTable::<32>::new();
+
+    app.on_protocol(
+        &AppPayload::Nav(NavMessage::Summary(sample_live_summary(
+            120,
+            false,
+            NavDisplayMode::Map2D,
+        ))),
+        &sys,
+        &mut cmds,
+    );
+    app.on_protocol(
+        &AppPayload::Nav(NavMessage::VectorFrame(sample_live_frame(1, 0, 4500))),
+        &sys,
+        &mut cmds,
+    );
+    step_frames(&mut app, &sys, &mut anim, 70, 1.0 / 60.0);
+
+    assert_eq!(app.mode(), NavDisplayMode::Map2D);
+    assert!((app.map_2d_morph() - 1.0).abs() < 1e-3);
+    assert!(!app.capabilities().uses_imu_spatial);
+    assert!(!app.capabilities().continuous_render);
+
+    let mut backend = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut backend);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    backend.assert_all_finite();
+
+    // Must render 2D range rings, compass "N", route/building polygons, ego arrow, and turn header.
+    assert!(
+        backend.cmds.iter().any(|c| matches!(c, DrawCmd::StrokeCircle { .. })),
+        "Map2D must draw range rings and compass ring"
+    );
+    assert!(
+        backend
+            .cmds
+            .iter()
+            .any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text == "N")),
+        "Map2D must render North compass indicator"
+    );
+    assert!(
+        backend.cmds.iter().any(|c| matches!(c, DrawCmd::FillPoly { .. })),
+        "Map2D must render 2D route and building polygons"
+    );
+    assert!(
+        !backend.cmds.iter().any(|c| matches!(c, DrawCmd::StrokeLine { round_caps: true, .. })),
+        "Map2D must never emit round_caps=true lines"
+    );
+}
+
+#[test]
+fn drone_3d_full_360_head_turn_reveals_side_buildings_true_compass_and_poi_knockout() {
+    let mut app = NavApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut hits = HitTable::<32>::new();
+
+    // Place a building and shop directly to the RIGHT (+X = +32m, Z = 0m) of ego, heading North (0°).
+    let mut frame = NavVectorFrame {
+        seq: 1,
+        heading_cdeg: 0,
+        speed_cms: 0,
+        route: Vec::new(),
+        buildings: Vec::new(),
+        pois: Vec::new(),
+    };
+    frame.route.push(RoutePoint { x_dm: 0, z_dm: 0 }).unwrap();
+    frame.route.push(RoutePoint { x_dm: 0, z_dm: 400 }).unwrap();
+    frame
+        .buildings
+        .push(BuildingFootprint {
+            cx_dm: 320,
+            cz_dm: 0,
+            w_dm: 100,
+            d_dm: 100,
+            h_dm: 220,
+            yaw_cdeg: 0,
+        })
+        .unwrap();
+    frame
+        .pois
+        .push(PoiLabel {
+            x_dm: 260,
+            z_dm: 0,
+            name: String::try_from("星巴克").unwrap(),
+        })
+        .unwrap();
+
+    app.on_protocol(
+        &AppPayload::Nav(NavMessage::Summary(sample_live_summary(
+            180,
+            false,
+            NavDisplayMode::Immersive3D,
+        ))),
+        &sys,
+        &mut cmds,
+    );
+    app.on_protocol(&AppPayload::Nav(NavMessage::VectorFrame(frame)), &sys, &mut cmds);
+
+    // Establish IMU origin at 0°, then turn head +90° right (facing East 90°).
+    app.on_input(
+        AppInput::ImuMotion {
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            yaw_rate_dps: 0.0,
+            pitch_rate_dps: 0.0,
+            dt_s: 1.0 / 60.0,
+        },
+        &sys,
+        &mut anim,
+        &mut cmds,
+    );
+    for _ in 0..80 {
+        app.on_input(
+            AppInput::ImuMotion {
+                yaw_deg: 90.0,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+                yaw_rate_dps: 0.0,
+                pitch_rate_dps: 0.0,
+                dt_s: 1.0 / 60.0,
+            },
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        step_frames(&mut app, &sys, &mut anim, 1, 1.0 / 60.0);
+    }
+
+    assert!(
+        (app.head_yaw_deg() - 90.0).abs() < 3.0,
+        "drone head yaw should track full 90° turn, got {}",
+        app.head_yaw_deg()
+    );
+
+    let mut backend = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut backend);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    backend.assert_all_finite();
+
+    // Right-side building & shop should now be clearly rendered in view, with blank knockout plate!
+    assert!(
+        backend.cmds.iter().any(|c| matches!(c, DrawCmd::FillPoly { .. })),
+        "turning head +90° right must reveal the right-side 3D building"
+    );
+    assert!(
+        backend.cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::DrawText { text, .. } if text == "星巴克"
+        )),
+        "turning head +90° right must show right-side shop label"
+    );
+    assert!(
+        backend.cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::FillRect { luma: 0, alpha, .. } if *alpha >= 200
+        )),
+        "shop label must render a dark knockout blank plate behind text"
+    );
+    assert!(
+        backend.cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::DrawText { text, .. } if text.contains("东") && text.contains("90°")
+        )),
+        "compass HUD must show East 90° when heading North and looking +90° right"
+    );
 }

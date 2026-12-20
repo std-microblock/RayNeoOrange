@@ -129,7 +129,13 @@ class OrangeApplication : Application() {
         bleClient = GlassesBleClient(this) { line -> appendLog(line) }
         artSeekClient = ArtSeekClient(this) { line -> appendLog(line) }
         powerController = RootPowerController(artSeekClient) { line -> appendLog(line) }
-        navCollector = AmapNavCollector(bleClient, artSeekClient, settingsStore, appScope) { line -> appendLog(line) }
+        navCollector = AmapNavCollector(
+            bleClient = bleClient,
+            artSeekClient = artSeekClient,
+            settingsStore = settingsStore,
+            scope = appScope,
+            context = this,
+        ) { line -> appendLog(line) }
         musicCollector = MusicCollector(this, bleClient, artSeekClient, settingsStore, appScope) { line -> appendLog(line) }
         bookshelf = BookshelfRepository(
             context = this,
@@ -367,11 +373,7 @@ class OrangeApplication : Application() {
             }
             )
 
-        val readerQualified = !navQualified && !musicQualified && if (strict) {
-            powerController.isLegadoReadingPage(fg)
-        } else {
-            pkg in RootPowerController.LEGADO_PACKAGES
-        }
+        val readerQualified = !navQualified && !musicQualified && powerController.isLegadoReadingPage(fg)
 
         var projectionStarted = false
         var alreadySlept = false
@@ -422,10 +424,10 @@ class OrangeApplication : Application() {
             readerQualified -> {
                 appendLog("[Handoff] 检测到阅读页前台 ($pkg / $act)，同步当前进度并接力至眼镜")
                 if (autoSleep) {
-                    // Sleep screen first so Legado's onPause() flushes ReadBook.saveRead() to DB (~80ms)
+                    // Sleep screen first so Legado's onPause() flushes ReadBook.saveRead() to DB
                     powerController.sleepScreen()
                     alreadySlept = true
-                    delay(120L)
+                    delay(250L)
                 }
                 bookshelf.refreshLegadoBookshelf()
                 val pushed = bookshelf.pushLegadoBookToGlasses()
@@ -569,14 +571,19 @@ class OrangeApplication : Application() {
     }
 
     fun toggleNavDisplayMode(): OrangeProtocol.NavDisplayMode {
-        val next = if (settingsStore.state.value.navDisplayMode == OrangeProtocol.NavDisplayMode.IMMERSIVE_3D) {
-            OrangeProtocol.NavDisplayMode.LITE
-        } else {
-            OrangeProtocol.NavDisplayMode.IMMERSIVE_3D
+        val next = when (settingsStore.state.value.navDisplayMode) {
+            OrangeProtocol.NavDisplayMode.IMMERSIVE_3D -> OrangeProtocol.NavDisplayMode.MAP_2D
+            OrangeProtocol.NavDisplayMode.MAP_2D -> OrangeProtocol.NavDisplayMode.LITE
+            OrangeProtocol.NavDisplayMode.LITE -> OrangeProtocol.NavDisplayMode.IMMERSIVE_3D
         }
         settingsStore.setNavDisplayMode(next)
         navCollector.pushDisplayModeUpdate(next)
-        appendLog("[Nav] 切换导航显示模式 -> ${if (next == OrangeProtocol.NavDisplayMode.LITE) "轻打扰极简箭头" else "3D 沉浸"}")
+        val label = when (next) {
+            OrangeProtocol.NavDisplayMode.IMMERSIVE_3D -> "3D 无人机地图"
+            OrangeProtocol.NavDisplayMode.MAP_2D -> "2D 平面地图"
+            OrangeProtocol.NavDisplayMode.LITE -> "轻打扰极简箭头"
+        }
+        appendLog("[Nav] 切换导航显示模式 -> $label")
         return next
     }
 

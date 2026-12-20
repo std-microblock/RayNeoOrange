@@ -72,6 +72,7 @@ impl Maneuver {
 pub enum NavDisplayMode {
     Immersive3D = 0,
     Lite = 1,
+    Map2D = 2,
 }
 
 impl NavDisplayMode {
@@ -85,6 +86,7 @@ impl NavDisplayMode {
         match v {
             0 => Ok(Self::Immersive3D),
             1 => Ok(Self::Lite),
+            2 => Ok(Self::Map2D),
             _ => Err(ProtoError::InvalidTag),
         }
     }

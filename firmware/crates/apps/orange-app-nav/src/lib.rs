@@ -42,13 +42,16 @@ use crate::demo::{build_demo_summary, build_demo_vector_frame};
 use crate::format::format_live_nav_hint;
 use crate::proj::wrap_deg_180;
 use crate::render::{
-    NavRenderParams, render_idle, render_immersive_3d, render_lite, render_standby,
+    NavRenderParams, render_idle, render_immersive_3d, render_lite, render_map_2d, render_standby,
 };
 
 pub use crate::proj::{Camera3D, ProjectedBox, ProjectedPoint};
 
-/// Retained spring ID for nonlinear cross-morph (`0.0` = `Immersive3D`, `1.0` = `Lite`).
+/// Retained spring ID for nonlinear cross-morph (`0.0` = map view, `1.0` = `Lite`).
 pub const ANIM_MODE_MORPH: AnimId = anim_id!("nav.mode_morph");
+
+/// Retained spring ID for 3D <-> 2D map cross-morph (`0.0` = `Immersive3D`, `1.0` = `Map2D`).
+pub const ANIM_MAP_2D_MORPH: AnimId = anim_id!("nav.map_2d_morph");
 
 /// Retained spring ID for the Lite near-junction slide-down banner (`0.0` hidden -> `1.0` visible).
 pub const ANIM_LITE_BANNER: AnimId = anim_id!("nav.lite_banner");
@@ -113,6 +116,7 @@ pub struct NavApp {
 
     // --- Retained spring mirrors for `capabilities()` & `state_hash()` ---
     mode_morph: f32,
+    map_2d_morph: f32,
     mode_transitioning: bool,
     banner_t: f32,
     banner_animating: bool,
@@ -153,6 +157,7 @@ impl NavApp {
             imu_yaw_origin_deg: None,
             last_imu_yaw_deg: 0.0,
             mode_morph: 0.0,
+            map_2d_morph: 0.0,
             mode_transitioning: false,
             banner_t: 0.0,
             banner_animating: false,
@@ -189,6 +194,7 @@ impl NavApp {
             imu_yaw_origin_deg: None,
             last_imu_yaw_deg: 0.0,
             mode_morph: 0.0,
+            map_2d_morph: 0.0,
             mode_transitioning: false,
             banner_t: 0.0,
             banner_animating: false,
@@ -250,10 +256,16 @@ impl NavApp {
         &self.frame
     }
 
-    /// Current nonlinear mode morph progress (`0.0` = `Immersive3D`, `1.0` = `Lite`).
+    /// Current nonlinear mode morph progress (`0.0` = map view, `1.0` = `Lite`).
     #[inline]
     pub const fn mode_morph(&self) -> f32 {
         self.mode_morph
+    }
+
+    /// Current 3D <-> 2D map morph progress (`0.0` = `Immersive3D`, `1.0` = `Map2D`).
+    #[inline]
+    pub const fn map_2d_morph(&self) -> f32 {
+        self.map_2d_morph
     }
 
     /// Current Lite junction banner spring value (`0.0` hidden at `y = -44`, `1.0` shown at `y = 18`).
@@ -342,6 +354,15 @@ impl NavApp {
         );
         self.mode_morph = morph_val;
 
+        let map_2d_target = mode_to_map_2d(self.mode);
+        let map_2d_val = anim.spring_from(
+            ANIM_MAP_2D_MORPH,
+            self.map_2d_morph,
+            map_2d_target,
+            SpringPreset::Snappy,
+        );
+        self.map_2d_morph = map_2d_val;
+
         let banner_target = if self.should_show_lite_junction_banner() {
             1.0
         } else {
@@ -366,6 +387,7 @@ impl NavApp {
 
         let params = NavRenderParams {
             mode_morph: self.mode_morph,
+            map_2d_morph: self.map_2d_morph,
             banner_t: self.banner_t,
             ego_dz_m: self.current_ego_dz_m(),
             ego_yaw_rad: self.interp_heading_err_rad,
@@ -377,28 +399,44 @@ impl NavApp {
         };
 
         render_immersive_3d(painter, &self.summary, &self.frame, sys, &params);
+        render_map_2d(painter, &self.summary, &self.frame, sys, &params);
         render_lite(painter, &self.summary, sys, &params);
     }
 
-    fn toggle_mode(&mut self, anim: &mut DefaultAnimBank) {
+    fn cycle_mode(&mut self, delta: i32, anim: &mut DefaultAnimBank) {
         let old_morph = self.mode_morph;
+        let old_map_2d = self.map_2d_morph;
         if anim.get(ANIM_MODE_MORPH).is_none() {
             anim.snap(ANIM_MODE_MORPH, old_morph);
         }
+        if anim.get(ANIM_MAP_2D_MORPH).is_none() {
+            anim.snap(ANIM_MAP_2D_MORPH, old_map_2d);
+        }
         let was_banner = self.should_show_lite_junction_banner();
 
-        self.mode = match self.mode {
-            NavDisplayMode::Immersive3D => NavDisplayMode::Lite,
-            NavDisplayMode::Lite => NavDisplayMode::Immersive3D,
+        self.mode = if delta >= 0 {
+            match self.mode {
+                NavDisplayMode::Immersive3D => NavDisplayMode::Map2D,
+                NavDisplayMode::Map2D => NavDisplayMode::Lite,
+                NavDisplayMode::Lite => NavDisplayMode::Immersive3D,
+            }
+        } else {
+            match self.mode {
+                NavDisplayMode::Immersive3D => NavDisplayMode::Lite,
+                NavDisplayMode::Lite => NavDisplayMode::Map2D,
+                NavDisplayMode::Map2D => NavDisplayMode::Immersive3D,
+            }
         };
         self.summary.mode = self.mode;
-        if self.mode == NavDisplayMode::Lite {
+        if self.mode != NavDisplayMode::Immersive3D {
             self.imu_yaw_origin_deg = None;
             self.head_yaw_spring.set_target(0.0);
         }
 
         let new_target = mode_to_morph(self.mode);
         self.mode_morph = anim.spring(ANIM_MODE_MORPH, new_target, SpringPreset::Snappy);
+        let new_2d_target = mode_to_map_2d(self.mode);
+        self.map_2d_morph = anim.spring(ANIM_MAP_2D_MORPH, new_2d_target, SpringPreset::Snappy);
         self.mode_transitioning = true;
 
         let now_banner = self.should_show_lite_junction_banner();
@@ -422,8 +460,16 @@ impl NavApp {
 #[inline]
 const fn mode_to_morph(mode: NavDisplayMode) -> f32 {
     match mode {
-        NavDisplayMode::Immersive3D => 0.0,
+        NavDisplayMode::Immersive3D | NavDisplayMode::Map2D => 0.0,
         NavDisplayMode::Lite => 1.0,
+    }
+}
+
+#[inline]
+const fn mode_to_map_2d(mode: NavDisplayMode) -> f32 {
+    match mode {
+        NavDisplayMode::Map2D => 1.0,
+        NavDisplayMode::Immersive3D | NavDisplayMode::Lite => 0.0,
     }
 }
 
@@ -437,14 +483,15 @@ impl OrangeApp for NavApp {
             && (self.mode == NavDisplayMode::Immersive3D || self.mode_transitioning);
 
         let demo_moving = self.source == NavSource::Demo && self.frame.speed_cms > 0;
-        let active_3d_motion = self.source != NavSource::Idle
-            && self.mode == NavDisplayMode::Immersive3D
+        let active_map_motion = self.source != NavSource::Idle
+            && matches!(self.mode, NavDisplayMode::Immersive3D | NavDisplayMode::Map2D)
             && (demo_moving
                 || self.is_live_moving()
-                || !self.head_yaw_spring.is_settled(0.05));
+                || (self.mode == NavDisplayMode::Immersive3D
+                    && !self.head_yaw_spring.is_settled(0.05)));
 
         let continuous_render =
-            self.mode_transitioning || self.banner_animating || active_3d_motion;
+            self.mode_transitioning || self.banner_animating || active_map_motion;
 
         AppCapabilities {
             imu_pointer: false,
@@ -481,7 +528,7 @@ impl OrangeApp for NavApp {
         }
         match input {
             AppInput::CrownRotate(delta) if delta != 0 => {
-                self.toggle_mode(anim);
+                self.cycle_mode(delta as i32, anim);
             }
             AppInput::CrownPress | AppInput::TempleTap => match self.mode {
                 NavDisplayMode::Lite => {
@@ -501,7 +548,7 @@ impl OrangeApp for NavApp {
                         anim.spring(ANIM_LITE_BANNER, b_target, SpringPreset::Snappy);
                     self.banner_animating = true;
                 }
-                NavDisplayMode::Immersive3D => {
+                NavDisplayMode::Immersive3D | NavDisplayMode::Map2D => {
                     if self.source == NavSource::Idle {
                         self.restart_demo();
                     } else {
@@ -512,9 +559,9 @@ impl OrangeApp for NavApp {
                 }
             },
             AppInput::ImuMotion { yaw_deg, dt_s, .. } => {
-                // Ignore IMU motion completely in settled Lite mode or Idle state.
+                // Ignore IMU motion completely in settled Lite/Map2D mode or Idle state.
                 if self.source == NavSource::Idle
-                    || (self.mode == NavDisplayMode::Lite && !self.mode_transitioning)
+                    || (self.mode != NavDisplayMode::Immersive3D && !self.mode_transitioning)
                 {
                     return;
                 }
@@ -524,14 +571,18 @@ impl OrangeApp for NavApp {
                         if fabsf(delta) >= IMU_YAW_DEADZONE_DEG {
                             self.last_imu_yaw_deg = yaw_deg;
                             let raw_rel = wrap_deg_180(yaw_deg - origin);
-                            let rel_yaw = if fabsf(raw_rel) < IMU_YAW_DEADZONE_DEG {
+                            // True 1:1 full-360° drone look-around: turning your head lets you
+                            // naturally inspect surrounding 3D buildings & shops on all sides.
+                            let next_target = if fabsf(raw_rel) < IMU_YAW_DEADZONE_DEG {
                                 0.0
                             } else {
-                                clamp(raw_rel, -24.0, 24.0)
+                                wrap_deg_180(raw_rel)
                             };
-                            let next_target = clamp(rel_yaw * 0.42, -10.0, 10.0);
                             if fabsf(next_target - self.head_yaw_spring.target()) > 1e-4 {
-                                self.head_yaw_spring.set_target(next_target);
+                                // Prevent long-way-around spring wrap across the ±180° seam.
+                                let cur = self.head_yaw_spring.value();
+                                let shortest = wrap_deg_180(next_target - cur);
+                                self.head_yaw_spring.set_target(cur + shortest);
                             }
                         }
                         if dt_s.is_finite()
@@ -579,7 +630,7 @@ impl OrangeApp for NavApp {
                     if self.mode != summary.mode {
                         self.mode = summary.mode;
                         self.mode_transitioning = true;
-                        if self.mode == NavDisplayMode::Lite {
+                        if self.mode != NavDisplayMode::Immersive3D {
                             self.imu_yaw_origin_deg = None;
                             self.head_yaw_spring.set_target(0.0);
                         }
@@ -654,6 +705,7 @@ impl OrangeApp for NavApp {
                 if !self.allow_demo_fallback {
                     self.mode = NavDisplayMode::Immersive3D;
                     self.mode_morph = 0.0;
+                    self.map_2d_morph = 0.0;
                     self.summary = Self::empty_summary(NavDisplayMode::Immersive3D);
                     self.frame = Self::empty_frame();
                 }
@@ -671,7 +723,7 @@ impl OrangeApp for NavApp {
     ) {
         let dt = clamp(dt_s, 0.0, 0.1);
 
-        // 1. Sync & detect settling of mode morph spring.
+        // 1. Sync & detect settling of mode morph springs.
         let prev_morph = self.mode_morph;
         let morph_target = mode_to_morph(self.mode);
         let morph_val = anim.spring_from(
@@ -681,8 +733,21 @@ impl OrangeApp for NavApp {
             SpringPreset::Snappy,
         );
         self.mode_morph = morph_val;
-        self.mode_transitioning =
-            fabsf(morph_val - morph_target) > 1e-3 || fabsf(morph_val - prev_morph) > 1e-4;
+
+        let prev_2d = self.map_2d_morph;
+        let map_2d_target = mode_to_map_2d(self.mode);
+        let map_2d_val = anim.spring_from(
+            ANIM_MAP_2D_MORPH,
+            prev_2d,
+            map_2d_target,
+            SpringPreset::Snappy,
+        );
+        self.map_2d_morph = map_2d_val;
+
+        self.mode_transitioning = fabsf(morph_val - morph_target) > 1e-3
+            || fabsf(morph_val - prev_morph) > 1e-4
+            || fabsf(map_2d_val - map_2d_target) > 1e-3
+            || fabsf(map_2d_val - prev_2d) > 1e-4;
 
         // 2. Sync & detect settling of Lite near-junction banner spring.
         let prev_banner = self.banner_t;
@@ -703,7 +768,7 @@ impl OrangeApp for NavApp {
 
         // 3. Advance subtle head-yaw parallax spring only while 3D parallax is active.
         if self.source == NavSource::Idle
-            || (self.mode == NavDisplayMode::Lite && !self.mode_transitioning)
+            || (self.mode != NavDisplayMode::Immersive3D && !self.mode_transitioning)
         {
             if !self.head_yaw_spring.is_settled(1e-4) || fabsf(self.head_yaw_spring.value()) > 1e-4
             {
@@ -722,7 +787,8 @@ impl OrangeApp for NavApp {
             NavSource::Demo => {
                 if dt > 0.0
                     && self.frame.speed_cms > 0
-                    && (self.mode == NavDisplayMode::Immersive3D || self.mode_transitioning)
+                    && (matches!(self.mode, NavDisplayMode::Immersive3D | NavDisplayMode::Map2D)
+                        || self.mode_transitioning)
                 {
                     self.demo_elapsed_s += dt;
                     self.demo_seq = self.demo_seq.wrapping_add(1);
@@ -766,6 +832,7 @@ impl OrangeApp for NavApp {
         hasher.write_u8(self.source as u8);
         hasher.write_u8(self.mode.to_u8());
         hasher.write_f32_quantized(self.mode_morph, 0.004);
+        hasher.write_f32_quantized(self.map_2d_morph, 0.004);
         hasher.write_f32_quantized(self.banner_t, 0.004);
         hasher.write_bool(self.lite_junction_preview);
 

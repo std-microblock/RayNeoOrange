@@ -1,6 +1,16 @@
 package com.rayneoorange.os.root
 
+import android.content.Context
 import com.rayneoorange.os.ble.GlassesBleClient
+import com.rayneoorange.os.nav.AmapRootLocRouteReader
+import com.rayneoorange.os.nav.AmapSdkMapEngine
+import com.rayneoorange.os.nav.GeoPoint
+import com.rayneoorange.os.nav.LocationFix
+import com.rayneoorange.os.nav.NavGeoMath
+import com.rayneoorange.os.nav.NavTravelMode
+import com.rayneoorange.os.nav.PhoneCompassProvider
+import com.rayneoorange.os.nav.RouteStepHint
+import com.rayneoorange.os.nav.SdkMapContext
 import com.rayneoorange.os.notify.CapturedNotification
 import com.rayneoorange.os.notify.NotificationBridge
 import com.rayneoorange.os.protocol.OrangeProtocol
@@ -50,6 +60,7 @@ class AmapNavCollector(
     private val artSeekClient: ArtSeekClient,
     private val settingsStore: OrangeSettingsStore,
     private val scope: CoroutineScope,
+    private val context: Context? = null,
     private val onLog: (String) -> Unit = {},
 ) {
     companion object {
@@ -1183,6 +1194,13 @@ class AmapNavCollector(
         }
     }
 
+    private val rootLocRouteReader: AmapRootLocRouteReader? =
+        context?.let { AmapRootLocRouteReader(it, artSeekClient) }
+    private val sdkMapEngine: AmapSdkMapEngine? =
+        context?.let { AmapSdkMapEngine(it, onLog) }
+    private val compassProvider: PhoneCompassProvider? =
+        context?.let { PhoneCompassProvider(it) }
+
     private val _liveActive = MutableStateFlow(false)
     val liveActive: StateFlow<Boolean> = _liveActive.asStateFlow()
 
@@ -1192,6 +1210,15 @@ class AmapNavCollector(
     private val _currentSummary = MutableStateFlow<OrangeProtocol.NavSummary?>(null)
     val currentSummary: StateFlow<OrangeProtocol.NavSummary?> = _currentSummary.asStateFlow()
     val liveNavSummary: StateFlow<OrangeProtocol.NavSummary?> = _currentSummary.asStateFlow()
+
+    private val _currentLocation = MutableStateFlow<LocationFix?>(null)
+    val currentLocation: StateFlow<LocationFix?> = _currentLocation.asStateFlow()
+
+    private val _activeRoutePoints = MutableStateFlow<List<GeoPoint>>(emptyList())
+    val activeRoutePoints: StateFlow<List<GeoPoint>> = _activeRoutePoints.asStateFlow()
+
+    val sdkMapContext: StateFlow<SdkMapContext?>?
+        get() = sdkMapEngine?.mapContext
 
     private val _lastSource = MutableStateFlow("空闲")
     val lastSource: StateFlow<String> = _lastSource.asStateFlow()
@@ -1277,7 +1304,8 @@ class AmapNavCollector(
         }
         _liveActive.value = true
         _lastSource.value = "导航监听中（空闲）"
-        onLog("[Nav] 启动实时导航采集 (ArtSeek Root 优先 + 高德/百度通知兜底)")
+        compassProvider?.start()
+        onLog("[Nav] 启动实时导航采集 (Root 仅读当前位置与路径 + ReadyAMapSDK 3D/2D 地图引擎)")
 
         liveJob = scope.launch(Dispatchers.IO) {
             var tick = 0
@@ -1285,54 +1313,108 @@ class AmapNavCollector(
             var missingNavSinceMs = 0L
             var lastSentSummary: OrangeProtocol.NavSummary? = null
             var lastSummarySentMs = 0L
-            var cachedArtSummary: OrangeProtocol.NavSummary? = null
-            var cachedArtSourceLabel = "ArtSeek 视图树采集"
-            var cachedArtUpdatedMs = 0L
+            var cachedLocation: LocationFix? = null
+            var cachedRoutePoints: List<GeoPoint> = emptyList()
+            var cachedRouteSteps: List<RouteStepHint> = emptyList()
+            var cachedTravelMode: NavTravelMode = NavTravelMode.WALK
+            var cachedDestination: GeoPoint? = null
+            var cachedRouteSourceLabel = "高德 SDK 地图"
 
             while (isActive && _liveActive.value) {
                 val now = System.currentTimeMillis()
                 val mode = settingsStore.state.value.navDisplayMode
+                val useRoot = settingsStore.state.value.artSeekAmapHookEnabled
                 var emittedSummary: OrangeProtocol.NavSummary? = null
                 var emittedFrame: OrangeProtocol.NavVectorFrame? = null
 
-                // 1. Primary: ArtSeek root inspection (auto-connects via ensureConnected())
-                if (settingsStore.state.value.artSeekAmapHookEnabled && artSeekClient.ensureConnected()) {
-                    val pollPeriod = if (cachedArtSummary != null || hadActiveNav) {
-                        ARTSEEK_ACTIVE_POLL_TICKS
-                    } else {
-                        ARTSEEK_IDLE_POLL_TICKS
+                // 1. Read real ego location (Root Amap memory -> System GPS GCJ-02) + fuse phone compass true heading
+                val pollPeriod = if (hadActiveNav) ARTSEEK_ACTIVE_POLL_TICKS else ARTSEEK_IDLE_POLL_TICKS
+                val shouldPollRoot = forceResync || tick == 0 || (tick % pollPeriod == 0)
+
+                if (shouldPollRoot && rootLocRouteReader != null) {
+                    val rawFix = rootLocRouteReader.readCurrentLocation(useRoot)
+                    if (rawFix != null) {
+                        val trueHeading = resolveTrueHeadingDeg(rawFix)
+                        cachedLocation = rawFix.copy(headingDeg = trueHeading)
+                        _currentLocation.value = cachedLocation
                     }
-                    val shouldPollArtSeek = forceResync || tick == 0 || (tick % pollPeriod == 0)
-                    if (shouldPollArtSeek) {
-                        val artParsed = pollAmapViaArtSeek(mode)
-                        if (artParsed != null) {
-                            cachedArtSummary = artParsed.summary
-                            cachedArtSourceLabel = artParsed.sourceLabel
-                            cachedArtUpdatedMs = now
-                            emittedSummary = artParsed.summary
-                            emittedFrame = artParsed.frame
-                            _lastSource.value = artParsed.sourceLabel
-                        } else {
-                            cachedArtSummary = null
+
+                    // 2. Root ONLY reads current route polyline / destination (no fragile AJX3 UI text scraping!)
+                    if (useRoot) {
+                        val rootRoute = rootLocRouteReader.readActiveRoute(cachedTravelMode)
+                        if (rootRoute != null && rootRoute.active) {
+                            cachedTravelMode = rootRoute.travelMode
+                            if (rootRoute.points.size >= 2) {
+                                cachedRoutePoints = rootRoute.points
+                                cachedDestination = rootRoute.destination ?: rootRoute.points.last()
+                                cachedRouteSourceLabel = "Root 路径 + 高德 SDK 地图"
+                            } else if (rootRoute.destination != null && cachedLocation != null) {
+                                val destChanged = cachedDestination == null ||
+                                    NavGeoMath.haversineMeters(cachedDestination!!, rootRoute.destination) > 20.0
+                                if (destChanged || cachedRoutePoints.size < 2) {
+                                    val sdkRoute = sdkMapEngine?.calculateRoute(
+                                        origin = cachedLocation!!.point,
+                                        destination = rootRoute.destination,
+                                        travelMode = rootRoute.travelMode,
+                                    )
+                                    if (sdkRoute != null && sdkRoute.points.size >= 2) {
+                                        cachedRoutePoints = sdkRoute.points
+                                        cachedRouteSteps = sdkRoute.steps
+                                        cachedDestination = rootRoute.destination
+                                        cachedRouteSourceLabel = "Root 目的地 + 高德 SDK 算路"
+                                    }
+                                }
+                            }
+                            _activeRoutePoints.value = cachedRoutePoints
+                        } else if (rootRoute == null && cachedRoutePoints.isNotEmpty()) {
+                            // Clear stale root route if Amap navigation stopped
+                            val pageActive = if (artSeekClient.ensureConnected()) queryAmapTopPageState() else null
+                            if (pageActive == false) {
+                                cachedRoutePoints = emptyList()
+                                cachedRouteSteps = emptyList()
+                                cachedDestination = null
+                                _activeRoutePoints.value = emptyList()
+                            }
                         }
-                    } else if (cachedArtSummary != null && (now - cachedArtUpdatedMs) < 1_500L) {
-                        // Smooth 4 Hz 3D vector corridor interpolation between 2 Hz ArtSeek polls
-                        val held = cachedArtSummary!!.copy(mode = mode)
-                        emittedSummary = held
-                        emittedFrame = synthesizeCorridorFrame(
-                            seq = (++frameSeq) and 0xFFFF,
-                            maneuver = held.maneuver,
-                            distToTurnM = held.distToTurnM,
-                            phase = tick * 0.25f,
-                            roadName = held.roadName,
-                        )
-                        _lastSource.value = cachedArtSourceLabel
                     }
-                } else {
-                    cachedArtSummary = null
+                } else if (cachedLocation != null) {
+                    // Continuously refresh true magnetic/gyro compass heading at 4 Hz even between Root polls
+                    val updatedHeading = resolveTrueHeadingDeg(cachedLocation!!)
+                    cachedLocation = cachedLocation!!.copy(headingDeg = updatedHeading)
+                    _currentLocation.value = cachedLocation
                 }
 
-                // 2. Fallback: Real-time notification parsing for BOTH Amap & Baidu Map
+                // 3. Refresh real surrounding buildings, shops & current road from ReadyAMapSDK
+                val activeLoc = cachedLocation
+                val mapCtx = if (activeLoc != null && sdkMapEngine != null) {
+                    if (shouldPollRoot) {
+                        sdkMapEngine.refreshContextIfNeeded(activeLoc.point)
+                    } else {
+                        sdkMapEngine.mapContext.value
+                    }
+                } else {
+                    null
+                }
+
+                // 4. Primary: Real Root location + real route + ReadyAMapSDK buildings & shops
+                if (activeLoc != null && cachedRoutePoints.size >= 2) {
+                    val (summary, frame) = NavGeoMath.buildRealNavPacket(
+                        seq = (++frameSeq) and 0xFFFF,
+                        location = activeLoc,
+                        routePoints = cachedRoutePoints,
+                        stepHints = cachedRouteSteps,
+                        sdkBuildings = mapCtx?.buildings.orEmpty(),
+                        sdkPois = mapCtx?.pois.orEmpty(),
+                        mode = mode,
+                        travelMode = cachedTravelMode,
+                        fallbackRoadName = mapCtx?.currentRoadName.orEmpty(),
+                    )
+                    emittedSummary = summary
+                    emittedFrame = frame
+                    _lastSource.value = cachedRouteSourceLabel
+                }
+
+                // 5. Fallback: Active Amap / Baidu Map notification enriched with real SDK buildings, shops & true compass heading
                 if (emittedSummary == null) {
                     val navNotifs = (
                         NotificationBridge.allForPackage(PKG_AMAP) +
@@ -1351,17 +1433,18 @@ class AmapNavCollector(
                         )
                         if (parsed != null) {
                             emittedSummary = parsed
-                            emittedFrame = synthesizeCorridorFrame(
+                            val baseFrame = synthesizeCorridorFrame(
                                 seq = (++frameSeq) and 0xFFFF,
                                 maneuver = parsed.maneuver,
                                 distToTurnM = parsed.distToTurnM,
                                 phase = tick * 0.25f,
                                 roadName = parsed.roadName,
                             )
+                            emittedFrame = enrichFrameWithSdkAndCompass(baseFrame, activeLoc, mapCtx)
                             _lastSource.value = if (notif.packageName == PKG_BAIDU_MAP) {
-                                "百度地图通知导航"
+                                "百度导航通知 + 高德 SDK 地图"
                             } else {
-                                "高德地图通知导航"
+                                "高德导航通知 + 高德 SDK 地图"
                             }
                             break
                         }
@@ -1382,7 +1465,8 @@ class AmapNavCollector(
                         lastSummarySentMs = now
                         bleClient.sendNav(OrangeProtocol.NavMessage.Summary(emittedSummary))
                     }
-                    if (emittedFrame != null && mode == OrangeProtocol.NavDisplayMode.IMMERSIVE_3D) {
+                    // Send vector frames for BOTH 3D Map and 2D Map modes!
+                    if (emittedFrame != null && mode != OrangeProtocol.NavDisplayMode.LITE) {
                         bleClient.sendNav(OrangeProtocol.NavMessage.VectorFrame(emittedFrame))
                     }
                 } else {
@@ -1394,7 +1478,10 @@ class AmapNavCollector(
                             missingNavSinceMs = 0L
                             lastSentSummary = null
                             lastSummarySentMs = 0L
-                            cachedArtSummary = null
+                            cachedRoutePoints = emptyList()
+                            cachedRouteSteps = emptyList()
+                            cachedDestination = null
+                            _activeRoutePoints.value = emptyList()
                             _currentSummary.value = null
                             _lastSource.value = "导航监听中（空闲）"
                             onLog("[Nav] 导航状态已结束，向眼镜发送 NavMessage.Stop")
@@ -1404,7 +1491,11 @@ class AmapNavCollector(
                         if (!_demoActive.value && _currentSummary.value != null) {
                             _currentSummary.value = null
                         }
-                        _lastSource.value = "导航监听中（空闲）"
+                        _lastSource.value = if (activeLoc != null) {
+                            "已定位 (${activeLoc.source}) · 等待路径"
+                        } else {
+                            "导航监听中（空闲）"
+                        }
                     }
                 }
                 tick++
@@ -1413,9 +1504,53 @@ class AmapNavCollector(
         }
     }
 
+    private fun resolveTrueHeadingDeg(fix: LocationFix): Float {
+        // When moving fast (>1.5 m/s) with valid GPS bearing, prefer GPS course;
+        // otherwise use hardware-fused phone compass so standing/walking orientation is always true!
+        if (fix.speedMs >= 1.5f && fix.headingDeg.isFinite() && fix.headingDeg > 0.01f) {
+            return fix.headingDeg
+        }
+        val compass = compassProvider
+        if (compass != null && compass.hasValidHeading()) {
+            return compass.currentHeadingDeg
+        }
+        return fix.headingDeg
+    }
+
+    private fun enrichFrameWithSdkAndCompass(
+        base: OrangeProtocol.NavVectorFrame,
+        loc: LocationFix?,
+        ctx: SdkMapContext?,
+    ): OrangeProtocol.NavVectorFrame {
+        val trueHeading = loc?.let { resolveTrueHeadingDeg(it) }
+            ?: compassProvider?.takeIf { it.hasValidHeading() }?.currentHeadingDeg
+            ?: 0f
+        val wrapped = NavGeoMath.wrapAngleDeltaDeg(trueHeading)
+        val trueHeadingCdeg = (wrapped * 100f).roundToInt().coerceIn(-18000, 18000)
+
+        if (loc == null || ctx == null || (ctx.buildings.isEmpty() && ctx.pois.isEmpty())) {
+            return base.copy(headingCdeg = trueHeadingCdeg)
+        }
+        val (_, realFrame) = NavGeoMath.buildRealNavPacket(
+            seq = base.seq,
+            location = loc.copy(headingDeg = trueHeading),
+            routePoints = emptyList(),
+            stepHints = emptyList(),
+            sdkBuildings = ctx.buildings,
+            sdkPois = ctx.pois,
+            mode = settingsStore.state.value.navDisplayMode,
+        )
+        return base.copy(
+            headingCdeg = trueHeadingCdeg,
+            buildings = if (realFrame.buildings.isNotEmpty()) realFrame.buildings else base.buildings,
+            pois = if (realFrame.pois.isNotEmpty()) realFrame.pois else base.pois,
+        )
+    }
+
     fun stopLiveCollection(sendStopToGlasses: Boolean = false) {
         liveJob?.cancel()
         liveJob = null
+        compassProvider?.stop()
         _liveActive.value = false
         if (!_demoActive.value) {
             _currentSummary.value = null
@@ -1489,7 +1624,7 @@ class AmapNavCollector(
                     bleClient.sendNav(OrangeProtocol.NavMessage.Summary(summary))
                 }
 
-                if (mode == OrangeProtocol.NavDisplayMode.IMMERSIVE_3D) {
+                if (mode != OrangeProtocol.NavDisplayMode.LITE) {
                     val headingDeg = (sin(tick * 0.06) * 8.0).toFloat()
                     val frame = buildRealisticDemoVectorFrame(
                         seq = (++frameSeq) and 0xFFFF,
@@ -1532,6 +1667,7 @@ class AmapNavCollector(
         liveJob = null
         demoJob?.cancel()
         demoJob = null
+        compassProvider?.stop()
         _liveActive.value = false
         _demoActive.value = false
         _currentSummary.value = null
