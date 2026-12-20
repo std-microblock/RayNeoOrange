@@ -49,9 +49,12 @@ jobs:
 
       - name: Build RayNeoOrange Rust firmware (Fast OTA payload)
         working-directory: firmware
+        env:
+          ORANGE_LINKER_SCRIPT: link-mux-10813.ld
+          ORANGE_BT_RADIO_EXTERNAL: '1'
+          ORANGE_OS_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          RUSTFLAGS="-C link-arg=-Tlink-mux-10813.ld" \
-            cargo build --release -p orange-firmware --target thumbv8m.main-none-eabihf
+          cargo build --release -p orange-firmware --target thumbv8m.main-none-eabihf
           mkdir -p ../dist
           python3 tools/pack_dual_10813.py \
             --fast-only \
