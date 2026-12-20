@@ -113,6 +113,58 @@ class NavGeoAndRootReaderTest {
     }
 
     @Test
+    fun `real Amap 17_03 AmapLocation and AjxRouteCarNaviPage dump parse exact newest fix and P20 destination`() {
+        // Real Amap 17.03.0.2008 AmapLocation dump format (picks newest locationUtcTime)
+        val locQuery = JSONObject(
+            """
+            {
+              "ok": true,
+              "data": [
+                {"${'$'}class":"com.amap.location.sdkh.base.type.location.AmapLocation","locationUtcTime":1797778170432,"latitude":30.276341,"longitude":120.176251,"bearing":10,"speed":0},
+                {"${'$'}class":"com.amap.location.sdkh.base.type.location.AmapLocation","locationUtcTime":1797778244212,"latitude":30.276999,"longitude":120.177111,"bearing":92,"speed":1.8}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val fix = AmapRootLocRouteReader.parseLocationFromQuery(locQuery)
+        assertNotNull(fix)
+        assertEquals(30.276999, fix!!.point.lat, 1e-6)
+        assertEquals(120.177111, fix.point.lng, 1e-6)
+        assertEquals(92f, fix.headingDeg, 0.1f)
+
+        // Real Amap 17.03.0.2008 AjxRouteCarNaviPage nested lastPoint P20 GeoPoint -> (31.2397, 121.4998)
+        val pageDump = JSONObject(
+            """
+            {
+              "ok": true,
+              "data": {
+                "${'$'}addr": "0xb373cb8",
+                "${'$'}class": "com.amap.bundle.drive.navi.drivenavi.normal.page.AjxRouteCarNaviPage",
+                "a1": {
+                  "currentNaviId": "1797778168698",
+                  "lastPoint": {
+                    "${'$'}class": "com.autonavi.common.model.GeoPoint",
+                    "x": 224814545,
+                    "y": 109675621
+                  }
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        val route = AmapRootLocRouteReader.parseRouteFromNavPageDump(
+            pageDumpJson = pageDump,
+            pageClassHint = "com.amap.bundle.drive.navi.drivenavi.normal.page.AjxRouteCarNaviPage",
+        )
+        assertNotNull(route)
+        assertTrue(route!!.active)
+        assertEquals(NavTravelMode.DRIVE, route.travelMode)
+        assertNotNull(route.destination)
+        assertEquals(31.2397, route.destination!!.lat, 0.001)
+        assertEquals(121.4998, route.destination!!.lng, 0.001)
+    }
+
+    @Test
     fun `protocol NavDisplayMode MAP_2D roundtrips cleanly`() {
         val msg = OrangeProtocol.NavMessage.Summary(
             OrangeProtocol.NavSummary(

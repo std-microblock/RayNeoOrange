@@ -37,6 +37,7 @@ import kotlin.math.sin
 data class AmapTopPageInfo(
     val pageClass: String,
     val pageUrl: String,
+    val pageObjAddr: String = "",
 )
 
 /**
@@ -347,8 +348,9 @@ class AmapNavCollector(
                 pageObj?.optString("i0", ""),
             ).firstOrNull { !it.isNullOrBlank() && it != "null" }?.trim().orEmpty()
 
+            val pageObjAddr = pageObj?.optString("\$addr", "").orEmpty().trim()
             if (pageClass.isBlank() && pageUrl.isBlank()) return null
-            return AmapTopPageInfo(pageClass = pageClass, pageUrl = pageUrl)
+            return AmapTopPageInfo(pageClass = pageClass, pageUrl = pageUrl, pageObjAddr = pageObjAddr)
         }
 
         /**
@@ -1263,6 +1265,15 @@ class AmapNavCollector(
                     false -> return false
                     null -> Unit
                 }
+                // Also accept active route/destination directly on Amap's live top page
+                val rootRoute = rootLocRouteReader?.readRouteFromTopNavPage(
+                    pageObjAddr = topPage?.pageObjAddr,
+                    pageClass = topPage?.pageClass.orEmpty(),
+                    pageUrl = topPage?.pageUrl.orEmpty(),
+                )
+                if (rootRoute != null && rootRoute.active) {
+                    return true
+                }
             }
             val mode = settingsStore.state.value.navDisplayMode
             val treeJson = artSeekClient.tree(pkg, maxDepth = AMAP_TREE_MAX_DEPTH).getOrNull()
@@ -1339,41 +1350,61 @@ class AmapNavCollector(
                         _currentLocation.value = cachedLocation
                     }
 
-                    // 2. Root ONLY reads current route polyline / destination (no fragile AJX3 UI text scraping!)
-                    if (useRoot) {
-                        val rootRoute = rootLocRouteReader.readActiveRoute(cachedTravelMode)
-                        if (rootRoute != null && rootRoute.active) {
-                            cachedTravelMode = rootRoute.travelMode
-                            if (rootRoute.points.size >= 2) {
-                                cachedRoutePoints = rootRoute.points
-                                cachedDestination = rootRoute.destination ?: rootRoute.points.last()
-                                cachedRouteSourceLabel = "Root 路径 + 高德 SDK 地图"
-                            } else if (rootRoute.destination != null && cachedLocation != null) {
-                                val destChanged = cachedDestination == null ||
-                                    NavGeoMath.haversineMeters(cachedDestination!!, rootRoute.destination) > 20.0
-                                if (destChanged || cachedRoutePoints.size < 2) {
-                                    val sdkRoute = sdkMapEngine?.calculateRoute(
-                                        origin = cachedLocation!!.point,
-                                        destination = rootRoute.destination,
-                                        travelMode = rootRoute.travelMode,
-                                    )
-                                    if (sdkRoute != null && sdkRoute.points.size >= 2) {
-                                        cachedRoutePoints = sdkRoute.points
-                                        cachedRouteSteps = sdkRoute.steps
-                                        cachedDestination = rootRoute.destination
-                                        cachedRouteSourceLabel = "Root 目的地 + 高德 SDK 算路"
+                    // 2. Check Amap PageStack top page + extract ONLY current route / destination from Root
+                    if (useRoot && artSeekClient.ensureConnected()) {
+                        val topPage = queryAmapTopPage()
+                        val pageClassState = classifyAmapTopPage(topPage)
+                        if (pageClassState == false) {
+                            // Explicitly on Amap non-navigation page (home / search / POI / plan) -> clear route
+                            cachedRoutePoints = emptyList()
+                            cachedRouteSteps = emptyList()
+                            cachedDestination = null
+                            _activeRoutePoints.value = emptyList()
+                        } else {
+                            val rootRoute = rootLocRouteReader.readRouteFromTopNavPage(
+                                pageObjAddr = topPage?.pageObjAddr,
+                                pageClass = topPage?.pageClass.orEmpty(),
+                                pageUrl = topPage?.pageUrl.orEmpty(),
+                            )
+                            if (rootRoute != null && rootRoute.active) {
+                                cachedTravelMode = rootRoute.travelMode
+                                if (rootRoute.points.size >= 2) {
+                                    cachedRoutePoints = rootRoute.points
+                                    cachedDestination = rootRoute.destination ?: rootRoute.points.last()
+                                    cachedRouteSourceLabel = "Root 路径 + 高德 SDK 地图"
+                                } else if (rootRoute.destination != null && cachedLocation != null) {
+                                    val destChanged = cachedDestination == null ||
+                                        NavGeoMath.haversineMeters(cachedDestination!!, rootRoute.destination) > 20.0
+                                    if (destChanged || cachedRoutePoints.size < 2) {
+                                        val sdkRoute = sdkMapEngine?.calculateRoute(
+                                            origin = cachedLocation!!.point,
+                                            destination = rootRoute.destination,
+                                            travelMode = rootRoute.travelMode,
+                                        )
+                                        if (sdkRoute != null && sdkRoute.points.size >= 2) {
+                                            cachedRoutePoints = sdkRoute.points
+                                            cachedRouteSteps = sdkRoute.steps
+                                            cachedDestination = rootRoute.destination
+                                            cachedRouteSourceLabel = "Root 目的地 + 高德 SDK 算路"
+                                        } else {
+                                            // Keep immediate direct guidance line if RouteSearch is temporarily offline
+                                            cachedRoutePoints = listOf(cachedLocation!!.point, rootRoute.destination)
+                                            cachedRouteSteps = emptyList()
+                                            cachedDestination = rootRoute.destination
+                                            cachedRouteSourceLabel = "Root 目的地直连 + 高德 SDK 地图"
+                                        }
                                     }
                                 }
-                            }
-                            _activeRoutePoints.value = cachedRoutePoints
-                        } else if (rootRoute == null && cachedRoutePoints.isNotEmpty()) {
-                            // Clear stale root route if Amap navigation stopped
-                            val pageActive = if (artSeekClient.ensureConnected()) queryAmapTopPageState() else null
-                            if (pageActive == false) {
-                                cachedRoutePoints = emptyList()
-                                cachedRouteSteps = emptyList()
-                                cachedDestination = null
-                                _activeRoutePoints.value = emptyList()
+                                _activeRoutePoints.value = cachedRoutePoints
+                            } else if (pageClassState == true && cachedLocation != null && cachedRoutePoints.isEmpty()) {
+                                // Confirmed active Amap navigation page even before route/dest extracted:
+                                // keep navigation alive via ArtSeek HUD summary enriched with real SDK map & compass!
+                                val artParsed = pollAmapViaArtSeek(mode)
+                                if (artParsed != null) {
+                                    emittedSummary = artParsed.summary
+                                    emittedFrame = enrichFrameWithSdkAndCompass(artParsed.frame, cachedLocation, sdkMapEngine?.mapContext?.value)
+                                    _lastSource.value = "高德导航 + 高德 SDK 地图"
+                                }
                             }
                         }
                     }
@@ -1397,7 +1428,7 @@ class AmapNavCollector(
                 }
 
                 // 4. Primary: Real Root location + real route + ReadyAMapSDK buildings & shops
-                if (activeLoc != null && cachedRoutePoints.size >= 2) {
+                if (emittedSummary == null && activeLoc != null && cachedRoutePoints.size >= 2) {
                     val (summary, frame) = NavGeoMath.buildRealNavPacket(
                         seq = (++frameSeq) and 0xFFFF,
                         location = activeLoc,

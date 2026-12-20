@@ -40,10 +40,11 @@ class AmapRootLocRouteReader(
         const val PKG_AMAP = "com.autonavi.minimap"
 
         private val LOCATION_SCAN_PATTERNS = listOf(
+            "com.amap.location.sdkh.base.type.location.AmapLocation",
+            "com.amap.location.sdkh.base.type.location.AmapLocationMatch",
+            "*AmapLocation*",
             "*AMapLocation*",
             "*NaviLocation*",
-            "*LocInfo*",
-            "*AmapLocation*",
         )
 
         private val ROUTE_SCAN_PATTERNS = listOf(
@@ -54,8 +55,9 @@ class AmapRootLocRouteReader(
             "*PathResult*",
         )
 
-        private val LAT_KEYS = listOf("latitude", "mLatitude", "lat", "mLat", "y", "coordY")
-        private val LNG_KEYS = listOf("longitude", "mLongitude", "lon", "lng", "mLongitude", "mLon", "mLng", "x", "coordX")
+        private val LAT_KEYS = listOf("latitude", "mLatitude", "lat", "mLat", "coordY")
+        private val LNG_KEYS = listOf("longitude", "mLongitude", "lon", "lng", "mLon", "mLng", "coordX")
+        private val TIME_KEYS = listOf("locationUtcTime", "osTickMillis", "locationTickTime", "time", "timestamp")
         private val BEARING_KEYS = listOf("bearing", "mBearing", "heading", "mHeading", "course", "mCourse", "dir", "mDir", "angle")
         private val SPEED_KEYS = listOf("speed", "mSpeed", "curSpeed")
         private val P20_X_KEYS = listOf("x", "mX", "p20x", "pixelX", "mPixelX")
@@ -80,6 +82,9 @@ class AmapRootLocRouteReader(
         )
 
         private val DEST_KEYS = listOf(
+            "toPOI",
+            "mSharedEndPOI",
+            "lastPoint",
             "endPoint",
             "mEndPoint",
             "toPoi",
@@ -90,32 +95,93 @@ class AmapRootLocRouteReader(
             "mDestination",
             "endPoi",
             "mEndPoi",
+            "endPOI",
         )
 
         /**
-         * Parses an ArtSeek `query` dump response to extract a valid GCJ-02 [LocationFix].
+         * Parses an ArtSeek `query` dump response to extract the most recent valid GCJ-02 [LocationFix]
+         * (selecting the newest `locationUtcTime` / `osTickMillis` among live AmapLocation instances).
          */
         internal fun parseLocationFromQuery(queryJson: JSONObject): LocationFix? {
             if (queryJson.has("ok") && !queryJson.optBoolean("ok", false)) return null
             val objs = ArrayList<JSONObject>()
             collectObjects(queryJson.opt("data"), objs, maxDepth = 4)
             var best: LocationFix? = null
+            var bestTime = Long.MIN_VALUE
             for (obj in objs) {
                 val base = obj.optJSONObject("fields") ?: obj
                 val pt = extractGeoPoint(base) ?: continue
                 val bearing = firstDouble(base, BEARING_KEYS)?.toFloat()?.takeIf { it.isFinite() } ?: 0f
                 val speed = firstDouble(base, SPEED_KEYS)?.toFloat()?.takeIf { it.isFinite() && it >= 0f } ?: 0f
+                val locTime = firstLong(base, TIME_KEYS) ?: 0L
                 val fix = LocationFix(
                     point = pt,
                     headingDeg = ((bearing % 360f) + 360f) % 360f,
                     speedMs = speed,
+                    timestampMs = if (locTime > 0L) locTime else System.currentTimeMillis(),
                     source = "高德 Root 定位",
                 )
-                if (best == null || speed > best.speedMs) {
+                if (best == null || locTime > bestTime || (locTime == bestTime && speed > best.speedMs)) {
                     best = fix
+                    bestTime = locTime
                 }
             }
             return best
+        }
+
+        /**
+         * Extracts active navigation destination / route geometry directly from an ArtSeek `dumpobj`
+         * of Amap's live top navigation page (e.g. `AjxRouteCarNaviPage`, `AjxFootNaviPage`,
+         * `AjxRideNaviPage`), reading verified `toPOI` / `mSharedEndPOI` / `lastPoint` `GeoPoint`
+         * (including Amap 20-level pixel coordinates).
+         */
+        internal fun parseRouteFromNavPageDump(
+            pageDumpJson: JSONObject,
+            pageClassHint: String = "",
+            pageUrlHint: String = "",
+        ): RootRouteSnapshot? {
+            if (pageDumpJson.has("ok") && !pageDumpJson.optBoolean("ok", false)) return null
+            val combinedHint = "$pageClassHint $pageUrlHint".lowercase()
+            val travelMode = when {
+                combinedHint.contains("foot") || combinedHint.contains("walk") -> NavTravelMode.WALK
+                combinedHint.contains("ride") || combinedHint.contains("bike") || combinedHint.contains("elec") -> NavTravelMode.RIDE
+                else -> NavTravelMode.DRIVE
+            }
+            val root = pageDumpJson.optJSONObject("data") ?: pageDumpJson
+            val objs = ArrayList<JSONObject>()
+            collectObjects(root, objs, maxDepth = 4)
+
+            var destPt: GeoPoint? = null
+            var destName = ""
+
+            for (obj in objs) {
+                val base = obj.optJSONObject("fields") ?: obj
+                for (dk in DEST_KEYS) {
+                    val destObj = base.optJSONObject(dk) ?: continue
+                    val destBase = destObj.optJSONObject("fields") ?: destObj
+                    val pt = extractGeoPoint(destBase)
+                        ?: destBase.optJSONObject("point")?.let { extractGeoPoint(it) }
+                        ?: destBase.optJSONObject("mPoint")?.let { extractGeoPoint(it) }
+                    if (pt != null) {
+                        destPt = pt
+                        destName = destBase.optString("name", destBase.optString("mName", "")).trim()
+                        break
+                    }
+                }
+                if (destPt != null) break
+            }
+
+            if (destPt != null) {
+                return RootRouteSnapshot(
+                    active = true,
+                    points = emptyList(),
+                    destination = destPt,
+                    destinationName = destName,
+                    travelMode = travelMode,
+                    sourceDetail = "高德导航页目的地",
+                )
+            }
+            return null
         }
 
         /**
@@ -273,7 +339,7 @@ class AmapRootLocRouteReader(
         }
 
         private fun collectObjects(node: Any?, out: MutableList<JSONObject>, maxDepth: Int) {
-            if (node == null || maxDepth < 0 || out.size >= 120) return
+            if (node == null || maxDepth < 0 || out.size >= 180) return
             when (node) {
                 is JSONArray -> {
                     for (i in 0 until node.length().coerceAtMost(64)) {
@@ -286,12 +352,13 @@ class AmapRootLocRouteReader(
                         collectObjects(node.opt("results"), out, maxDepth)
                     } else {
                         out += node
-                        val fields = node.optJSONObject("fields")
-                        if (fields != null && maxDepth > 0) {
-                            val keys = fields.keys()
-                            while (keys.hasNext() && out.size < 120) {
+                        val target = node.optJSONObject("fields") ?: node
+                        if (maxDepth > 0) {
+                            val keys = target.keys()
+                            while (keys.hasNext() && out.size < 180) {
                                 val k = keys.next()
-                                val child = fields.opt(k)
+                                if (k.startsWith("$") || k == "meta" || k == "error") continue
+                                val child = target.opt(k)
                                 if (child is JSONObject) {
                                     collectObjects(child, out, maxDepth - 1)
                                 }
@@ -334,8 +401,8 @@ class AmapRootLocRouteReader(
             for (pattern in LOCATION_SCAN_PATTERNS) {
                 val spec = ArtSeekWire.buildScanDumpQuerySpec(
                     typePattern = pattern,
-                    limit = 6,
-                    dumpDepth = 2,
+                    limit = 12,
+                    dumpDepth = 1,
                     collection = true,
                 )
                 val q = artSeekClient.query(PKG_AMAP, spec).getOrNull() ?: continue
@@ -343,6 +410,24 @@ class AmapRootLocRouteReader(
             }
         }
         return readSystemGpsLocation()
+    }
+
+    /**
+     * Extracts destination/route directly from Amap's live top navigation page object address
+     * (obtained from `PageStack.d[last].b.e.$addr`), falling back to route object scan if needed.
+     */
+    suspend fun readRouteFromTopNavPage(
+        pageObjAddr: String?,
+        pageClass: String = "",
+        pageUrl: String = "",
+    ): RootRouteSnapshot? {
+        if (!pageObjAddr.isNullOrBlank() && artSeekClient.ensureConnected()) {
+            val dump = artSeekClient.dumpobj(PKG_AMAP, pageObjAddr, depth = 3).getOrNull()
+            if (dump != null) {
+                parseRouteFromNavPageDump(dump, pageClass, pageUrl)?.let { return it }
+            }
+        }
+        return readActiveRoute()
     }
 
     /**
