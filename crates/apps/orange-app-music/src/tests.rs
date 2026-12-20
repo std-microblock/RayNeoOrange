@@ -7,7 +7,8 @@ use orange_app_sdk::{AppId, AppInput, OrangeApp, ShellCmd, ShellCmdQueue, System
 use orange_icons::Icon;
 use orange_protocol::AppPayload;
 use orange_protocol::music::{
-    LyricSyllable, MusicControl, MusicLyricLine, MusicMessage, MusicMeta,
+    LyricSyllable, MusicControl, MusicLayoutMode, MusicLyricLine, MusicMessage, MusicMeta,
+    MusicStyleConfig,
 };
 use orange_protocol::nav::NavMessage;
 use orange_ui::{
@@ -16,10 +17,11 @@ use orange_ui::{
 };
 
 use crate::{
-    ACTIVE_LINE_SIZE_PX, ADJACENT_LINE_SIZE_PX, DEMO_TRACK_COUNT, ID_PLAY_ICON_SCALE,
-    ID_TRACK_FADE, ID_TRACK_SLIDE_X, LYRIC_BASE_SIZE_PX, LYRIC_CENTER_Y, MAX_LYRIC_LINES, MusicApp,
-    SWEEP_FEATHER_PX, TRACK_FADE_START, TRACK_SLIDE_OFFSET_PX, compute_line_sweep_progress,
-    format_live_music_hint, format_mm_ss,
+    ACTIVE_LINE_SIZE_PX, ADJACENT_LINE_SIZE_PX, DEMO_TRACK_COUNT, FAUX_BOLD_ALPHA_SCALE,
+    FAUX_BOLD_OFFSET_PX, ID_PLAY_ICON_SCALE, ID_TRACK_FADE, ID_TRACK_SLIDE_X, LEFT_ALIGN_X,
+    LYRIC_BASE_SIZE_PX, LYRIC_CENTER_Y, LYRIC_CENTER_Y_NO_CONTROLS, LYRIC_CENTER_Y_NO_HEADER,
+    MAX_LYRIC_LINES, MINIMAL_LYRIC_Y, MusicApp, SWEEP_FEATHER_PX, TRACK_FADE_START,
+    TRACK_SLIDE_OFFSET_PX, compute_line_sweep_progress, format_live_music_hint, format_mm_ss,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1907,5 +1909,761 @@ fn new_standby_starts_honestly_empty_and_transitions_cleanly_on_live_music() {
     assert!(live_frame.cmds.iter().any(|c| matches!(
         c,
         MockCmd::DrawText { text, .. } if text == "夜曲 · 周杰伦"
+    )));
+}
+
+/// Count visual draw primitives (excluding state/clip/clear/edge-fade bookkeeping commands).
+fn count_draw_primitives(mock: &MockBackend) -> usize {
+    mock.cmds
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                MockCmd::FillRect { .. }
+                    | MockCmd::StrokeRect { .. }
+                    | MockCmd::FillCircle { .. }
+                    | MockCmd::StrokeCircle { .. }
+                    | MockCmd::StrokeLine { .. }
+                    | MockCmd::DrawIcon { .. }
+                    | MockCmd::DrawText { .. }
+                    | MockCmd::DrawTextSweep { .. }
+                    | MockCmd::RadialDim { .. }
+            )
+        })
+        .count()
+}
+
+fn current_state_hash(app: &MusicApp) -> u64 {
+    let mut h = StateHasher::new();
+    app.state_hash(&mut h);
+    h.finish()
+}
+
+#[test]
+fn style_config_protocol_updates_style_marks_dirty_and_preserves_paused_sleep() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut dirty = DirtyTracker::new();
+
+    assert_eq!(app.style(), MusicStyleConfig::default());
+
+    // Pause and settle completely so DirtyTracker enters zero-redraw sleep.
+    app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+    for _ in 0..120 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    assert!(!anim.has_active());
+
+    let baseline_hash = current_state_hash(&app);
+    dirty.update(
+        baseline_hash,
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    dirty.mark_rendered();
+    assert!(!dirty.needs_render());
+
+    // Inbound MusicMessage::StyleConfig updates style, keeps demo lyrics intact, and marks dirty!
+    let new_cfg = MusicStyleConfig {
+        layout_mode: MusicLayoutMode::LeftAligned,
+        bold_font: true,
+        show_controls: false,
+        show_header: true,
+    };
+    cmds.clear();
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::StyleConfig(new_cfg)),
+        &sys,
+        &mut cmds,
+    );
+    assert_eq!(app.style(), new_cfg);
+    assert!(!app.live_mode(), "StyleConfig must not clobber demo lyrics");
+    assert!(!app.lines().is_empty());
+
+    let updated_hash = current_state_hash(&app);
+    assert_ne!(updated_hash, baseline_hash);
+    dirty.update(
+        updated_hash,
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    assert!(
+        dirty.needs_render(),
+        "StyleConfig update must immediately mark DirtyTracker dirty"
+    );
+
+    // Render until settled, then verify paused idle ticks produce ZERO redraws even if the
+    // exact same StyleConfig is re-sent.
+    for _ in 0..120 {
+        app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+        let _ = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    }
+    assert!(!anim.has_active());
+    let settled_hash = current_state_hash(&app);
+    dirty.update(
+        settled_hash,
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    dirty.mark_rendered();
+
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::StyleConfig(new_cfg)),
+        &sys,
+        &mut cmds,
+    );
+    app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    dirty.update(
+        current_state_hash(&app),
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    assert!(
+        !dirty.needs_render(),
+        "idempotent StyleConfig while paused must NOT trigger spurious redraws"
+    );
+
+    // Verify every individual style toggle mutates state_hash distinctly via set_style.
+    let mut cfg = MusicStyleConfig::default();
+    app.set_style(cfg);
+    let h_default = current_state_hash(&app);
+
+    cfg.bold_font = true;
+    app.set_style(cfg);
+    let h_bold = current_state_hash(&app);
+    assert_ne!(h_bold, h_default);
+
+    cfg.show_controls = false;
+    app.set_style(cfg);
+    let h_no_ctrl = current_state_hash(&app);
+    assert_ne!(h_no_ctrl, h_bold);
+
+    cfg.show_header = false;
+    app.set_style(cfg);
+    let h_no_hdr = current_state_hash(&app);
+    assert_ne!(h_no_hdr, h_no_ctrl);
+
+    cfg.layout_mode = MusicLayoutMode::MinimalSingleLine;
+    app.set_style(cfg);
+    let h_minimal = current_state_hash(&app);
+    assert_ne!(h_minimal, h_no_hdr);
+}
+
+#[test]
+fn bold_font_emits_double_pass_offset_stroke_with_fixed_20px_atlas_bucket() {
+    let sys = SystemSnapshot::default();
+
+    for (mode, expected_x, expected_align) in [
+        (
+            MusicLayoutMode::Centered,
+            orange_ui::VIEWPORT_CX,
+            TextAlign::Center,
+        ),
+        (MusicLayoutMode::LeftAligned, LEFT_ALIGN_X, TextAlign::Left),
+        (
+            MusicLayoutMode::MinimalSingleLine,
+            orange_ui::VIEWPORT_CX,
+            TextAlign::Center,
+        ),
+    ] {
+        let mut app = MusicApp::new();
+        let mut anim = DefaultAnimBank::new();
+        let mut cmds = ShellCmdQueue::new();
+        app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+        app.set_position_ms(28_500 + 490);
+
+        // Regular (bold_font = false): single pass per lyric line.
+        app.set_style(MusicStyleConfig {
+            layout_mode: mode,
+            bold_font: false,
+            show_controls: true,
+            show_header: true,
+        });
+        let (regular_frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+        let regular_sweeps: StdVec<_> = regular_frame
+            .cmds
+            .iter()
+            .filter(|c| matches!(c, MockCmd::DrawTextSweep { text, .. } if text == "故事的小黄花"))
+            .collect();
+        assert_eq!(
+            regular_sweeps.len(),
+            1,
+            "regular mode {mode:?} draws 1 sweep pass"
+        );
+
+        // Bold (bold_font = true): exact 2-pass faux-bold stroke at (+0.85, 0.0) & ~0.82x alpha,
+        // both staying strictly on canonical LYRIC_BASE_SIZE_PX (20px) with zero extra atlas bucket!
+        app.set_style(MusicStyleConfig {
+            layout_mode: mode,
+            bold_font: true,
+            show_controls: true,
+            show_header: true,
+        });
+        let (bold_frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+        let bold_sweeps: StdVec<_> = bold_frame
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                MockCmd::DrawTextSweep {
+                    text,
+                    x,
+                    y,
+                    base_size_px,
+                    scale,
+                    progress_01,
+                    feather_px,
+                    alpha,
+                    align,
+                    depth: d,
+                    ..
+                } if text == "故事的小黄花" => Some((
+                    *x,
+                    *y,
+                    *base_size_px,
+                    *scale,
+                    *progress_01,
+                    *feather_px,
+                    *alpha,
+                    *align,
+                    *d,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bold_sweeps.len(),
+            2,
+            "bold mode {mode:?} must emit 2 sweep passes for active karaoke line"
+        );
+        let (p1, p2) = (bold_sweeps[0], bold_sweeps[1]);
+        assert!(approx(p1.0, expected_x, 1e-3));
+        assert!(approx(p2.0 - p1.0, FAUX_BOLD_OFFSET_PX, 1e-3));
+        assert!(approx(p2.1, p1.1, 1e-4));
+        assert_eq!(p1.2, LYRIC_BASE_SIZE_PX);
+        assert_eq!(p2.2, LYRIC_BASE_SIZE_PX);
+        assert!(approx(p1.3, p2.3, 1e-4));
+        assert!(approx(p1.4, p2.4, 1e-4));
+        assert!(approx(p1.5, SWEEP_FEATHER_PX, 1e-3));
+        assert!(approx(p2.5, SWEEP_FEATHER_PX, 1e-3));
+        assert_eq!(p2.6, luma::scale_alpha(p1.6, FAUX_BOLD_ALPHA_SCALE));
+        assert_eq!(p1.7, expected_align);
+        assert_eq!(p2.7, expected_align);
+        assert!(approx(p1.8, depth::ELEVATED, 1e-4));
+        assert!(approx(p2.8, depth::ELEVATED, 1e-4));
+
+        // In multi-line modes, adjacent inactive lyric lines ALSO get the exact +0.85px bold pass!
+        if mode != MusicLayoutMode::MinimalSingleLine {
+            let adj_passes: StdVec<_> = bold_frame
+                .cmds
+                .iter()
+                .filter_map(|c| match c {
+                    MockCmd::DrawText {
+                        text,
+                        x,
+                        y,
+                        base_size_px,
+                        scale,
+                        alpha,
+                        align,
+                        ..
+                    } if text == "从出生那年就飘着" => {
+                        Some((*x, *y, *base_size_px, *scale, *alpha, *align))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                adj_passes.len(),
+                2,
+                "bold mode {mode:?} must emit 2 passes for adjacent lyric lines"
+            );
+            assert!(approx(adj_passes[0].0, expected_x, 1e-3));
+            assert!(approx(
+                adj_passes[1].0 - adj_passes[0].0,
+                FAUX_BOLD_OFFSET_PX,
+                1e-3
+            ));
+            assert!(approx(adj_passes[1].1, adj_passes[0].1, 1e-4));
+            assert_eq!(adj_passes[0].2, LYRIC_BASE_SIZE_PX);
+            assert_eq!(adj_passes[1].2, LYRIC_BASE_SIZE_PX);
+            assert!(approx(adj_passes[0].3, ADJACENT_LINE_SIZE_PX / 20.0, 1e-4));
+            assert!(approx(adj_passes[1].3, ADJACENT_LINE_SIZE_PX / 20.0, 1e-4));
+            assert_eq!(
+                adj_passes[1].4,
+                luma::scale_alpha(adj_passes[0].4, FAUX_BOLD_ALPHA_SCALE)
+            );
+            assert_eq!(adj_passes[0].5, expected_align);
+            assert_eq!(adj_passes[1].5, expected_align);
+        }
+    }
+}
+
+#[test]
+fn left_aligned_layout_positions_lyrics_header_and_controls_at_left_margin() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+
+    app.set_position_ms(28_500 + 490);
+    app.set_style(MusicStyleConfig {
+        layout_mode: MusicLayoutMode::LeftAligned,
+        bold_font: false,
+        show_controls: true,
+        show_header: true,
+    });
+
+    let (frame, hits) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    assert!(hits.is_empty());
+    assert!(
+        !frame
+            .cmds
+            .iter()
+            .any(|c| matches!(c, MockCmd::FillRect { .. } | MockCmd::StrokeRect { .. })),
+        "LeftAligned must remain strictly de-cardified"
+    );
+
+    // Active karaoke lyric line anchored at LEFT_ALIGN_X (24.0) with TextAlign::Left & 20px base.
+    assert!(frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawTextSweep {
+            text,
+            x,
+            y,
+            base_size_px,
+            align: TextAlign::Left,
+            depth: d,
+            ..
+        } if text == "故事的小黄花"
+            && approx(*x, LEFT_ALIGN_X, 1e-3)
+            && approx(*y, LYRIC_CENTER_Y, 0.1)
+            && *base_size_px == LYRIC_BASE_SIZE_PX
+            && approx(*d, depth::ELEVATED, 1e-4)
+    )));
+
+    // Adjacent inactive lyric line also anchored at LEFT_ALIGN_X (24.0) with TextAlign::Left.
+    assert!(frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText {
+            text,
+            x,
+            y,
+            base_size_px,
+            align: TextAlign::Left,
+            depth: d,
+            ..
+        } if text == "从出生那年就飘着"
+            && approx(*x, LEFT_ALIGN_X, 1e-3)
+            && approx(*y, LYRIC_CENTER_Y + 29.0, 0.1)
+            && *base_size_px == LYRIC_BASE_SIZE_PX
+            && approx(*d, depth::SURFACE, 1e-4)
+    )));
+
+    // Header icon & track text aligned to LEFT_ALIGN_X.
+    assert!(frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawIcon {
+            icon: Icon::MusicNote,
+            cx,
+            ..
+        } if approx(*cx, LEFT_ALIGN_X + 6.0, 1e-3)
+    )));
+    assert!(frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText {
+            text,
+            x,
+            align: TextAlign::Left,
+            ..
+        } if text == "晴天 · 周杰伦" && approx(*x, LEFT_ALIGN_X + 18.0, 1e-3)
+    )));
+
+    // Footer progress hairline starts at LEFT_ALIGN_X and playback icons sit left-aligned.
+    assert!(frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::StrokeLine { x0, x1, .. }
+            if approx(*x0, LEFT_ALIGN_X, 1e-3)
+            && approx(*x1, orange_ui::VIEWPORT_W - LEFT_ALIGN_X, 1e-3)
+    )));
+    assert!(frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawIcon {
+            icon: Icon::SkipPrev,
+            cx,
+            ..
+        } if approx(*cx, LEFT_ALIGN_X + 6.0, 1e-3)
+    )));
+    assert!(frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawIcon {
+            icon: Icon::Play,
+            cx,
+            ..
+        } if approx(*cx, LEFT_ALIGN_X + 28.0, 1e-3)
+    )));
+    assert!(frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawIcon {
+            icon: Icon::SkipNext,
+            cx,
+            ..
+        } if approx(*cx, LEFT_ALIGN_X + 50.0, 1e-3)
+    )));
+    assert!(frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText {
+            text,
+            x,
+            align: TextAlign::Left,
+            ..
+        } if text == "00:28" && approx(*x, LEFT_ALIGN_X + 68.0, 1e-3)
+    )));
+
+    // Standby empty state in LeftAligned also anchors text cleanly at LEFT_ALIGN_X.
+    let mut standby = MusicApp::new_standby();
+    standby.set_style(MusicStyleConfig {
+        layout_mode: MusicLayoutMode::LeftAligned,
+        bold_font: false,
+        show_controls: true,
+        show_header: true,
+    });
+    let mut standby_anim = DefaultAnimBank::new();
+    let (standby_frame, _) = render_once(&mut standby, &sys, &mut standby_anim, 1.0 / 60.0);
+    assert!(standby_frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText {
+            text,
+            x,
+            align: TextAlign::Left,
+            ..
+        } if text == "等待手机音乐同步" && approx(*x, LEFT_ALIGN_X, 1e-3)
+    )));
+}
+
+#[test]
+fn header_and_controls_toggles_hide_chrome_and_recenter_lyric_stage() {
+    let sys = SystemSnapshot::default();
+
+    // 1. show_header = false, show_controls = true -> no header, controls visible, recentered up.
+    let mut app_no_hdr = MusicApp::new();
+    let mut anim_no_hdr = DefaultAnimBank::new();
+    app_no_hdr.set_position_ms(29_000);
+    app_no_hdr.set_style(MusicStyleConfig {
+        layout_mode: MusicLayoutMode::Centered,
+        bold_font: false,
+        show_controls: true,
+        show_header: false,
+    });
+    let (f_no_hdr, _) = render_once(&mut app_no_hdr, &sys, &mut anim_no_hdr, 1.0 / 60.0);
+    assert!(!f_no_hdr.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawIcon {
+            icon: Icon::MusicNote,
+            ..
+        }
+    )));
+    assert!(!f_no_hdr.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText { text, .. } if text == "晴天 · 周杰伦"
+    )));
+    assert!(
+        f_no_hdr
+            .cmds
+            .iter()
+            .any(|c| matches!(c, MockCmd::StrokeLine { .. }))
+    );
+    assert!(f_no_hdr.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawIcon {
+            icon: Icon::Play,
+            ..
+        }
+    )));
+    assert!(f_no_hdr.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawTextSweep { text, y, .. }
+            if text == "故事的小黄花" && approx(*y, LYRIC_CENTER_Y_NO_HEADER, 0.1)
+    )));
+
+    // 2. show_header = true, show_controls = false -> header visible, no controls, recentered down.
+    let mut app_no_ctrl = MusicApp::new();
+    let mut anim_no_ctrl = DefaultAnimBank::new();
+    app_no_ctrl.set_position_ms(29_000);
+    app_no_ctrl.set_style(MusicStyleConfig {
+        layout_mode: MusicLayoutMode::Centered,
+        bold_font: false,
+        show_controls: false,
+        show_header: true,
+    });
+    let (f_no_ctrl, _) = render_once(&mut app_no_ctrl, &sys, &mut anim_no_ctrl, 1.0 / 60.0);
+    assert!(f_no_ctrl.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText { text, .. } if text == "晴天 · 周杰伦"
+    )));
+    assert!(
+        !f_no_ctrl
+            .cmds
+            .iter()
+            .any(|c| matches!(c, MockCmd::StrokeLine { .. } | MockCmd::FillCircle { .. }))
+    );
+    assert!(!f_no_ctrl.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawIcon {
+            icon: Icon::Play | Icon::Pause | Icon::SkipPrev | Icon::SkipNext,
+            ..
+        }
+    )));
+    assert!(f_no_ctrl.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawTextSweep { text, y, .. }
+            if text == "故事的小黄花" && approx(*y, LYRIC_CENTER_Y_NO_CONTROLS, 0.1)
+    )));
+
+    // 3. Both header & controls hidden -> pure lyrics stage centered at LYRIC_CENTER_Y with tall clip.
+    let mut app_clean = MusicApp::new();
+    let mut anim_clean = DefaultAnimBank::new();
+    app_clean.set_position_ms(29_000);
+    app_clean.set_style(MusicStyleConfig {
+        layout_mode: MusicLayoutMode::LeftAligned,
+        bold_font: false,
+        show_controls: false,
+        show_header: false,
+    });
+    let (f_clean, _) = render_once(&mut app_clean, &sys, &mut anim_clean, 1.0 / 60.0);
+    assert!(
+        !f_clean
+            .cmds
+            .iter()
+            .any(|c| matches!(c, MockCmd::DrawIcon { .. } | MockCmd::StrokeLine { .. }))
+    );
+    assert!(f_clean.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::SetClip(Some(r)) if approx(r.y, 18.0, 1e-3) && approx(r.h, 188.0, 1e-3)
+    )));
+    assert!(f_clean.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawTextSweep { text, x, y, align: TextAlign::Left, .. }
+            if text == "故事的小黄花"
+            && approx(*x, LEFT_ALIGN_X, 1e-3)
+            && approx(*y, LYRIC_CENTER_Y, 0.1)
+    )));
+
+    // 4. Toggling show_header live while paused smoothly spring-glides lyric_y 110 -> 100 and settles!
+    let mut live_app = MusicApp::new();
+    let mut live_anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    live_app.on_input(AppInput::TempleTap, &sys, &mut live_anim, &mut cmds);
+    live_app.set_position_ms(29_000);
+    for _ in 0..120 {
+        let _ = render_once(&mut live_app, &sys, &mut live_anim, 1.0 / 60.0);
+    }
+    assert!(!live_anim.has_active());
+
+    live_app.set_style(MusicStyleConfig {
+        layout_mode: MusicLayoutMode::Centered,
+        bold_font: false,
+        show_controls: true,
+        show_header: false,
+    });
+    let (mid_frame, _) = render_once(&mut live_app, &sys, &mut live_anim, 1.0 / 60.0);
+    assert!(live_anim.has_active());
+    let mid_y = mid_frame
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawTextSweep { text, y, .. } if text == "故事的小黄花" => Some(*y),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        mid_y > LYRIC_CENTER_Y_NO_HEADER + 5.0,
+        "header hide should spring-glide smoothly instead of snapping, got {mid_y}"
+    );
+    let mut settled_frame = MockBackend::new();
+    for _ in 0..100 {
+        let (f, _) = render_once(&mut live_app, &sys, &mut live_anim, 1.0 / 60.0);
+        settled_frame = f;
+    }
+    assert!(!live_anim.has_active());
+    let end_y = settled_frame
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawTextSweep { text, y, .. } if text == "故事的小黄花" => Some(*y),
+            _ => None,
+        })
+        .unwrap();
+    assert!(approx(end_y, LYRIC_CENTER_Y_NO_HEADER, 0.1));
+}
+
+#[test]
+fn minimal_single_line_renders_only_active_lyric_in_lower_third_with_smooth_transition() {
+    let sys = SystemSnapshot::default();
+
+    // Baseline full Centered render primitive count.
+    let mut centered_app = MusicApp::new();
+    let mut centered_anim = DefaultAnimBank::new();
+    centered_app.set_position_ms(29_000);
+    let (centered_frame, _) = render_once(&mut centered_app, &sys, &mut centered_anim, 1.0 / 60.0);
+    let centered_primitives = count_draw_primitives(&centered_frame);
+    assert!(centered_primitives >= 10);
+
+    // MinimalSingleLine hides header & controls REGARDLESS of show_header/show_controls flags
+    // and draws ONLY the single active lyric line in the lower-third!
+    let mut app = MusicApp::new();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut dirty = DirtyTracker::new();
+
+    app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+    app.set_position_ms(29_000);
+    app.set_style(MusicStyleConfig {
+        layout_mode: MusicLayoutMode::MinimalSingleLine,
+        bold_font: false,
+        show_controls: true, // intentionally true: MinimalSingleLine must still hide chrome!
+        show_header: true,
+    });
+    // Settle initial pause pulse so only the persistent MinimalSingleLine HUD remains.
+    let mut frame0 = MockBackend::new();
+    for _ in 0..120 {
+        let (f, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+        frame0 = f;
+    }
+    assert!(!anim.has_active());
+
+    let minimal_primitives = count_draw_primitives(&frame0);
+    assert_eq!(
+        minimal_primitives, 1,
+        "MinimalSingleLine settled HUD must draw ONLY the single active lyric line"
+    );
+    assert!(
+        minimal_primitives * 5 < centered_primitives,
+        "MinimalSingleLine ({minimal_primitives}) must draw far fewer primitives than Centered ({centered_primitives})"
+    );
+    assert!(!frame0.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText { .. }
+            | MockCmd::DrawIcon { .. }
+            | MockCmd::StrokeLine { .. }
+            | MockCmd::FillCircle { .. }
+    )));
+    assert!(frame0.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawTextSweep {
+            text,
+            x,
+            y,
+            base_size_px,
+            scale,
+            align: TextAlign::Center,
+            depth: d,
+            alpha: 255,
+            ..
+        } if text == "故事的小黄花"
+            && approx(*x, orange_ui::VIEWPORT_CX, 1e-3)
+            && approx(*y, MINIMAL_LYRIC_Y, 0.1)
+            && *base_size_px == LYRIC_BASE_SIZE_PX
+            && approx(*scale, ACTIVE_LINE_SIZE_PX / 20.0, 1e-4)
+            && approx(*d, depth::ELEVATED, 1e-4)
+    )));
+
+    // Advance active line (0 -> 1) in MinimalSingleLine: smooth upward spring + fade-in with zero blank frame!
+    app.set_position_ms(31_650);
+    assert_eq!(app.active_line_index(), Some(1));
+
+    let (t0_frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    assert!(anim.has_active());
+    let (y_t0, a_t0) = t0_frame
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawTextSweep { text, y, alpha, .. } if text == "从出生那年就飘着" => {
+                Some((*y, *alpha))
+            }
+            _ => None,
+        })
+        .expect("new active line must appear immediately on transition frame without blank flash");
+    assert!(
+        y_t0 > MINIMAL_LYRIC_Y + 6.0,
+        "MinimalSingleLine entrance should slide up from below MINIMAL_LYRIC_Y, got {y_t0}"
+    );
+    assert!(
+        a_t0 > 0 && a_t0 < 120,
+        "MinimalSingleLine entrance should fade in softly from low alpha, got {a_t0}"
+    );
+
+    // Step frames until settled -> glides upward to MINIMAL_LYRIC_Y, reaches alpha 255, sleeps cleanly!
+    let mut prev_y = y_t0;
+    let mut prev_a = a_t0;
+    let mut settled = MockBackend::new();
+    for step in 0..100 {
+        let (f, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+        if step < 12 {
+            let (cur_y, cur_a) = f
+                .cmds
+                .iter()
+                .find_map(|c| match c {
+                    MockCmd::DrawTextSweep { text, y, alpha, .. } if text == "从出生那年就飘着" => {
+                        Some((*y, *alpha))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(cur_y <= prev_y + 1e-4, "line should rise monotonically");
+            assert!(cur_a >= prev_a, "line opacity should rise monotonically");
+            prev_y = cur_y;
+            prev_a = cur_a;
+        }
+        settled = f;
+    }
+    assert!(!anim.has_active());
+    assert!(settled.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawTextSweep { text, y, alpha: 255, .. }
+            if text == "从出生那年就飘着" && approx(*y, MINIMAL_LYRIC_Y, 0.1)
+    )));
+
+    // Paused DirtyTracker sleeps with ZERO redraws in MinimalSingleLine.
+    let hash = current_state_hash(&app);
+    dirty.update(
+        hash,
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    dirty.mark_rendered();
+    app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    dirty.update(
+        current_state_hash(&app),
+        anim.has_active(),
+        app.capabilities().continuous_render,
+    );
+    assert!(!dirty.needs_render());
+
+    // Switching back from MinimalSingleLine -> Centered snaps cleanly on frame 1 (no off-clip blank!).
+    app.set_style(MusicStyleConfig::default());
+    let (back_frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    assert!(back_frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawTextSweep { text, y, alpha: 255, .. }
+            if text == "从出生那年就飘着" && approx(*y, LYRIC_CENTER_Y, 0.1)
+    )));
+
+    // Standby empty state in MinimalSingleLine renders 1 quiet lower-third line only.
+    let mut standby = MusicApp::new_standby();
+    let mut standby_anim = DefaultAnimBank::new();
+    standby.set_style(MusicStyleConfig {
+        layout_mode: MusicLayoutMode::MinimalSingleLine,
+        bold_font: false,
+        show_controls: true,
+        show_header: true,
+    });
+    let (standby_frame, _) = render_once(&mut standby, &sys, &mut standby_anim, 1.0 / 60.0);
+    assert_eq!(count_draw_primitives(&standby_frame), 1);
+    assert!(standby_frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText { text, y, align: TextAlign::Center, .. }
+            if text == "等待手机音乐同步" && approx(*y, MINIMAL_LYRIC_Y, 0.1)
     )));
 }

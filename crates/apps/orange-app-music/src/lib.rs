@@ -11,6 +11,10 @@
 //!   elevating the active line in binocular stereo depth (`depth::SURFACE -> depth::ELEVATED`).
 //! - **Syllable-accurate gradient sweep**: [`compute_line_sweep_progress`] drives
 //!   [`StereoPainter::draw_text_sweep`] across each sung character with silky feathering.
+//! - **3 customizable presentation modes + zero-atlas-cost faux-bold**: supports
+//!   [`MusicLayoutMode::Centered`], [`MusicLayoutMode::LeftAligned`], and low-distraction
+//!   [`MusicLayoutMode::MinimalSingleLine`], independent header/controls visibility toggles,
+//!   and crisp double-stroke faux-bold on the fixed `20 px` canonical glyph bucket.
 //! - **Power-gated**: returns `continuous_render = false` while paused so GPU and display
 //!   clocks sleep with zero redraws once springs settle.
 
@@ -27,7 +31,9 @@ use orange_app_sdk::{
 };
 use orange_icons::Icon;
 use orange_protocol::AppPayload;
-use orange_protocol::music::{MusicControl, MusicLyricLine, MusicMessage, MusicMeta};
+use orange_protocol::music::{
+    MusicControl, MusicLayoutMode, MusicLyricLine, MusicMessage, MusicMeta, MusicStyleConfig,
+};
 use orange_ui::{
     HitTable, RectF, RenderBackend, StateHasher, StereoPainter, TextAlign, VIEWPORT_CX, VIEWPORT_W,
     VisualProps, depth, draw_progress_line, luma,
@@ -44,6 +50,25 @@ pub const MAX_LYRIC_LINES: usize = 16;
 
 /// Optical vertical center of the lyric display stage in the `540 × 220` waveguide viewport.
 pub const LYRIC_CENTER_Y: f32 = 110.0;
+
+/// Gently shifted vertical center when the top header is hidden (`show_header = false, show_controls = true`).
+pub const LYRIC_CENTER_Y_NO_HEADER: f32 = 100.0;
+
+/// Gently shifted vertical center when bottom controls are hidden (`show_header = true, show_controls = false`).
+pub const LYRIC_CENTER_Y_NO_CONTROLS: f32 = 122.0;
+
+/// Left typographic anchor margin (px) for [`MusicLayoutMode::LeftAligned`].
+pub const LEFT_ALIGN_X: f32 = 24.0;
+
+/// Lower-third optical anchor (px) in the `540 × 220` waveguide viewport for
+/// [`MusicLayoutMode::MinimalSingleLine`] so the wearer's upper real-world FOV stays clear.
+pub const MINIMAL_LYRIC_Y: f32 = 178.0;
+
+/// Subtle horizontal screen-space offset (px) for zero-atlas-cost faux-bold rendering.
+pub const FAUX_BOLD_OFFSET_PX: f32 = 0.85;
+
+/// Secondary stroke opacity multiplier for crisp faux-bold waveguide rendering (`~0.82 * alpha`).
+pub const FAUX_BOLD_ALPHA_SCALE: f32 = 0.82;
 
 /// Soft horizontal brightness transition width (px) for active char-by-char karaoke sweep.
 pub const SWEEP_FEATHER_PX: f32 = 24.0;
@@ -62,8 +87,20 @@ pub const ADJACENT_LINE_SIZE_PX: f32 = 14.0;
 /// Outer (`±2`) lyric line target font height (px).
 pub const OUTER_LINE_SIZE_PX: f32 = 13.0;
 
-/// Clipped waveguide lyric stage bounds (`y = 42..182`).
+/// Clipped waveguide lyric stage bounds (`y = 42..182`) with both header and controls visible.
 const LYRIC_CLIP_RECT: RectF = RectF::new(16.0, 42.0, VIEWPORT_W - 32.0, 140.0);
+
+/// Clipped lower-third stage bounds (`y = 148..210`) for [`MusicLayoutMode::MinimalSingleLine`].
+const MINIMAL_CLIP_RECT: RectF = RectF::new(16.0, 148.0, VIEWPORT_W - 32.0, 62.0);
+
+/// Gentle upward spring entrance travel (px) when switching active lines in `MinimalSingleLine`.
+const MINIMAL_ENTER_OFFSET_Y: f32 = 12.0;
+
+/// Non-zero starting opacity for `MinimalSingleLine` entrance so line switches never flash blank.
+const MINIMAL_ENTER_ALPHA: f32 = 0.15;
+
+/// Gentler vertical edge fade (px) when the top header or bottom controls are hidden.
+const EDGE_FADE_OPEN_VERTICAL: f32 = 22.0;
 
 /// Top header optical vertical center.
 const HEADER_Y: f32 = 28.0;
@@ -213,17 +250,98 @@ pub fn format_live_music_hint(title: &str, artist: &str) -> String<64> {
     out
 }
 
-/// Target vertical screen coordinate for a lyric line at relative offset `rel` from active line.
+/// Target vertical screen coordinate for a lyric line at relative offset `rel` from `center_y`.
 #[inline]
-fn lyric_target_y(rel: isize) -> f32 {
+fn lyric_target_y(center_y: f32, rel: isize) -> f32 {
     match rel {
-        0 => LYRIC_CENTER_Y,
-        -1 => LYRIC_CENTER_Y - 29.0,
-        1 => LYRIC_CENTER_Y + 29.0,
-        -2 => LYRIC_CENTER_Y - 54.0,
-        2 => LYRIC_CENTER_Y + 54.0,
-        r if r < -2 => LYRIC_CENTER_Y - 78.0,
-        _ => LYRIC_CENTER_Y + 78.0,
+        0 => center_y,
+        -1 => center_y - 29.0,
+        1 => center_y + 29.0,
+        -2 => center_y - 54.0,
+        2 => center_y + 54.0,
+        r if r < -2 => center_y - 78.0,
+        _ => center_y + 78.0,
+    }
+}
+
+/// Draw a canonical-bucket (`LYRIC_BASE_SIZE_PX`) non-active lyric line at local `(0.0, 0.0)`,
+/// adding a crisp `(+0.85 px, 0.0)` faux-bold pass at `0.82×` alpha when `bold` is enabled
+/// (zero extra `GlyphAtlas` entries).
+fn draw_lyric_plain<B: RenderBackend>(
+    painter: &mut StereoPainter<'_, B>,
+    text: &str,
+    scale_factor: f32,
+    line_luma: u8,
+    alpha_u8: u8,
+    align: TextAlign,
+    bold: bool,
+) {
+    painter.draw_text(
+        text,
+        0.0,
+        0.0,
+        LYRIC_BASE_SIZE_PX,
+        line_luma,
+        alpha_u8,
+        align,
+    );
+    if bold {
+        let bold_alpha = luma::scale_alpha(alpha_u8, FAUX_BOLD_ALPHA_SCALE);
+        if bold_alpha > 0 {
+            painter.draw_text(
+                text,
+                FAUX_BOLD_OFFSET_PX / scale_factor,
+                0.0,
+                LYRIC_BASE_SIZE_PX,
+                line_luma,
+                bold_alpha,
+                align,
+            );
+        }
+    }
+}
+
+/// Draw a canonical-bucket (`LYRIC_BASE_SIZE_PX`) karaoke-swept active lyric line at local
+/// `(0.0, 0.0)`, adding a matching `(+0.85 px, 0.0)` faux-bold sweep pass when `bold` is enabled
+/// (zero extra `GlyphAtlas` entries).
+fn draw_lyric_sweep<B: RenderBackend>(
+    painter: &mut StereoPainter<'_, B>,
+    text: &str,
+    scale_factor: f32,
+    sweep_01: f32,
+    alpha_u8: u8,
+    align: TextAlign,
+    bold: bool,
+) {
+    let local_feather = SWEEP_FEATHER_PX / scale_factor;
+    painter.draw_text_sweep(
+        text,
+        0.0,
+        0.0,
+        LYRIC_BASE_SIZE_PX,
+        sweep_01,
+        local_feather,
+        luma::BRIGHT,
+        luma::DIM,
+        alpha_u8,
+        align,
+    );
+    if bold {
+        let bold_alpha = luma::scale_alpha(alpha_u8, FAUX_BOLD_ALPHA_SCALE);
+        if bold_alpha > 0 {
+            painter.draw_text_sweep(
+                text,
+                FAUX_BOLD_OFFSET_PX / scale_factor,
+                0.0,
+                LYRIC_BASE_SIZE_PX,
+                sweep_01,
+                local_feather,
+                luma::BRIGHT,
+                luma::DIM,
+                bold_alpha,
+                align,
+            );
+        }
     }
 }
 
@@ -301,6 +419,8 @@ pub struct MusicApp {
     lyrics_revision: u32,
     /// Subtle continuous rhythmic sway phase for the header `Icon::MusicNote` while playing.
     note_phase_rad: f32,
+    /// Presentation layout mode, faux-bold toggle, and chrome visibility preferences.
+    style: MusicStyleConfig,
 }
 
 impl Default for MusicApp {
@@ -337,6 +457,7 @@ impl MusicApp {
             play_icon_bounce_active: false,
             lyrics_revision: 0,
             note_phase_rad: 0.0,
+            style: MusicStyleConfig::default(),
         };
         app.load_demo_track(0);
         app
@@ -372,6 +493,64 @@ impl MusicApp {
             play_icon_bounce_active: false,
             lyrics_revision: 0,
             note_phase_rad: 0.0,
+            style: MusicStyleConfig::default(),
+        }
+    }
+
+    /// Current lyrics presentation style configuration.
+    #[inline]
+    pub const fn style(&self) -> MusicStyleConfig {
+        self.style
+    }
+
+    /// Update the lyrics presentation style configuration.
+    ///
+    /// Entering or leaving [`MusicLayoutMode::MinimalSingleLine`] snaps lyric springs so the
+    /// active line immediately lands in its new optical region without off-clip blank frames;
+    /// toggling header/controls in multi-line modes lets lines spring-recenter smoothly.
+    pub fn set_style(&mut self, style: MusicStyleConfig) {
+        if self.style == style {
+            return;
+        }
+        let was_minimal = matches!(self.style.layout_mode, MusicLayoutMode::MinimalSingleLine);
+        let is_minimal = matches!(style.layout_mode, MusicLayoutMode::MinimalSingleLine);
+        self.style = style;
+        if was_minimal != is_minimal {
+            self.scroll_needs_snap = true;
+        }
+    }
+
+    /// Whether the top track header should be rendered under the active style.
+    #[inline]
+    const fn shows_header(&self) -> bool {
+        !matches!(self.style.layout_mode, MusicLayoutMode::MinimalSingleLine)
+            && self.style.show_header
+    }
+
+    /// Whether the bottom progress bar & playback controls should be rendered under the active style.
+    #[inline]
+    const fn shows_controls(&self) -> bool {
+        !matches!(self.style.layout_mode, MusicLayoutMode::MinimalSingleLine)
+            && self.style.show_controls
+    }
+
+    /// Clipped lyric stage bounds and optical vertical center for multi-line modes.
+    #[inline]
+    const fn lyric_stage_frame(&self) -> (RectF, f32) {
+        match (self.style.show_header, self.style.show_controls) {
+            (true, true) => (LYRIC_CLIP_RECT, LYRIC_CENTER_Y),
+            (false, true) => (
+                RectF::new(16.0, 18.0, VIEWPORT_W - 32.0, 164.0),
+                LYRIC_CENTER_Y_NO_HEADER,
+            ),
+            (true, false) => (
+                RectF::new(16.0, 42.0, VIEWPORT_W - 32.0, 164.0),
+                LYRIC_CENTER_Y_NO_CONTROLS,
+            ),
+            (false, false) => (
+                RectF::new(16.0, 18.0, VIEWPORT_W - 32.0, 188.0),
+                LYRIC_CENTER_Y,
+            ),
         }
     }
 
@@ -645,7 +824,8 @@ impl MusicApp {
         }
     }
 
-    /// Render the clipped, spring-scrolled lyric column with char-by-char active gradient sweep.
+    /// Render the clipped, spring-scrolled lyric column (or minimal lower-third single line)
+    /// with char-by-char active gradient sweep and optional zero-atlas-cost faux-bold stroke.
     fn render_lyrics<B: RenderBackend>(
         &mut self,
         painter: &mut StereoPainter<'_, B>,
@@ -653,6 +833,20 @@ impl MusicApp {
         track_slide_x: f32,
         track_fade: f32,
     ) {
+        if matches!(self.style.layout_mode, MusicLayoutMode::MinimalSingleLine) {
+            self.render_minimal_single_line(painter, anim, track_slide_x, track_fade);
+            return;
+        }
+
+        let (clip_rect, stage_center_y) = self.lyric_stage_frame();
+        let (anchor_x, text_align) = match self.style.layout_mode {
+            MusicLayoutMode::LeftAligned => (LEFT_ALIGN_X, TextAlign::Left),
+            MusicLayoutMode::Centered | MusicLayoutMode::MinimalSingleLine => {
+                (VIEWPORT_CX, TextAlign::Center)
+            }
+        };
+        let bold = self.style.bold_font;
+
         let track_props = VisualProps::IDENTITY
             .with_offset(track_slide_x, 0.0)
             .with_opacity(track_fade);
@@ -662,10 +856,15 @@ impl MusicApp {
             painter.with_layer(track_props, |painter| {
                 painter.with_abs_depth(depth::SURFACE, |painter| {
                     if is_standby {
+                        let icon_cx = if text_align == TextAlign::Left {
+                            LEFT_ALIGN_X + 9.0
+                        } else {
+                            VIEWPORT_CX
+                        };
                         painter.draw_icon(
                             Icon::MusicNote,
-                            VIEWPORT_CX,
-                            LYRIC_CENTER_Y - 24.0,
+                            icon_cx,
+                            stage_center_y - 24.0,
                             18.0,
                             0.0,
                             luma::DIM,
@@ -673,27 +872,32 @@ impl MusicApp {
                         );
                         painter.draw_text(
                             "等待手机音乐同步",
-                            VIEWPORT_CX,
-                            LYRIC_CENTER_Y + 2.0,
+                            anchor_x,
+                            stage_center_y + 2.0,
                             16,
                             luma::TEXT,
                             215,
-                            TextAlign::Center,
+                            text_align,
                         );
                         painter.draw_text(
                             "手机播放音乐后自动同步歌词",
-                            VIEWPORT_CX,
-                            LYRIC_CENTER_Y + 24.0,
+                            anchor_x,
+                            stage_center_y + 24.0,
                             12,
                             luma::DIM,
                             165,
-                            TextAlign::Center,
+                            text_align,
                         );
                     } else {
+                        let icon_cx = if text_align == TextAlign::Left {
+                            LEFT_ALIGN_X + 8.0
+                        } else {
+                            VIEWPORT_CX
+                        };
                         painter.draw_icon(
                             Icon::MusicNote,
-                            VIEWPORT_CX,
-                            LYRIC_CENTER_Y - 18.0,
+                            icon_cx,
+                            stage_center_y - 18.0,
                             16.0,
                             0.0,
                             luma::SUBTLE,
@@ -706,12 +910,12 @@ impl MusicApp {
                         };
                         painter.draw_text(
                             msg,
-                            VIEWPORT_CX,
-                            LYRIC_CENTER_Y + 6.0,
+                            anchor_x,
+                            stage_center_y + 6.0,
                             14,
                             luma::DIM,
                             160,
-                            TextAlign::Center,
+                            text_align,
                         );
                     }
                 });
@@ -723,7 +927,7 @@ impl MusicApp {
         let pos_ms = self.position_ms();
         let snap_now = self.scroll_needs_snap;
 
-        painter.with_clip(LYRIC_CLIP_RECT, |painter| {
+        painter.with_clip(clip_rect, |painter| {
             painter.with_layer(track_props, |painter| {
                 for (i, line) in self.lines.iter().enumerate() {
                     let rel = (i as isize) - (active_slot as isize);
@@ -731,7 +935,7 @@ impl MusicApp {
                         continue;
                     }
 
-                    let target_y = lyric_target_y(rel);
+                    let target_y = lyric_target_y(stage_center_y, rel);
                     let target_scale = lyric_target_scale(rel);
                     let target_alpha = lyric_target_alpha(rel);
                     let target_depth = lyric_target_depth(rel);
@@ -779,12 +983,8 @@ impl MusicApp {
                     }
 
                     // Soft optical vertical envelope so gliding lines melt seamlessly into pure black.
-                    let top_env = smoothstep(LYRIC_CLIP_RECT.y, LYRIC_CLIP_RECT.y + 24.0, cur_y);
-                    let bot_env = smoothstep(
-                        LYRIC_CLIP_RECT.bottom(),
-                        LYRIC_CLIP_RECT.bottom() - 24.0,
-                        cur_y,
-                    );
+                    let top_env = smoothstep(clip_rect.y, clip_rect.y + 24.0, cur_y);
+                    let bot_env = smoothstep(clip_rect.bottom(), clip_rect.bottom() - 24.0, cur_y);
                     let eff_alpha = clamp01(cur_alpha) * top_env * bot_env;
                     let alpha_u8 = luma::scale_alpha(255, eff_alpha);
                     if alpha_u8 == 0 {
@@ -796,23 +996,20 @@ impl MusicApp {
                     let parent = painter.current();
                     let line_props = VisualProps::IDENTITY
                         .with_depth(cur_depth - parent.depth)
-                        .with_offset(VIEWPORT_CX * parent.scale, cur_y * parent.scale)
+                        .with_offset(anchor_x * parent.scale, cur_y * parent.scale)
                         .with_scale(scale_factor);
 
                     painter.with_layer(line_props, |painter| {
                         if i == active_slot {
                             let sweep_01 = compute_line_sweep_progress(line, pos_ms);
-                            painter.draw_text_sweep(
+                            draw_lyric_sweep(
+                                painter,
                                 line.text.as_str(),
-                                0.0,
-                                0.0,
-                                LYRIC_BASE_SIZE_PX,
+                                scale_factor,
                                 sweep_01,
-                                SWEEP_FEATHER_PX / scale_factor,
-                                luma::BRIGHT,
-                                luma::DIM,
                                 alpha_u8,
-                                TextAlign::Center,
+                                text_align,
+                                bold,
                             );
                         } else {
                             let focus = inv_lerp(ADJACENT_LINE_SIZE_PX, ACTIVE_LINE_SIZE_PX, cur_scale);
@@ -822,14 +1019,14 @@ impl MusicApp {
                             } else {
                                 luma::lerp_luma(luma::DIM, luma::TEXT, focus)
                             };
-                            painter.draw_text(
+                            draw_lyric_plain(
+                                painter,
                                 line.text.as_str(),
-                                0.0,
-                                0.0,
-                                LYRIC_BASE_SIZE_PX,
+                                scale_factor,
                                 line_luma,
                                 alpha_u8,
-                                TextAlign::Center,
+                                text_align,
+                                bold,
                             );
                         }
                     });
@@ -838,6 +1035,106 @@ impl MusicApp {
         });
 
         self.scroll_needs_snap = false;
+    }
+
+    /// Render [`MusicLayoutMode::MinimalSingleLine`]: ultra-clean low-distraction lower-third HUD
+    /// displaying ONLY the active karaoke lyric line with smooth spring entrance and zero chrome.
+    fn render_minimal_single_line<B: RenderBackend>(
+        &mut self,
+        painter: &mut StereoPainter<'_, B>,
+        anim: &mut DefaultAnimBank,
+        track_slide_x: f32,
+        track_fade: f32,
+    ) {
+        let track_props = VisualProps::IDENTITY
+            .with_offset(track_slide_x, 0.0)
+            .with_opacity(track_fade);
+
+        if self.lines.is_empty() {
+            let is_standby = self.title.is_empty() && self.artist.is_empty();
+            let (msg, alpha) = if is_standby {
+                ("等待手机音乐同步", 165u8)
+            } else if self.playing {
+                ("等待歌词同步…", 160u8)
+            } else {
+                ("暂无歌词", 160u8)
+            };
+            painter.with_layer(track_props, |painter| {
+                painter.with_abs_depth(depth::SURFACE, |painter| {
+                    painter.draw_text(
+                        msg,
+                        VIEWPORT_CX,
+                        MINIMAL_LYRIC_Y,
+                        14,
+                        luma::DIM,
+                        alpha,
+                        TextAlign::Center,
+                    );
+                });
+            });
+            self.scroll_needs_snap = false;
+            return;
+        }
+
+        let active_slot = self.active_slot.unwrap_or(0).min(self.lines.len() - 1);
+        let line = &self.lines[active_slot];
+        let snap_now = self.scroll_needs_snap;
+        self.scroll_needs_snap = false;
+
+        if line.text.is_empty() {
+            return;
+        }
+
+        let key = line.line_index;
+        let id_y = anim_id!("min_lyric_y", key);
+        let id_alpha = anim_id!("min_lyric_alpha", key);
+
+        let (cur_y, cur_alpha) = if snap_now {
+            anim.snap(id_y, MINIMAL_LYRIC_Y);
+            anim.snap(id_alpha, 1.0);
+            (MINIMAL_LYRIC_Y, 1.0)
+        } else {
+            (
+                anim.spring_from(
+                    id_y,
+                    MINIMAL_LYRIC_Y + MINIMAL_ENTER_OFFSET_Y,
+                    MINIMAL_LYRIC_Y,
+                    SpringPreset::Gentle,
+                ),
+                anim.spring_from(id_alpha, MINIMAL_ENTER_ALPHA, 1.0, SpringPreset::Gentle),
+            )
+        };
+
+        let alpha_u8 = luma::scale_alpha(255, clamp01(cur_alpha));
+        if alpha_u8 == 0 {
+            return;
+        }
+
+        let pos_ms = self.position_ms();
+        let sweep_01 = compute_line_sweep_progress(line, pos_ms);
+        let scale_factor = ACTIVE_LINE_SIZE_PX / f32::from(LYRIC_BASE_SIZE_PX);
+        let bold = self.style.bold_font;
+
+        painter.with_clip(MINIMAL_CLIP_RECT, |painter| {
+            painter.with_layer(track_props, |painter| {
+                let parent = painter.current();
+                let line_props = VisualProps::IDENTITY
+                    .with_depth(depth::ELEVATED - parent.depth)
+                    .with_offset(VIEWPORT_CX * parent.scale, cur_y * parent.scale)
+                    .with_scale(scale_factor);
+                painter.with_layer(line_props, |painter| {
+                    draw_lyric_sweep(
+                        painter,
+                        line.text.as_str(),
+                        scale_factor,
+                        sweep_01,
+                        alpha_u8,
+                        TextAlign::Center,
+                        bold,
+                    );
+                });
+            });
+        });
     }
 
     /// Render the minimal de-cardified top header (`Icon::MusicNote` + `歌曲名 · 歌手`).
@@ -869,9 +1166,14 @@ impl MusicApp {
         let size_px: u8 = 13;
         let icon_sz: f32 = 12.0;
         let gap: f32 = 6.0;
-        let (text_w, _) = painter.measure_text(header.as_str(), size_px);
-        let total_w = icon_sz + gap + text_w;
-        let start_x = VIEWPORT_CX - total_w * 0.5;
+        let start_x = match self.style.layout_mode {
+            MusicLayoutMode::LeftAligned => LEFT_ALIGN_X,
+            MusicLayoutMode::Centered | MusicLayoutMode::MinimalSingleLine => {
+                let (text_w, _) = painter.measure_text(header.as_str(), size_px);
+                let total_w = icon_sz + gap + text_w;
+                VIEWPORT_CX - total_w * 0.5
+            }
+        };
 
         let icon_alpha: u8 = if self.playing { 210 } else { 140 };
         let text_alpha: u8 = if self.playing { 225 } else { 165 };
@@ -927,12 +1229,34 @@ impl MusicApp {
             luma::TEXT
         };
 
+        let (bar_x, bar_w, prev_cx, play_cx, next_cx, elapsed_x, total_x) =
+            match self.style.layout_mode {
+                MusicLayoutMode::LeftAligned => (
+                    LEFT_ALIGN_X,
+                    VIEWPORT_W - LEFT_ALIGN_X * 2.0,
+                    LEFT_ALIGN_X + 6.0,
+                    LEFT_ALIGN_X + 28.0,
+                    LEFT_ALIGN_X + 50.0,
+                    LEFT_ALIGN_X + 68.0,
+                    VIEWPORT_W - LEFT_ALIGN_X,
+                ),
+                MusicLayoutMode::Centered | MusicLayoutMode::MinimalSingleLine => (
+                    PROGRESS_X,
+                    PROGRESS_W,
+                    VIEWPORT_CX - 26.0,
+                    VIEWPORT_CX,
+                    VIEWPORT_CX + 26.0,
+                    PROGRESS_X,
+                    PROGRESS_X + PROGRESS_W,
+                ),
+            };
+
         painter.with_abs_depth(depth::CHROME, |painter| {
             draw_progress_line(
                 painter,
-                PROGRESS_X,
+                bar_x,
                 PROGRESS_Y,
-                PROGRESS_W,
+                bar_w,
                 progress_01,
                 2.0,
                 luma::SUBTLE,
@@ -942,7 +1266,7 @@ impl MusicApp {
 
             painter.draw_text(
                 elapsed_str.as_str(),
-                PROGRESS_X,
+                elapsed_x,
                 FOOTER_Y,
                 11,
                 luma::DIM,
@@ -951,7 +1275,7 @@ impl MusicApp {
             );
             painter.draw_text(
                 total_str.as_str(),
-                PROGRESS_X + PROGRESS_W,
+                total_x,
                 FOOTER_Y,
                 11,
                 luma::DIM,
@@ -978,7 +1302,7 @@ impl MusicApp {
 
             painter.draw_icon(
                 Icon::SkipPrev,
-                VIEWPORT_CX - 26.0,
+                prev_cx,
                 FOOTER_Y,
                 10.0,
                 0.0,
@@ -993,7 +1317,7 @@ impl MusicApp {
             };
             painter.draw_icon(
                 state_icon,
-                VIEWPORT_CX,
+                play_cx,
                 FOOTER_Y,
                 12.0 * play_icon_scale,
                 0.0,
@@ -1003,7 +1327,7 @@ impl MusicApp {
 
             painter.draw_icon(
                 Icon::SkipNext,
-                VIEWPORT_CX + 26.0,
+                next_cx,
                 FOOTER_Y,
                 10.0,
                 0.0,
@@ -1013,7 +1337,7 @@ impl MusicApp {
         });
     }
 
-    /// Render the brief central Play/Pause/Skip vector icon pulse floating over the lyric center.
+    /// Render the brief central Play/Pause/Skip vector icon pulse floating over the stage center.
     fn render_action_pulse<B: RenderBackend>(
         &self,
         painter: &mut StereoPainter<'_, B>,
@@ -1027,21 +1351,18 @@ impl MusicApp {
         // Expand slightly as the pulse dissolves from 1.0 -> 0.0.
         let ring_r = lerp(28.0, 16.0, p);
         let icon_sz = lerp(25.0, 19.0, p);
+        let pulse_cy = match self.style.layout_mode {
+            MusicLayoutMode::MinimalSingleLine => LYRIC_CENTER_Y,
+            MusicLayoutMode::Centered | MusicLayoutMode::LeftAligned => self.lyric_stage_frame().1,
+        };
 
         painter.with_abs_depth(depth::HOVER, |painter| {
-            painter.apply_radial_dim(VIEWPORT_CX, LYRIC_CENTER_Y, 34.0, 0.24, dim_alpha);
-            painter.stroke_circle(
-                VIEWPORT_CX,
-                LYRIC_CENTER_Y,
-                ring_r,
-                1.4,
-                luma::TEXT,
-                ring_alpha,
-            );
+            painter.apply_radial_dim(VIEWPORT_CX, pulse_cy, 34.0, 0.24, dim_alpha);
+            painter.stroke_circle(VIEWPORT_CX, pulse_cy, ring_r, 1.4, luma::TEXT, ring_alpha);
             painter.draw_icon(
                 self.pulse_icon,
                 VIEWPORT_CX,
-                LYRIC_CENTER_Y,
+                pulse_cy,
                 icon_sz,
                 0.0,
                 luma::BRIGHT,
@@ -1087,7 +1408,9 @@ impl OrangeApp for MusicApp {
                     Icon::Pause
                 };
                 self.trigger_pulse(icon, anim);
-                self.trigger_play_icon_bounce(anim);
+                if self.shows_controls() {
+                    self.trigger_play_icon_bounce(anim);
+                }
                 let _ = cmds.push(ShellCmd::SendMusicControl(MusicControl::TogglePlay));
                 self.emit_live_hint_if_dirty(cmds);
             }
@@ -1146,6 +1469,7 @@ impl OrangeApp for MusicApp {
                 self.lyrics_revision = self.lyrics_revision.wrapping_add(1);
             }
             MusicMessage::Control(_) => {}
+            MusicMessage::StyleConfig(cfg) => self.set_style(*cfg),
         }
     }
 
@@ -1226,6 +1550,8 @@ impl OrangeApp for MusicApp {
         hasher.write_u32(self.lyrics_revision);
         hasher.write_u32(self.pulse_revision);
         hasher.write_u32(self.track_transition_revision);
+        hasher.write_u8(self.style.layout_mode.to_u8());
+        hasher.write_u8(self.style.to_flags());
     }
 
     fn render<B: RenderBackend>(
@@ -1241,19 +1567,33 @@ impl OrangeApp for MusicApp {
         }
         let (track_slide_x, track_fade) = self.sample_track_transition(anim);
 
-        // 1. Clipped spring-scrolled lyric column with active char-by-char sweep.
+        // 1. Clipped spring-scrolled lyric column (or minimal lower-third single line).
         self.render_lyrics(painter, anim, track_slide_x, track_fade);
 
         // 2. Soft waveguide border fade so distant lyric lines dissolve seamlessly into black air.
-        painter.apply_edge_fade(
-            EDGE_FADE_LEFT,
-            EDGE_FADE_RIGHT,
-            EDGE_FADE_TOP,
-            EDGE_FADE_BOTTOM,
-        );
+        match self.style.layout_mode {
+            MusicLayoutMode::MinimalSingleLine => {
+                painter.apply_edge_fade(EDGE_FADE_LEFT, EDGE_FADE_RIGHT, 0.0, 0.0);
+            }
+            MusicLayoutMode::Centered | MusicLayoutMode::LeftAligned => {
+                let top_fade = if self.style.show_header {
+                    EDGE_FADE_TOP
+                } else {
+                    EDGE_FADE_OPEN_VERTICAL
+                };
+                let bot_fade = if self.style.show_controls {
+                    EDGE_FADE_BOTTOM
+                } else {
+                    EDGE_FADE_OPEN_VERTICAL
+                };
+                painter.apply_edge_fade(EDGE_FADE_LEFT, EDGE_FADE_RIGHT, top_fade, bot_fade);
+            }
+        }
 
-        // 3. Minimal de-cardified top track header (zero borders).
-        self.render_header(painter, anim, track_slide_x, track_fade);
+        // 3. Minimal de-cardified top track header (zero borders), when enabled by style.
+        if self.shows_header() {
+            self.render_header(painter, anim, track_slide_x, track_fade);
+        }
 
         // 4. Sample brief central action pulse spring (if active).
         let pulse_val = if self.pulse_active {
@@ -1268,18 +1608,18 @@ impl OrangeApp for MusicApp {
             0.0
         };
 
-        // 5. Sample tactile bottom Play/Pause scale bounce spring (1.0 -> ~1.24 -> 1.0).
-        let play_icon_scale = if self.play_icon_bounce_active {
-            let s = anim.spring(ID_PLAY_ICON_SCALE, 1.0, SpringPreset::Bouncy);
-            clamp(s, 0.85, 1.35)
-        } else {
-            1.0
-        };
+        // 5. Ultra-thin progress hairline, timestamps, and minimal playback icons (when enabled).
+        if self.shows_controls() {
+            let play_icon_scale = if self.play_icon_bounce_active {
+                let s = anim.spring(ID_PLAY_ICON_SCALE, 1.0, SpringPreset::Bouncy);
+                clamp(s, 0.85, 1.35)
+            } else {
+                1.0
+            };
+            self.render_footer(painter, pulse_val, play_icon_scale);
+        }
 
-        // 6. Ultra-thin progress hairline, timestamps, and minimal playback status icons.
-        self.render_footer(painter, pulse_val, play_icon_scale);
-
-        // 7. Central brief Play/Pause/Skip vector icon pulse overlay (no box).
+        // 6. Central brief Play/Pause/Skip vector icon pulse overlay (no box).
         if pulse_val > 0.015 {
             self.render_action_pulse(painter, pulse_val);
         }
