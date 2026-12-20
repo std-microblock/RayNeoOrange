@@ -17,9 +17,9 @@ use orange_ui::{
 
 use crate::{
     ACTIVE_LINE_SIZE_PX, ADJACENT_LINE_SIZE_PX, DEMO_TRACK_COUNT, ID_PLAY_ICON_SCALE,
-    ID_TRACK_FADE, ID_TRACK_SLIDE_X, LYRIC_CENTER_Y, MAX_LYRIC_LINES, MusicApp, SWEEP_FEATHER_PX,
-    TRACK_FADE_START, TRACK_SLIDE_OFFSET_PX, compute_line_sweep_progress, format_live_music_hint,
-    format_mm_ss,
+    ID_TRACK_FADE, ID_TRACK_SLIDE_X, LYRIC_BASE_SIZE_PX, LYRIC_CENTER_Y, MAX_LYRIC_LINES, MusicApp,
+    SWEEP_FEATHER_PX, TRACK_FADE_START, TRACK_SLIDE_OFFSET_PX, compute_line_sweep_progress,
+    format_live_music_hint, format_mm_ss,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +79,8 @@ enum MockCmd {
         x: f32,
         y: f32,
         size_px: u8,
+        base_size_px: u8,
+        scale: f32,
         luma: u8,
         alpha: u8,
         align: TextAlign,
@@ -89,6 +91,8 @@ enum MockCmd {
         x: f32,
         y: f32,
         size_px: u8,
+        base_size_px: u8,
+        scale: f32,
         progress_01: f32,
         feather_px: f32,
         bright_luma: u8,
@@ -275,6 +279,34 @@ impl RenderBackend for MockBackend {
             x,
             y,
             size_px,
+            base_size_px: size_px,
+            scale: 1.0,
+            luma: luma_v,
+            alpha,
+            align,
+            depth: self.current_depth,
+        });
+    }
+
+    fn draw_text_scaled(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        base_size_px: u8,
+        scale: f32,
+        luma_v: u8,
+        alpha: u8,
+        align: TextAlign,
+    ) {
+        let size_px = ((base_size_px as f32) * scale).round().clamp(1.0, 255.0) as u8;
+        self.cmds.push(MockCmd::DrawText {
+            text: StdString::from(text),
+            x,
+            y,
+            size_px,
+            base_size_px,
+            scale,
             luma: luma_v,
             alpha,
             align,
@@ -300,6 +332,40 @@ impl RenderBackend for MockBackend {
             x,
             y,
             size_px,
+            base_size_px: size_px,
+            scale: 1.0,
+            progress_01,
+            feather_px,
+            bright_luma,
+            dim_luma,
+            alpha,
+            align,
+            depth: self.current_depth,
+        });
+    }
+
+    fn draw_text_sweep_scaled(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        base_size_px: u8,
+        scale: f32,
+        progress_01: f32,
+        feather_px: f32,
+        bright_luma: u8,
+        dim_luma: u8,
+        alpha: u8,
+        align: TextAlign,
+    ) {
+        let size_px = ((base_size_px as f32) * scale).round().clamp(1.0, 255.0) as u8;
+        self.cmds.push(MockCmd::DrawTextSweep {
+            text: StdString::from(text),
+            x,
+            y,
+            size_px,
+            base_size_px,
+            scale,
             progress_01,
             feather_px,
             bright_luma,
@@ -1631,4 +1697,215 @@ fn toggle_play_icon_bouncy_scale_impulse_and_paused_zero_redraw() {
         app.capabilities().continuous_render,
     );
     assert!(!dirty.needs_render());
+}
+
+#[test]
+fn hardware_scaled_lyrics_keep_fixed_20px_base_bucket_with_smooth_scale() {
+    let mut app = MusicApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    // Pause so we drive an exact line transition deterministically.
+    app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+    app.set_position_ms(29_000);
+    let (frame0, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+
+    // Settled line 0 (active) and line 1 (adjacent) MUST both use fixed base_size_px == 20
+    // with hardware scales 18/20 = 0.90 and 14/20 = 0.70 respectively.
+    let (base0, scale0, feather0) = frame0
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawTextSweep {
+                text,
+                base_size_px,
+                scale,
+                feather_px,
+                ..
+            } if text == "故事的小黄花" => Some((*base_size_px, *scale, *feather_px)),
+            _ => None,
+        })
+        .expect("active line 0 rendered");
+    assert_eq!(base0, LYRIC_BASE_SIZE_PX);
+    assert!(approx(scale0, ACTIVE_LINE_SIZE_PX / 20.0, 1e-4));
+    assert!(approx(feather0, SWEEP_FEATHER_PX, 1e-4));
+
+    let (base1, scale1) = frame0
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            MockCmd::DrawText {
+                text,
+                base_size_px,
+                scale,
+                ..
+            } if text == "从出生那年就飘着" => Some((*base_size_px, *scale)),
+            _ => None,
+        })
+        .expect("adjacent line 1 rendered");
+    assert_eq!(base1, LYRIC_BASE_SIZE_PX);
+    assert!(approx(scale1, ADJACENT_LINE_SIZE_PX / 20.0, 1e-4));
+
+    // Advance into line 1 and verify mid-transition frames keep base_size_px == 20 on EVERY
+    // lyric draw while `scale` smoothly interpolates between 0.70 and 0.90!
+    app.set_position_ms(31_650);
+    let mut saw_intermediate_scale = false;
+    for _ in 0..20 {
+        let (frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+        for cmd in &frame.cmds {
+            match cmd {
+                MockCmd::DrawTextSweep {
+                    base_size_px,
+                    scale,
+                    feather_px,
+                    ..
+                } => {
+                    assert_eq!(
+                        *base_size_px, LYRIC_BASE_SIZE_PX,
+                        "active lyric sweep must always stay on canonical 20px atlas bucket"
+                    );
+                    assert!(
+                        (0.55..=1.10).contains(scale),
+                        "hardware scale factor {scale} out of [0.55, 1.10]"
+                    );
+                    assert!(approx(*feather_px, SWEEP_FEATHER_PX, 1e-3));
+                    if *scale > 0.72 && *scale < 0.88 {
+                        saw_intermediate_scale = true;
+                    }
+                }
+                MockCmd::DrawText {
+                    text,
+                    base_size_px,
+                    scale,
+                    align: TextAlign::Center,
+                    ..
+                } if text == "故事的小黄花"
+                    || text == "从出生那年就飘着"
+                    || text == "童年的荡秋千" =>
+                {
+                    assert_eq!(
+                        *base_size_px, LYRIC_BASE_SIZE_PX,
+                        "inactive lyric '{text}' must always stay on canonical 20px atlas bucket"
+                    );
+                    assert!((0.55..=1.10).contains(scale));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_intermediate_scale,
+        "expected smooth intermediate hardware scale between 0.70 and 0.90 during line transition"
+    );
+}
+
+#[test]
+fn new_standby_starts_honestly_empty_and_transitions_cleanly_on_live_music() {
+    let mut app = MusicApp::new_standby();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    // Standby starts empty, paused, live_mode=true, zero fake demo lyrics, zero continuous render.
+    assert!(!app.playing());
+    assert!(app.live_mode());
+    assert!(app.title().is_empty());
+    assert!(app.artist().is_empty());
+    assert!(app.lines().is_empty());
+    assert!(app.active_line().is_none());
+    assert!(!app.capabilities().continuous_render);
+
+    // Entering and ticking standby must NOT advertise fake demo tracks on Hub/Glance.
+    app.on_enter(&sys);
+    app.tick(0.1, &sys, &mut anim, &mut cmds);
+    assert!(
+        cmds.is_empty(),
+        "standby MusicApp must not emit fake SetLiveMusicHint, got {cmds:?}"
+    );
+
+    // Standby renders honest waiting copy and never fake "晴天".
+    let (standby_frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    assert!(standby_frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText { text, .. } if text == "等待手机音乐同步"
+    )));
+    assert!(standby_frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText { text, .. } if text == "手机播放音乐后自动同步歌词"
+    )));
+    assert!(!standby_frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText { text, .. } if text.contains("晴天") || text.contains("周杰伦")
+    )));
+
+    // Crown rotation in standby sends Next to phone without injecting fake demo songs.
+    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ShellCmd::SendMusicControl(MusicControl::Next)
+    )));
+    assert!(app.title().is_empty());
+    assert!(app.lines().is_empty());
+    cmds.clear();
+
+    // Live phone MusicMeta + LyricLine arrive -> transitions cleanly into active synced playback!
+    let meta = MusicMeta {
+        playing: true,
+        volume_pct: 68,
+        duration_ms: 245_000,
+        position_ms: 12_500,
+        title: hs("夜曲"),
+        artist: hs("周杰伦"),
+    };
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::Meta(meta)),
+        &sys,
+        &mut cmds,
+    );
+    assert!(app.playing());
+    assert_eq!(app.title(), "夜曲");
+    assert_eq!(app.artist(), "周杰伦");
+    assert!(app.capabilities().continuous_render);
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ShellCmd::SetLiveMusicHint(h) if h.as_str() == "♪ 夜曲 - 周杰伦"
+    )));
+
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::LyricLine(make_line(
+            0,
+            12_000,
+            3_200,
+            "为你弹奏肖邦的夜曲",
+        ))),
+        &sys,
+        &mut cmds,
+    );
+    app.on_protocol(
+        &AppPayload::Music(MusicMessage::LyricLine(make_line(
+            1,
+            15_200,
+            3_000,
+            "纪念我死去的爱情",
+        ))),
+        &sys,
+        &mut cmds,
+    );
+    assert_eq!(app.lines().len(), 2);
+    assert_eq!(app.active_line_index(), Some(0));
+
+    let (live_frame, _) = render_once(&mut app, &sys, &mut anim, 1.0 / 60.0);
+    assert!(live_frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawTextSweep {
+            text,
+            base_size_px,
+            ..
+        } if text == "为你弹奏肖邦的夜曲" && *base_size_px == LYRIC_BASE_SIZE_PX
+    )));
+    assert!(live_frame.cmds.iter().any(|c| matches!(
+        c,
+        MockCmd::DrawText { text, .. } if text == "夜曲 · 周杰伦"
+    )));
 }

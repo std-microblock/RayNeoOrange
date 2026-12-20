@@ -82,6 +82,8 @@ pub const FONT_SIZE_LARGE_PX: u8 = 18;
 pub const HEADER_FONT_PX: u8 = 12;
 /// Delicate bottom multiplier / HUD font size (`11 px`).
 pub const HUD_FONT_PX: u8 = 11;
+/// Honest footer cue displayed whenever the built-in offline sample passage is active.
+pub const SAMPLE_CUE_TEXT: &str = "示例样章 · 可在手机导入 TXT";
 
 /// Top header vertical center (`14.0 px`).
 const HEADER_Y: f32 = 14.0;
@@ -1633,6 +1635,38 @@ impl ReaderApp {
         });
     }
 
+    /// Subtle footer cue displayed whenever the built-in offline sample passage is active,
+    /// harmoniously following the reading HUD's auto-fade opacity (`190 -> 60`) and clearing
+    /// the bottom speed arc in `AutoRollSpeed`.
+    fn render_sample_cue<B: RenderBackend>(
+        &self,
+        painter: &mut StereoPainter<'_, B>,
+        hud_alpha: u8,
+    ) {
+        if !self.is_sample || hud_alpha == 0 {
+            return;
+        }
+        let cue_alpha = luma::scale_alpha(hud_alpha, 0.85);
+        if cue_alpha == 0 {
+            return;
+        }
+        let (x, y, align) = match self.mode {
+            ReaderMode::PitchFollow => (VIEWPORT_CX, 203.0, TextAlign::Center),
+            ReaderMode::AutoRollSpeed => (BOTTOM_PROGRESS_X0, 204.5, TextAlign::Left),
+        };
+        painter.with_abs_depth(depth::CHROME, |p| {
+            p.draw_text(
+                SAMPLE_CUE_TEXT,
+                x,
+                y,
+                HUD_FONT_PX,
+                luma::DIM,
+                cue_alpha,
+                align,
+            );
+        });
+    }
+
     /// Ultra-thin bottom reading progress hairline (`1.5 px`, `x = 40..500`, `y = 214.0`):
     /// faint `alpha = 40` track with a glowing `luma::BRIGHT` progress fill smoothly modulated
     /// by the reading HUD's auto-fade opacity (`190 -> 60`).
@@ -1922,7 +1956,10 @@ impl OrangeApp for ReaderApp {
             ReaderMode::AutoRollSpeed => self.render_roll_speed_arc(painter, anim, hud_alpha),
         }
 
-        // 4. Ultra-thin bottom reading progress hairline (`y = 214`, `x = 40..500`, `1.5 px`).
+        // 4. Honest footer sample cue while built-in offline sample passage is active.
+        self.render_sample_cue(painter, hud_alpha);
+
+        // 5. Ultra-thin bottom reading progress hairline (`y = 214`, `x = 40..500`, `1.5 px`).
         self.render_bottom_progress_hairline(painter, hud_alpha);
     }
 }

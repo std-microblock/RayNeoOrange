@@ -28,20 +28,22 @@ mod tests;
 
 use core::f32::consts::PI;
 
-use heapless::String;
+use heapless::{String, Vec};
 use libm::{expf, fabsf};
 use orange_anim::{AnimId, DefaultAnimBank, Spring1D, SpringPreset, anim_id, clamp};
 use orange_app_sdk::{
     AppCapabilities, AppId, AppInput, OrangeApp, ShellCmd, ShellCmdQueue, SystemSnapshot,
 };
 use orange_protocol::AppPayload;
-use orange_protocol::nav::{NavDisplayMode, NavMessage, NavSummary, NavVectorFrame};
+use orange_protocol::nav::{Maneuver, NavDisplayMode, NavMessage, NavSummary, NavVectorFrame};
 use orange_ui::{HitTable, RenderBackend, StateHasher, StereoPainter};
 
 use crate::demo::{build_demo_summary, build_demo_vector_frame};
 use crate::format::format_live_nav_hint;
 use crate::proj::wrap_deg_180;
-use crate::render::{NavRenderParams, render_idle, render_immersive_3d, render_lite};
+use crate::render::{
+    NavRenderParams, render_idle, render_immersive_3d, render_lite, render_standby,
+};
 
 pub use crate::proj::{Camera3D, ProjectedBox, ProjectedPoint};
 
@@ -79,6 +81,9 @@ pub enum NavSource {
 #[derive(Debug, Clone)]
 pub struct NavApp {
     source: NavSource,
+    /// Whether `Idle` / cold-start allows falling back to the built-in Shanghai `"复兴中路"` demo.
+    /// `true` in [`NavApp::new`] (sim/tests), `false` in [`NavApp::new_standby`] (real glasses firmware).
+    allow_demo_fallback: bool,
     mode: NavDisplayMode,
     /// Last mode sent by the Companion App so local Crown overrides aren't clobbered by 1 Hz packets.
     last_phone_mode: Option<NavDisplayMode>,
@@ -128,6 +133,7 @@ impl NavApp {
         let frame = build_demo_vector_frame(0.0, 0);
         Self {
             source: NavSource::Demo,
+            allow_demo_fallback: true,
             mode,
             last_phone_mode: None,
             summary,
@@ -152,6 +158,72 @@ impl NavApp {
             banner_animating: false,
             lite_junction_preview: false,
         }
+    }
+
+    /// Create a new [`NavApp`] in honest standby mode without any fake `"复兴中路"` demo route
+    /// or buildings (`source == NavSource::Idle`, empty summary/frame, zero idle GPU/IMU wakeups).
+    ///
+    /// Renders a crisp standby prompt (`"未在导航"` / `"手机打开高德或百度导航后自动同步"`)
+    /// until live [`NavMessage::Summary`] / [`NavMessage::VectorFrame`] packets arrive from the
+    /// Companion App, and returns cleanly to standby on [`NavMessage::Stop`].
+    pub fn new_standby() -> Self {
+        Self {
+            source: NavSource::Idle,
+            allow_demo_fallback: false,
+            mode: NavDisplayMode::Immersive3D,
+            last_phone_mode: None,
+            summary: Self::empty_summary(NavDisplayMode::Immersive3D),
+            frame: Self::empty_frame(),
+            demo_elapsed_s: 0.0,
+            demo_seq: 0,
+            has_live_frame: false,
+            has_emitted_live_hint: false,
+            time_since_frame_s: 0.0,
+            smooth_speed_ms: 0.0,
+            target_speed_ms: 0.0,
+            interp_z_err_m: 0.0,
+            interp_heading_err_rad: 0.0,
+            prev_frame_heading_cdeg: 0,
+            route_pulse_phase: 0.0,
+            head_yaw_spring: Spring1D::new(0.0, SpringPreset::Gentle),
+            imu_yaw_origin_deg: None,
+            last_imu_yaw_deg: 0.0,
+            mode_morph: 0.0,
+            mode_transitioning: false,
+            banner_t: 0.0,
+            banner_animating: false,
+            lite_junction_preview: false,
+        }
+    }
+
+    fn empty_summary(mode: NavDisplayMode) -> NavSummary {
+        NavSummary {
+            maneuver: Maneuver::Straight,
+            dist_to_turn_m: 0,
+            remaining_m: 0,
+            remaining_min: 0,
+            near_junction: false,
+            mode,
+            road_name: String::new(),
+            eta_text: String::new(),
+        }
+    }
+
+    fn empty_frame() -> NavVectorFrame {
+        NavVectorFrame {
+            seq: 0,
+            heading_cdeg: 0,
+            speed_cms: 0,
+            route: Vec::new(),
+            buildings: Vec::new(),
+            pois: Vec::new(),
+        }
+    }
+
+    /// Returns `true` when navigation guidance (`Demo` or `Live`) is currently active.
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        !matches!(self.source, NavSource::Idle)
     }
 
     /// Current active data source (`Demo`, `Live`, or `Idle`).
@@ -284,7 +356,11 @@ impl NavApp {
         self.banner_t = banner_val;
 
         if self.source == NavSource::Idle {
-            render_idle(painter);
+            if self.allow_demo_fallback {
+                render_idle(painter);
+            } else {
+                render_standby(painter);
+            }
             return;
         }
 
@@ -382,8 +458,9 @@ impl OrangeApp for NavApp {
         // Recenter IMU yaw reference cleanly upon entering NavApp.
         self.imu_yaw_origin_deg = None;
         self.head_yaw_spring.snap(0.0);
-        // If previously stopped, keep Demo ready on manual re-entry until phone streams again.
-        if self.source == NavSource::Idle {
+        // If previously stopped in demo-capable builds, keep Demo ready on manual re-entry.
+        // In standby firmware builds (`new_standby`), stay honestly in standby until phone streams.
+        if self.source == NavSource::Idle && self.allow_demo_fallback {
             self.restart_demo();
         }
     }
@@ -399,6 +476,9 @@ impl OrangeApp for NavApp {
         anim: &mut DefaultAnimBank,
         _cmds: &mut ShellCmdQueue,
     ) {
+        if self.source == NavSource::Idle && !self.allow_demo_fallback {
+            return;
+        }
         match input {
             AppInput::CrownRotate(delta) if delta != 0 => {
                 self.toggle_mode(anim);
@@ -545,7 +625,11 @@ impl OrangeApp for NavApp {
                 self.has_live_frame = true;
                 self.time_since_frame_s = 0.0;
 
-                if !self.has_emitted_live_hint {
+                if !self.has_emitted_live_hint
+                    && (!self.summary.road_name.is_empty()
+                        || self.summary.dist_to_turn_m > 0
+                        || self.summary.remaining_m > 0)
+                {
                     self.emit_live_hint(cmds);
                 }
             }
@@ -564,6 +648,12 @@ impl OrangeApp for NavApp {
                 self.banner_t = 0.0;
                 self.imu_yaw_origin_deg = None;
                 self.head_yaw_spring.snap(0.0);
+                if !self.allow_demo_fallback {
+                    self.mode = NavDisplayMode::Immersive3D;
+                    self.mode_morph = 0.0;
+                    self.summary = Self::empty_summary(NavDisplayMode::Immersive3D);
+                    self.frame = Self::empty_frame();
+                }
                 let _ = cmds.push(ShellCmd::SetLiveNavHint(String::new()));
             }
         }

@@ -1910,3 +1910,137 @@ fn stationary_imu_mems_jitter_and_zero_speed_keep_gpu_and_imu_asleep() {
         .collect();
     assert_ne!(mtris1, mtris2, "moving route chevrons must glide smoothly forward");
 }
+
+#[test]
+fn new_standby_starts_without_fake_demo_activates_on_live_nav_and_returns_to_standby_on_stop() {
+    let mut app = NavApp::new_standby();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+    let mut hits = HitTable::<32>::new();
+
+    // Standby starts completely inactive with no fake Shanghai demo route or buildings.
+    assert_eq!(app.source(), NavSource::Idle);
+    assert!(!app.is_active());
+    assert!(app.summary().road_name.is_empty());
+    assert!(app.vector_frame().route.is_empty());
+    assert!(app.vector_frame().buildings.is_empty());
+    assert!(app.vector_frame().pois.is_empty());
+    assert!(!app.capabilities().continuous_render);
+    assert!(!app.capabilities().uses_imu_spatial);
+
+    // Entering NavApp or tapping/rotating crown in standby must NOT launch fake demo route.
+    app.on_enter(&sys);
+    app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
+    app.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    step_frames(&mut app, &sys, &mut anim, 5, 1.0 / 60.0);
+    assert_eq!(app.source(), NavSource::Idle);
+    assert!(!app.is_active());
+    assert!(cmds.is_empty(), "standby must not emit fake live_nav_hint");
+
+    // Standby render displays crisp prompt with zero 3D corridor/buildings or fake "复兴中路".
+    let mut standby_backend = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut standby_backend);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    standby_backend.assert_all_finite();
+    assert!(standby_backend.cmds.iter().any(|c| matches!(
+        c,
+        DrawCmd::DrawText { text, .. } if text == "未在导航"
+    )));
+    assert!(standby_backend.cmds.iter().any(|c| matches!(
+        c,
+        DrawCmd::DrawText { text, .. } if text == "手机打开高德或百度导航后自动同步"
+    )));
+    assert!(
+        !standby_backend
+            .cmds
+            .iter()
+            .any(|c| matches!(c, DrawCmd::FillPoly { .. })),
+        "standby must not draw demo 3D corridor or buildings"
+    );
+    assert!(!standby_backend.cmds.iter().any(|c| matches!(
+        c,
+        DrawCmd::DrawText { text, .. } if text.contains("复兴中路")
+    )));
+
+    // Real live NavMessage::Summary + VectorFrame seamlessly activate live 3D guidance!
+    app.on_protocol(
+        &AppPayload::Nav(NavMessage::Summary(sample_live_summary(
+            160,
+            false,
+            NavDisplayMode::Immersive3D,
+        ))),
+        &sys,
+        &mut cmds,
+    );
+    app.on_protocol(
+        &AppPayload::Nav(NavMessage::VectorFrame(sample_live_frame(1, 280, 0))),
+        &sys,
+        &mut cmds,
+    );
+    assert_eq!(app.source(), NavSource::Live);
+    assert!(app.is_active());
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ShellCmd::SetLiveNavHint(h) if h.contains("瑞金二路")
+    )));
+    cmds.clear();
+
+    let mut live_backend = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut live_backend);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    live_backend.assert_all_finite();
+    assert!(
+        live_backend
+            .cmds
+            .iter()
+            .any(|c| matches!(c, DrawCmd::FillPoly { .. })),
+        "live 3D guidance must render 3D buildings and route"
+    );
+    assert!(live_backend.cmds.iter().any(|c| matches!(
+        c,
+        DrawCmd::DrawText { text, .. } if text.contains("瑞金二路")
+    )));
+
+    // Crown switch to Lite guidance also works cleanly during live navigation.
+    app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+    assert_eq!(app.mode(), NavDisplayMode::Lite);
+    step_frames(&mut app, &sys, &mut anim, 60, 1.0 / 60.0);
+    let mut lite_backend = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut lite_backend);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    assert!(lite_backend.cmds.iter().any(|c| matches!(
+        c,
+        DrawCmd::DrawText { text, .. } if text.contains("沿瑞金二路")
+    )));
+
+    // NavMessage::Stop returns cleanly to standby and clears live_nav_hint.
+    app.on_protocol(&AppPayload::Nav(NavMessage::Stop), &sys, &mut cmds);
+    assert_eq!(app.source(), NavSource::Idle);
+    assert!(!app.is_active());
+    assert!(app.summary().road_name.is_empty());
+    assert!(app.vector_frame().buildings.is_empty());
+    assert!(!app.capabilities().continuous_render);
+    assert!(!app.capabilities().uses_imu_spatial);
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ShellCmd::SetLiveNavHint(h) if h.is_empty()
+    )));
+
+    let mut stopped_backend = MockBackend::new();
+    {
+        let mut p = StereoPainter::new(&mut stopped_backend);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+    }
+    assert!(stopped_backend.cmds.iter().any(|c| matches!(
+        c,
+        DrawCmd::DrawText { text, .. } if text == "未在导航"
+    )));
+}

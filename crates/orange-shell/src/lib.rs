@@ -28,7 +28,9 @@ pub mod transition;
 #[cfg(test)]
 mod tests;
 
-use heapless::Vec;
+use core::fmt::Write as _;
+
+use heapless::{String, Vec};
 use orange_anim::DefaultAnimBank;
 use orange_app_sdk::{
     AppId, AppInput, AppRegistry, SettingDelta, ShellCmd, ShellCmdQueue, SystemSnapshot,
@@ -39,8 +41,8 @@ use orange_protocol::reader::ReaderProgress;
 use orange_protocol::system::{GlassesStatus, HandoffCmd, SettingsSync, SystemMessage, WakeMode};
 use orange_protocol::AppPayload;
 use orange_ui::{
-    DirtyTracker, HitTable, ImuPointer, RenderBackend, StateHasher, StereoPainter, VIEWPORT_CX,
-    VIEWPORT_CY, VisualProps, luma,
+    DirtyTracker, HitTable, ImuPointer, RectF, RenderBackend, StateHasher, StereoPainter,
+    TextAlign, VIEWPORT_CX, VIEWPORT_CY, VisualProps, depth, luma,
 };
 
 pub use charge_ring::{
@@ -194,7 +196,7 @@ impl OrangeShell {
     ///
     /// Use [`Self::new_active`] or [`Self::new_glance`] if the host/firmware boots directly awake.
     pub fn new() -> Self {
-        let mut dirty = DirtyTracker::new();
+        let mut dirty = DirtyTracker::with_intervals(16, 16, DirtyTracker::DEFAULT_IDLE_SLEEP_MS);
         // Start clean when display is off so zero redraws happen until woken.
         dirty.mark_rendered();
         Self {
@@ -372,6 +374,7 @@ impl OrangeShell {
             light_home: self.sys.light_home,
             tap_sensitivity: self.sys.tap_sensitivity,
             wake_angle_deg: self.sys.wake_angle_deg,
+            debug_hud: self.sys.debug_hud,
         }
     }
 
@@ -712,9 +715,13 @@ impl OrangeShell {
             } => {
                 if yaw_deg.is_finite() {
                     self.last_imu_yaw_deg = yaw_deg;
+                    self.sys.imu_yaw_x10 =
+                        orange_anim::clamp(libm::roundf(yaw_deg * 10.0), -3600.0, 3600.0) as i16;
                 }
                 if pitch_deg.is_finite() {
                     self.last_imu_pitch_deg = pitch_deg;
+                    self.sys.imu_pitch_x10 =
+                        orange_anim::clamp(libm::roundf(pitch_deg * 10.0), -1800.0, 1800.0) as i16;
                 }
                 if self.power_state != PowerState::Active {
                     return;
@@ -789,6 +796,7 @@ impl OrangeShell {
                 self.sys.light_home = s.light_home;
                 self.sys.tap_sensitivity = s.tap_sensitivity.min(2);
                 self.sys.wake_angle_deg = s.wake_angle_deg.clamp(12, 32);
+                self.sys.debug_hud = s.debug_hud;
                 self.push_outbound(ShellOutbound::ApplyHardwareSetting(HardwareSetting::All(
                     self.settings_sync(),
                 )));
@@ -948,8 +956,8 @@ impl OrangeShell {
     /// Recommended scheduler sleep interval (milliseconds) before polling the next frame.
     ///
     /// - `0 ms`: immediate redraw needed due to state change.
-    /// - `16 ms` (~60 Hz): smooth animations or transitions running.
-    /// - `33 ms` (~30 Hz): continuous background app motion (nav / lyrics).
+    /// - `16 ms` (~60 Hz): smooth animations, transitions, and continuous app motion
+    ///   (3D nav, QQ Music lyric sweep, Reader auto-scroll).
     /// - Smart idle up to `5000 ms` ([`DirtyTracker::MAX_IDLE_SLEEP_MS`]): wakes promptly for
     ///   minute rollovers, Glance idle timeout, and active Toast TTL updates without polling
     ///   4×/sec while completely static.
@@ -1041,6 +1049,14 @@ impl OrangeShell {
         h.write_bool(self.sys.handoff_active);
         h.write_bool(self.sys.phone_charging);
         h.write_bool(self.sys.font_ready);
+        h.write_bool(self.sys.debug_hud);
+        if self.sys.debug_hud {
+            h.write_u16(self.sys.fps_x10);
+            h.write_u32(self.sys.perf_build_us / 500);
+            h.write_u32(self.sys.perf_atlas_misses);
+            h.write_i32((self.sys.imu_yaw_x10 / 5) as i32);
+            h.write_i32((self.sys.imu_pitch_x10 / 5) as i32);
+        }
 
         let unread_slots = (self.sys.unread_count as usize).min(self.sys.unread_apps.len());
         for i in 0..unread_slots {
@@ -1174,6 +1190,86 @@ impl OrangeShell {
 
         // 6. Topmost Subpixel Radial IMU Pointer (`depth::CURSOR`, no-op when disabled)
         self.pointer.draw(painter);
+
+        // 7. Optional Top-Left Real-Time Performance Debug HUD (ASCII-only, <0.2 ms, zero CJK reads)
+        if self.sys.debug_hud
+            && matches!(self.power_state, PowerState::Active | PowerState::Glance)
+        {
+            self.render_debug_hud(painter);
+        }
+    }
+
+    fn render_debug_hud<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>) {
+        const PILL_RECT: RectF = RectF::new(6.0, 4.0, 248.0, 26.0);
+
+        let b_d10 = (self.sys.perf_build_us / 100).min(999);
+        let g_d10 = (self.sys.perf_gpu_us / 100).min(999);
+        let p_d10 = (self.sys.perf_pack_us / 100).min(999);
+        let s_d10 = (self.sys.perf_scan_us / 100).min(999);
+
+        let mut line1: String<64> = String::new();
+        let _ = write!(
+            &mut line1,
+            "{}.{}FPS B{}.{} G{}.{} P{}.{} S{}.{} R{}",
+            self.sys.fps_x10 / 10,
+            self.sys.fps_x10 % 10,
+            b_d10 / 10,
+            b_d10 % 10,
+            g_d10 / 10,
+            g_d10 % 10,
+            p_d10 / 10,
+            p_d10 % 10,
+            s_d10 / 10,
+            s_d10 % 10,
+            u8::from(self.sys.perf_replayed),
+        );
+
+        let app_code = match self.active_app {
+            AppId::Hub => "Hub",
+            AppId::Nav => "Nav",
+            AppId::Reader => "Rdr",
+            AppId::Music => "Mus",
+            AppId::Settings => "Set",
+        };
+        let yaw_deg = self.sys.imu_yaw_x10 / 10;
+        let pitch_deg = self.sys.imu_pitch_x10 / 10;
+
+        let mut line2: String<64> = String::new();
+        let _ = write!(
+            &mut line2,
+            "{} ATL {}/{}/{} IMU {:+},{:+} {}%",
+            app_code,
+            self.sys.perf_atlas_hits,
+            self.sys.perf_atlas_misses,
+            self.sys.perf_atlas_evicts,
+            yaw_deg,
+            pitch_deg,
+            self.sys.battery_left_pct,
+        );
+
+        let layer = VisualProps::IDENTITY.with_depth(depth::ELEVATED);
+        painter.with_layer(layer, |p| {
+            p.fill_rect(PILL_RECT, 4.0, luma::BG, 180);
+            p.stroke_rect(PILL_RECT, 4.0, 1.0, luma::SUBTLE, 140);
+            p.draw_text(
+                line1.as_str(),
+                11.0,
+                11.5,
+                10,
+                luma::BRIGHT,
+                235,
+                TextAlign::Left,
+            );
+            p.draw_text(
+                line2.as_str(),
+                11.0,
+                23.0,
+                10,
+                luma::TEXT,
+                210,
+                TextAlign::Left,
+            );
+        });
     }
 
     fn render_active_layer<B: RenderBackend>(
@@ -1596,6 +1692,12 @@ impl OrangeShell {
                 self.push_outbound(ShellOutbound::ApplyHardwareSetting(
                     HardwareSetting::LightHome(self.sys.light_home),
                 ));
+            }
+            SettingDelta::ToggleDebugHud => {
+                self.sys.debug_hud = !self.sys.debug_hud;
+            }
+            SettingDelta::SetDebugHud(enabled) => {
+                self.sys.debug_hud = enabled;
             }
             SettingDelta::CycleTapSensitivity => {
                 self.sys.tap_sensitivity = (self.sys.tap_sensitivity + 1) % 3;

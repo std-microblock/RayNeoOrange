@@ -20,7 +20,7 @@ use crate::{
     FONT_SIZE_LARGE_PX, FONT_SIZE_SMALL_PX, HUD_ALPHA_AWAKE, HUD_ALPHA_FADED, HUD_FADE_DELAY_S,
     LINE_HEIGHT, MAX_BASE_SPEED_PX_S, MIN_BASE_SPEED_PX_S, PITCH_DOWN_MAX_SPEED_PX_S,
     PITCH_UP_MAX_SPEED_PX_S, ROLL_MAX_SPEED_MULT, ROLL_REWIND_MULT, ReaderApp, ReaderHeadControl,
-    ReaderMode, TEXT_BUF_CAP, pitch_target_velocity, roll_target_multiplier,
+    ReaderMode, SAMPLE_CUE_TEXT, TEXT_BUF_CAP, pitch_target_velocity, roll_target_multiplier,
 };
 
 fn hs<const N: usize>(s: &str) -> HString<N> {
@@ -1441,4 +1441,89 @@ fn font_size_cycle_preserves_scroll_ratio_rewraps_and_keeps_power_gating_clean()
     assert_eq!(app.font_size_px(), FONT_SIZE_LARGE_PX);
     assert!((app.scroll_y() - app.max_scroll_y()).abs() < 0.1);
     assert!(!app.capabilities().continuous_render);
+}
+
+#[test]
+fn sample_mode_renders_honest_sample_cue_and_hides_it_for_real_books() {
+    let mut app = ReaderApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut hits: HitTable<32> = HitTable::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    app.on_enter(&sys);
+    assert!(app.is_sample());
+
+    // 1. Sample passage in PitchFollow displays the subtle footer sample cue cleanly.
+    let mut b_pitch = MockBackend::new();
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut p = StereoPainter::new(&mut b_pitch);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    assert_eq!(b_pitch.rect_count(), 0);
+    assert!(
+        b_pitch
+            .text_cmds()
+            .any(|(t, _, _, _, l, a, align)| t == SAMPLE_CUE_TEXT
+                && l == luma::DIM
+                && a > 0
+                && align == TextAlign::Center),
+        "expected honest sample cue '{SAMPLE_CUE_TEXT}' in PitchFollow mode"
+    );
+
+    // 2. Sample passage in AutoRollSpeed keeps the cue left-aligned clear of the speed arc.
+    app.set_mode(ReaderMode::AutoRollSpeed);
+    let mut b_auto = MockBackend::new();
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut p = StereoPainter::new(&mut b_auto);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    assert!(
+        b_auto
+            .text_cmds()
+            .any(|(t, x, _, _, _, a, align)| t == SAMPLE_CUE_TEXT
+                && (x - BOTTOM_PROGRESS_X0).abs() < 0.5
+                && a > 0
+                && align == TextAlign::Left),
+        "expected sample cue left-aligned clear of speed arc in AutoRollSpeed mode"
+    );
+
+    // 3. Switching to a real imported Companion book clears `is_sample` and removes the cue!
+    app.on_protocol(
+        &AppPayload::Reader(ReaderMessage::Meta(BookMeta {
+            book_id: 42,
+            total_bytes: 512,
+            cur_offset: 0,
+            title: hs("《沙丘》"),
+            chapter: hs("第一章"),
+        })),
+        &sys,
+        &mut cmds,
+    );
+    app.on_protocol(
+        &AppPayload::Reader(ReaderMessage::Chunk(BookTextChunk {
+            book_id: 42,
+            offset: 0,
+            text: hs("厄拉科斯星球的沙海在暮色中微微发亮。"),
+        })),
+        &sys,
+        &mut cmds,
+    );
+    assert!(!app.is_sample());
+
+    let mut b_real = MockBackend::new();
+    {
+        anim.begin_frame(1.0 / 60.0);
+        let mut p = StereoPainter::new(&mut b_real);
+        app.render(&mut p, &sys, &mut anim, &mut hits);
+        anim.end_frame();
+    }
+    assert!(
+        !b_real.text_cmds().any(|(t, ..)| t == SAMPLE_CUE_TEXT),
+        "real Companion book must not display the offline sample cue"
+    );
 }

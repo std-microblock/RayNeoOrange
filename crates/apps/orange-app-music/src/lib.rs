@@ -48,6 +48,11 @@ pub const LYRIC_CENTER_Y: f32 = 110.0;
 /// Soft horizontal brightness transition width (px) for active char-by-char karaoke sweep.
 pub const SWEEP_FEATHER_PX: f32 = 24.0;
 
+/// Fixed canonical rasterization bucket (px) shared by all lyric lines so GC265 / bilinear
+/// hardware scaling animates smoothly at 60 FPS with zero `GlyphAtlas` thrashing or cold SPI NAND
+/// font rasterization.
+pub const LYRIC_BASE_SIZE_PX: u8 = 20;
+
 /// Active lyric line target font height (px).
 pub const ACTIVE_LINE_SIZE_PX: f32 = 18.0;
 
@@ -337,6 +342,39 @@ impl MusicApp {
         app
     }
 
+    /// Create a new [`MusicApp`] in honest disconnected standby mode without fake demo tracks
+    /// or sample lyrics (`title` / `artist` / `lines` empty, `playing = false`, `hint_dirty = false`).
+    ///
+    /// Intended for real glasses firmware so no fake song is advertised until the phone Companion
+    /// streams live [`MusicMessage::Meta`] and [`MusicMessage::LyricLine`] packets.
+    pub fn new_standby() -> Self {
+        Self {
+            playing: false,
+            live_mode: true,
+            demo_track_idx: 0,
+            volume_pct: 0,
+            duration_ms: 0,
+            position_ms_f: 0.0,
+            pos_slew_error_ms: 0.0,
+            title: String::new(),
+            artist: String::new(),
+            lines: Vec::new(),
+            active_slot: None,
+            scroll_needs_snap: true,
+            hint_dirty: false,
+            pulse_icon: Icon::Play,
+            pulse_active: false,
+            pulse_revision: 0,
+            pending_track_slide: None,
+            pending_skip_dir: 0,
+            track_transition_active: false,
+            track_transition_revision: 0,
+            play_icon_bounce_active: false,
+            lyrics_revision: 0,
+            note_phase_rad: 0.0,
+        }
+    }
+
     /// Whether playback is currently active.
     #[inline]
     pub const fn playing(&self) -> bool {
@@ -620,31 +658,62 @@ impl MusicApp {
             .with_opacity(track_fade);
 
         if self.lines.is_empty() {
+            let is_standby = self.title.is_empty() && self.artist.is_empty();
             painter.with_layer(track_props, |painter| {
                 painter.with_abs_depth(depth::SURFACE, |painter| {
-                    painter.draw_icon(
-                        Icon::MusicNote,
-                        VIEWPORT_CX,
-                        LYRIC_CENTER_Y - 18.0,
-                        16.0,
-                        0.0,
-                        luma::SUBTLE,
-                        150,
-                    );
-                    let msg = if self.playing {
-                        "等待歌词同步…"
+                    if is_standby {
+                        painter.draw_icon(
+                            Icon::MusicNote,
+                            VIEWPORT_CX,
+                            LYRIC_CENTER_Y - 24.0,
+                            18.0,
+                            0.0,
+                            luma::DIM,
+                            185,
+                        );
+                        painter.draw_text(
+                            "等待手机音乐同步",
+                            VIEWPORT_CX,
+                            LYRIC_CENTER_Y + 2.0,
+                            16,
+                            luma::TEXT,
+                            215,
+                            TextAlign::Center,
+                        );
+                        painter.draw_text(
+                            "手机播放音乐后自动同步歌词",
+                            VIEWPORT_CX,
+                            LYRIC_CENTER_Y + 24.0,
+                            12,
+                            luma::DIM,
+                            165,
+                            TextAlign::Center,
+                        );
                     } else {
-                        "暂无歌词"
-                    };
-                    painter.draw_text(
-                        msg,
-                        VIEWPORT_CX,
-                        LYRIC_CENTER_Y + 6.0,
-                        14,
-                        luma::DIM,
-                        160,
-                        TextAlign::Center,
-                    );
+                        painter.draw_icon(
+                            Icon::MusicNote,
+                            VIEWPORT_CX,
+                            LYRIC_CENTER_Y - 18.0,
+                            16.0,
+                            0.0,
+                            luma::SUBTLE,
+                            150,
+                        );
+                        let msg = if self.playing {
+                            "等待歌词同步…"
+                        } else {
+                            "暂无歌词"
+                        };
+                        painter.draw_text(
+                            msg,
+                            VIEWPORT_CX,
+                            LYRIC_CENTER_Y + 6.0,
+                            14,
+                            luma::DIM,
+                            160,
+                            TextAlign::Center,
+                        );
+                    }
                 });
             });
             return;
@@ -722,18 +791,24 @@ impl MusicApp {
                         continue;
                     }
 
-                    let size_px = clamp(libm::roundf(cur_scale), 11.0, 22.0) as u8;
+                    let scale_factor =
+                        clamp(cur_scale, 11.0, 22.0) / f32::from(LYRIC_BASE_SIZE_PX);
+                    let parent = painter.current();
+                    let line_props = VisualProps::IDENTITY
+                        .with_depth(cur_depth - parent.depth)
+                        .with_offset(VIEWPORT_CX * parent.scale, cur_y * parent.scale)
+                        .with_scale(scale_factor);
 
-                    painter.with_abs_depth(cur_depth, |painter| {
+                    painter.with_layer(line_props, |painter| {
                         if i == active_slot {
                             let sweep_01 = compute_line_sweep_progress(line, pos_ms);
                             painter.draw_text_sweep(
                                 line.text.as_str(),
-                                VIEWPORT_CX,
-                                cur_y,
-                                size_px,
+                                0.0,
+                                0.0,
+                                LYRIC_BASE_SIZE_PX,
                                 sweep_01,
-                                SWEEP_FEATHER_PX,
+                                SWEEP_FEATHER_PX / scale_factor,
                                 luma::BRIGHT,
                                 luma::DIM,
                                 alpha_u8,
@@ -749,9 +824,9 @@ impl MusicApp {
                             };
                             painter.draw_text(
                                 line.text.as_str(),
-                                VIEWPORT_CX,
-                                cur_y,
-                                size_px,
+                                0.0,
+                                0.0,
+                                LYRIC_BASE_SIZE_PX,
                                 line_luma,
                                 alpha_u8,
                                 TextAlign::Center,
@@ -991,7 +1066,9 @@ impl OrangeApp for MusicApp {
     }
 
     fn on_enter(&mut self, _sys: &SystemSnapshot) {
-        self.hint_dirty = true;
+        if !self.title.is_empty() {
+            self.hint_dirty = true;
+        }
     }
 
     fn on_input(

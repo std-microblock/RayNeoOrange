@@ -5,8 +5,9 @@
 //! Renders a de-cardified, icon-first curved vertical canvas where the focused setting row
 //! stays locked at optical center (`VIEWPORT_CY + 6.0`), floats forward in binocular parallax
 //! (`depth::ELEVATED`), and transitions via damped harmonic spring physics (`Spring1D`,
-//! `SpringPreset::Snappy`) driven by the optical crown or decisive head-pitch gestures
-//! beyond a `±12°` anti-drift deadzone.
+//! `SpringPreset::Snappy`) driven by the optical crown or natural Virtual Large-Screen
+//! relative head-pitch tracking (auto-anchored on entry, `4.2°/row`, hysteretic micro-deadzone,
+//! crown coexistence, edge-clamped re-anchoring, and magnetic row snap).
 
 use core::fmt::Write as _;
 
@@ -26,7 +27,7 @@ use orange_ui::{
 };
 
 /// Total number of system setting rows presented in [`SettingsApp`].
-pub const SETTINGS_COUNT: usize = 9;
+pub const SETTINGS_COUNT: usize = 10;
 
 /// Center-locked vertical anchor for the focused row (`VIEWPORT_CY + 6.0 = 116.0 px`).
 pub const CENTER_Y: f32 = VIEWPORT_CY + 6.0;
@@ -47,12 +48,28 @@ const EDGE_FADE_BOTTOM: f32 = 34.0;
 /// Maximum row distance (in row units) before an off-center row is fully culled.
 const MAX_VISIBLE_ROW_DIST: f32 = 2.75;
 
-/// Head-pitch deadzone (degrees) preventing subtle head bob or downward nods (`~11.5°`)
-/// from accidentally scrolling settings.
-pub const HEAD_PITCH_DEADZONE_DEG: f32 = 12.0;
+/// Ergonomic head-pitch sensitivity in degrees per setting row (`4.2°/row`, spanning all
+/// 10 rows across `~38°` of natural head nod/tilt).
+pub const PITCH_DEG_PER_ROW: f32 = 4.2;
 
-/// Minimum interval (seconds) between consecutive head-pitch browse steps.
-pub const HEAD_PITCH_COOLDOWN_S: f32 = 0.42;
+/// Stationary pitch micro-deadzone breakout threshold (degrees) suppressing MEMS noise wakeups.
+pub const IMU_DEADZONE_WAKE_DEG: f32 = 0.35;
+
+/// Fine pitch tracking threshold (degrees) while head motion is actively underway.
+pub const IMU_DEADZONE_TRACK_DEG: f32 = 0.08;
+
+/// Continuous quiet duration (seconds) before re-entering stationary deadzone and snapping.
+pub const IMU_DEADZONE_SETTLE_S: f32 = 0.30;
+
+/// Relative head-pitch delta (degrees) required to break out of a crown-selected resting lock.
+pub const CROWN_IMU_BREAKOUT_DEG: f32 = 1.2;
+
+/// Head-pitch angular speed (deg/s) that immediately breaks out of a crown-selected resting lock.
+pub const CROWN_IMU_BREAKOUT_DPS: f32 = 12.0;
+
+/// Head-pitch angular speed (deg/s) below which continuous scrolling magnetically snaps onto the
+/// nearest centered row.
+pub const MAGNET_SLOW_DPS: f32 = 15.0;
 
 /// Positive waveguide brightness step per activation (`45 + 6 * 35 = 255`).
 pub const BRIGHTNESS_STEP: i16 = 35;
@@ -95,17 +112,19 @@ pub enum SettingRow {
     TapSensitivity = 5,
     /// Offline Chinese glyph atlas availability readout (status-only).
     OfflineFont = 6,
+    /// Top-left real-time FPS / GPU / Atlas / IMU performance debug overlay toggle.
+    DebugHud = 7,
     /// Live system telemetry & OS summary row (dual battery / BLE toggle + focused info line).
-    AboutSystem = 7,
+    AboutSystem = 8,
     /// Safe double-confirmed rollback to Stock factory OS.
-    StockRollback = 8,
+    StockRollback = 9,
 }
 
 /// Alias for [`SettingRow`].
 pub type SettingKind = SettingRow;
 
 impl SettingRow {
-    /// Complete ordered list of all 9 settings rows.
+    /// Complete ordered list of all 10 settings rows.
     pub const ALL: [Self; SETTINGS_COUNT] = [
         Self::WakeMode,
         Self::DistancePreset,
@@ -114,6 +133,7 @@ impl SettingRow {
         Self::LightHome,
         Self::TapSensitivity,
         Self::OfflineFont,
+        Self::DebugHud,
         Self::AboutSystem,
         Self::StockRollback,
     ];
@@ -129,8 +149,9 @@ impl SettingRow {
             4 => Some(Self::LightHome),
             5 => Some(Self::TapSensitivity),
             6 => Some(Self::OfflineFont),
-            7 => Some(Self::AboutSystem),
-            8 => Some(Self::StockRollback),
+            7 => Some(Self::DebugHud),
+            8 => Some(Self::AboutSystem),
+            9 => Some(Self::StockRollback),
             _ => None,
         }
     }
@@ -152,6 +173,7 @@ impl SettingRow {
             Self::LightHome => "桌面轻打扰",
             Self::TapSensitivity => "轻敲灵敏度",
             Self::OfflineFont => "离线中文字库",
+            Self::DebugHud => "性能调试浮层",
             Self::AboutSystem => "关于系统",
             Self::StockRollback => "安全回退原厂 OS",
         }
@@ -172,6 +194,8 @@ impl SettingRow {
             Self::TapSensitivity => Icon::Handoff,
             // `Icon::AppReader` is the open-book vector glyph in `orange-icons`.
             Self::OfflineFont => Icon::AppReader,
+            // `Icon::AppTimer` is the crisp stopwatch/gauge vector glyph in `orange-icons`.
+            Self::DebugHud => Icon::AppTimer,
             Self::AboutSystem => Icon::Glasses,
             Self::StockRollback => Icon::Rollback,
         }
@@ -190,6 +214,7 @@ struct CachedDisplayedSettings {
     light_home: bool,
     tap_sensitivity: u8,
     font_ready: bool,
+    debug_hud: bool,
     ble_connected: bool,
     battery_left_pct: u8,
     battery_right_pct: u8,
@@ -204,6 +229,7 @@ impl CachedDisplayedSettings {
         light_home: false,
         tap_sensitivity: 1,
         font_ready: false,
+        debug_hud: false,
         ble_connected: false,
         battery_left_pct: 82,
         battery_right_pct: 80,
@@ -219,6 +245,7 @@ impl CachedDisplayedSettings {
             light_home: sys.light_home,
             tap_sensitivity: sys.tap_sensitivity,
             font_ready: sys.font_ready,
+            debug_hud: sys.debug_hud,
             ble_connected: sys.ble_connected,
             battery_left_pct: sys.battery_left_pct,
             battery_right_pct: sys.battery_right_pct,
@@ -291,8 +318,17 @@ pub struct SettingsApp {
     pulse_row: Option<usize>,
     pulse_revision: u32,
     exiting: bool,
-    pitch_cooldown_s: f32,
-    imu_dt_accum: f32,
+
+    // Virtual Large-Screen relative IMU pitch tracking & crown coexistence state
+    has_imu_pitch: bool,
+    last_imu_pitch: f32,
+    pitch_origin_deg: f32,
+    imu_deadzone_settled_pitch: f32,
+    imu_moving: bool,
+    imu_quiet_s: f32,
+    crown_hold_pitch: Option<f32>,
+    stepped_in_imu: bool,
+
     cached: CachedDisplayedSettings,
 }
 
@@ -314,8 +350,14 @@ impl SettingsApp {
             pulse_row: None,
             pulse_revision: 0,
             exiting: false,
-            pitch_cooldown_s: 0.0,
-            imu_dt_accum: 0.0,
+            has_imu_pitch: false,
+            last_imu_pitch: 0.0,
+            pitch_origin_deg: 0.0,
+            imu_deadzone_settled_pitch: 0.0,
+            imu_moving: false,
+            imu_quiet_s: 0.0,
+            crown_hold_pitch: None,
+            stepped_in_imu: false,
             cached: CachedDisplayedSettings::DEFAULT,
         }
     }
@@ -396,6 +438,51 @@ impl SettingsApp {
         self.cached = CachedDisplayedSettings::from_snapshot(sys);
     }
 
+    /// Anchor `pitch_origin_deg` so `pitch_deg` maps cleanly onto virtual row coordinate `row`.
+    #[inline]
+    fn anchor_imu_to_row(&mut self, pitch_deg: f32, row: f32) {
+        self.pitch_origin_deg = pitch_deg + row * PITCH_DEG_PER_ROW;
+    }
+
+    /// Returns `true` during the brief post-motion quiet window when a fast IMU glide stopped
+    /// between rows and still needs `tick()` to trigger the final magnetic row snap.
+    #[inline]
+    fn has_pending_magnetic_snap(&self) -> bool {
+        self.imu_moving
+            && libm::fabsf(self.scroll_spring.target() - (self.selected_idx as f32))
+                > Spring1D::DEFAULT_EPS
+    }
+
+    /// Advance the vertical scroll spring by `dt_s` and snap cleanly once converged.
+    fn step_scroll_spring(&mut self, dt_s: f32) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        if !self.scroll_spring.is_settled(Spring1D::DEFAULT_EPS) {
+            self.scroll_spring.step(dt_s);
+            if self.scroll_spring.is_settled(Spring1D::DEFAULT_EPS) {
+                self.scroll_spring.snap(self.scroll_spring.target());
+            }
+        }
+    }
+
+    /// Update `scroll_spring` target and mirror into `AnimBank` so `DirtyTracker` stays at
+    /// 60 Hz while moving and immediately gates back to zero redraws when settled.
+    fn set_scroll_target(&mut self, target: f32, anim: &mut DefaultAnimBank) {
+        let prev_pos = self.scroll_spring.value();
+        let prev_target = self.scroll_spring.target();
+        if libm::fabsf(target - prev_target) <= 1e-5
+            && self.scroll_spring.is_settled(Spring1D::DEFAULT_EPS)
+        {
+            return;
+        }
+        self.scroll_spring.set_target(target);
+        if anim.get(ANIM_SCROLL_SYNC).is_none() {
+            anim.snap(ANIM_SCROLL_SYNC, prev_pos);
+        }
+        let _ = anim.spring(ANIM_SCROLL_SYNC, target, SpringPreset::Snappy);
+    }
+
     /// Step selection by signed `delta` clamped to `[0, SETTINGS_COUNT - 1]`.
     fn step_selection(&mut self, delta: i32, anim: &mut DefaultAnimBank) {
         if delta == 0 {
@@ -403,21 +490,20 @@ impl SettingsApp {
         }
         let max_idx = (SETTINGS_COUNT - 1) as i32;
         let next_idx = (self.selected_idx as i32).saturating_add(delta).clamp(0, max_idx) as usize;
-        if next_idx == self.selected_idx {
+        let target = next_idx as f32;
+        if next_idx == self.selected_idx
+            && libm::fabsf(self.scroll_spring.target() - target) <= Spring1D::DEFAULT_EPS
+        {
             return;
         }
 
-        let prev_pos = self.scroll_spring.value();
-        self.selected_idx = next_idx;
-        self.scroll_spring.set_target(next_idx as f32);
-        // Scrolling away from any row always cancels pending rollback confirmation.
-        self.rollback_armed = false;
-
-        // Mirror scroll target into `AnimBank` so `DirtyTracker` stays at 60 Hz until settled.
-        if anim.get(ANIM_SCROLL_SYNC).is_none() {
-            anim.snap(ANIM_SCROLL_SYNC, prev_pos);
+        if next_idx != self.selected_idx {
+            self.selected_idx = next_idx;
+            // Scrolling away from any row always cancels pending rollback confirmation.
+            self.rollback_armed = false;
         }
-        let _ = anim.spring(ANIM_SCROLL_SYNC, next_idx as f32, SpringPreset::Snappy);
+        self.stepped_in_imu = false;
+        self.set_scroll_target(target, anim);
     }
 
     /// Fire a crisp `1.0 -> ~1.16 -> 1.0` tactile pulse on the active setting row via `AnimBank`.
@@ -450,6 +536,7 @@ impl SettingsApp {
                 pulsed = false;
                 None
             }
+            SettingRow::DebugHud => Some(SettingDelta::ToggleDebugHud),
             SettingRow::AboutSystem => {
                 self.about_show_ble = !self.about_show_ble;
                 None
@@ -474,46 +561,125 @@ impl SettingsApp {
         }
     }
 
-    /// Handle optional gentle head-pitch browsing beyond `±12°` with anti-jitter cooldown.
-    fn handle_imu_pitch(&mut self, pitch_deg: f32, dt_s: f32, anim: &mut DefaultAnimBank) {
+    /// Virtual Large-Screen relative head-pitch scrolling matching `HubApp`:
+    /// - Anchors seamlessly to whatever natural head pitch the wearer enters Settings with.
+    /// - Suppresses stationary MEMS micro-tremor via a hysteretic `0.35° / 0.08°` deadzone.
+    /// - Respects `crown_hold_pitch` so steady head posture never fights `CrownRotate`.
+    /// - Edge-clamped dynamic re-anchoring ("撞边即贴锚，回头即动") eliminates wall backlash.
+    /// - Continuously glides during active head motion (`> 15°/s`) and magnetically snaps onto
+    ///   the centered row as the head slows (`<= 15°/s`) or settles.
+    fn handle_imu_pitch(
+        &mut self,
+        pitch_deg: f32,
+        pitch_rate_dps: f32,
+        dt_s: f32,
+        anim: &mut DefaultAnimBank,
+    ) {
+        if !pitch_deg.is_finite() {
+            return;
+        }
+
         let safe_dt = if dt_s.is_finite() && dt_s > 0.0 {
             dt_s
         } else {
             0.0
         };
-        if safe_dt > 0.0 {
-            if self.pitch_cooldown_s > 0.0 {
-                self.pitch_cooldown_s = (self.pitch_cooldown_s - safe_dt).max(0.0);
-            }
-            self.imu_dt_accum += safe_dt;
-        }
-
-        if !pitch_deg.is_finite() {
-            return;
-        }
-
-        // Ignore subtle head movement and downward confirm nods inside the ±12° deadzone.
-        if libm::fabsf(pitch_deg) <= HEAD_PITCH_DEADZONE_DEG {
-            return;
-        }
-
-        if self.pitch_cooldown_s > 0.0 {
-            return;
-        }
-
-        // Standard IMU convention (`orange-imu`): `-pitch` = looking down -> next row (+1),
-        // `+pitch` = looking up -> previous row (-1).
-        let step = if pitch_deg < -HEAD_PITCH_DEADZONE_DEG {
-            1
+        let safe_pr = if pitch_rate_dps.is_finite() {
+            pitch_rate_dps
         } else {
-            -1
+            0.0
         };
 
-        let prev_idx = self.selected_idx;
-        self.step_selection(step, anim);
-        if self.selected_idx != prev_idx {
-            self.pitch_cooldown_s = HEAD_PITCH_COOLDOWN_S;
-            self.imu_dt_accum = 0.0;
+        if !self.has_imu_pitch {
+            self.has_imu_pitch = true;
+            self.last_imu_pitch = pitch_deg;
+            self.anchor_imu_to_row(pitch_deg, self.selected_idx as f32);
+            self.imu_deadzone_settled_pitch = pitch_deg;
+            self.imu_moving = false;
+            self.imu_quiet_s = 0.0;
+            self.crown_hold_pitch = None;
+            if safe_dt > 0.0 {
+                self.step_scroll_spring(safe_dt);
+                self.stepped_in_imu = true;
+            }
+            return;
+        }
+
+        self.last_imu_pitch = pitch_deg;
+
+        // Crown coexistence: ignore minor head tremor until wearer deliberately pitches head.
+        if let Some(hold_pitch) = self.crown_hold_pitch {
+            let head_delta = libm::fabsf(pitch_deg - hold_pitch);
+            if head_delta < CROWN_IMU_BREAKOUT_DEG && libm::fabsf(safe_pr) < CROWN_IMU_BREAKOUT_DPS
+            {
+                if safe_dt > 0.0 {
+                    self.step_scroll_spring(safe_dt);
+                    self.stepped_in_imu = true;
+                }
+                return;
+            }
+            self.crown_hold_pitch = None;
+        }
+
+        // Hysteretic 1D pitch micro-deadzone (zero GPU wakeups when holding head still).
+        let dpitch = libm::fabsf(pitch_deg - self.imu_deadzone_settled_pitch);
+        let threshold = if self.imu_moving {
+            IMU_DEADZONE_TRACK_DEG
+        } else {
+            IMU_DEADZONE_WAKE_DEG
+        };
+
+        let updated = if dpitch >= threshold {
+            self.imu_deadzone_settled_pitch = pitch_deg;
+            self.imu_moving = true;
+            self.imu_quiet_s = 0.0;
+            true
+        } else {
+            if self.imu_moving && safe_dt > 0.0 {
+                self.imu_quiet_s += safe_dt;
+                if self.imu_quiet_s >= IMU_DEADZONE_SETTLE_S {
+                    self.imu_moving = false;
+                    self.imu_quiet_s = 0.0;
+                }
+            }
+            false
+        };
+
+        if updated {
+            let fpitch = self.imu_deadzone_settled_pitch;
+            let max_row = (SETTINGS_COUNT - 1) as f32;
+            // Standard `orange-imu` sign: looking DOWN decreases `pitch_deg` -> higher row index;
+            // looking UP increases `pitch_deg` -> lower row index.
+            let unclamped_row = (self.pitch_origin_deg - fpitch) / PITCH_DEG_PER_ROW;
+            let clamped_row = clamp(unclamped_row, 0.0, max_row);
+
+            // Edge-clamped dynamic re-anchoring ("撞边即贴锚，回头即动").
+            if clamped_row != unclamped_row {
+                self.anchor_imu_to_row(fpitch, clamped_row);
+            }
+
+            let new_idx = clamp(libm::roundf(clamped_row), 0.0, max_row) as usize;
+            if new_idx != self.selected_idx {
+                self.selected_idx = new_idx;
+                self.rollback_armed = false;
+            }
+
+            let target = if libm::fabsf(safe_pr) > MAGNET_SLOW_DPS {
+                clamped_row
+            } else {
+                self.selected_idx as f32
+            };
+            self.set_scroll_target(target, anim);
+        } else if libm::fabsf(safe_pr) <= MAGNET_SLOW_DPS || !self.imu_moving {
+            let snap_target = self.selected_idx as f32;
+            if libm::fabsf(self.scroll_spring.target() - snap_target) > Spring1D::DEFAULT_EPS {
+                self.set_scroll_target(snap_target, anim);
+            }
+        }
+
+        if safe_dt > 0.0 {
+            self.step_scroll_spring(safe_dt);
+            self.stepped_in_imu = true;
         }
     }
 
@@ -546,6 +712,9 @@ impl SettingsApp {
                 } else {
                     "内置回退"
                 });
+            }
+            SettingRow::DebugHud => {
+                let _ = out.push_str(if sys.debug_hud { "已开启" } else { "已关闭" });
             }
             SettingRow::AboutSystem => {
                 if self.about_show_ble {
@@ -820,7 +989,7 @@ impl OrangeApp for SettingsApp {
         AppCapabilities {
             imu_pointer: false,
             uses_imu_spatial: true,
-            continuous_render: false,
+            continuous_render: self.has_pending_magnetic_snap(),
             allow_nod_confirm: true,
         }
     }
@@ -830,8 +999,11 @@ impl OrangeApp for SettingsApp {
         self.rollback_armed = false;
         self.pulse_row = None;
         self.exiting = false;
-        self.pitch_cooldown_s = 0.0;
-        self.imu_dt_accum = 0.0;
+        self.has_imu_pitch = false;
+        self.imu_moving = false;
+        self.imu_quiet_s = 0.0;
+        self.crown_hold_pitch = None;
+        self.stepped_in_imu = false;
         self.scroll_spring.snap(self.selected_idx as f32);
     }
 
@@ -839,8 +1011,9 @@ impl OrangeApp for SettingsApp {
         self.rollback_armed = false;
         self.pulse_row = None;
         self.exiting = true;
-        self.pitch_cooldown_s = 0.0;
-        self.imu_dt_accum = 0.0;
+        self.imu_moving = false;
+        self.imu_quiet_s = 0.0;
+        self.stepped_in_imu = false;
         // Preserve current `scroll_spring` position so `CloseToHub` shrinks smoothly without a frame-0 pop.
     }
 
@@ -854,15 +1027,27 @@ impl OrangeApp for SettingsApp {
         self.sync_snapshot(sys);
         match input {
             AppInput::CrownRotate(steps) => {
-                self.step_selection(i32::from(steps), anim);
+                if steps != 0 {
+                    self.step_selection(i32::from(steps), anim);
+                    if self.has_imu_pitch {
+                        self.anchor_imu_to_row(self.last_imu_pitch, self.selected_idx as f32);
+                        self.imu_deadzone_settled_pitch = self.last_imu_pitch;
+                        self.imu_moving = false;
+                        self.imu_quiet_s = 0.0;
+                        self.crown_hold_pitch = Some(self.last_imu_pitch);
+                    }
+                }
             }
             AppInput::CrownPress | AppInput::TempleTap | AppInput::NodConfirm => {
                 self.activate_selected(sys, anim, cmds);
             }
             AppInput::ImuMotion {
-                pitch_deg, dt_s, ..
+                pitch_deg,
+                pitch_rate_dps,
+                dt_s,
+                ..
             } => {
-                self.handle_imu_pitch(pitch_deg, dt_s, anim);
+                self.handle_imu_pitch(pitch_deg, pitch_rate_dps, dt_s, anim);
             }
             AppInput::PointerClick(_) => {}
         }
@@ -885,17 +1070,23 @@ impl OrangeApp for SettingsApp {
             return;
         }
 
-        let remaining_dt = (dt_s - self.imu_dt_accum).max(0.0);
-        self.imu_dt_accum = 0.0;
-        if self.pitch_cooldown_s > 0.0 && remaining_dt > 0.0 {
-            self.pitch_cooldown_s = (self.pitch_cooldown_s - remaining_dt).max(0.0);
-        }
-
-        if !self.scroll_spring.is_settled(Spring1D::DEFAULT_EPS) {
-            self.scroll_spring.step(dt_s);
-            if self.scroll_spring.is_settled(Spring1D::DEFAULT_EPS) {
-                self.scroll_spring.snap(self.scroll_spring.target());
+        if self.stepped_in_imu {
+            self.stepped_in_imu = false;
+        } else {
+            if self.imu_moving {
+                self.imu_quiet_s += dt_s;
+                if self.imu_quiet_s >= IMU_DEADZONE_SETTLE_S {
+                    self.imu_moving = false;
+                    self.imu_quiet_s = 0.0;
+                    let snap_target = self.selected_idx as f32;
+                    if libm::fabsf(self.scroll_spring.target() - snap_target)
+                        > Spring1D::DEFAULT_EPS
+                    {
+                        self.set_scroll_target(snap_target, anim);
+                    }
+                }
             }
+            self.step_scroll_spring(dt_s);
         }
     }
 
@@ -914,6 +1105,7 @@ impl OrangeApp for SettingsApp {
         hasher.write_bool(self.cached.light_home);
         hasher.write_u8(self.cached.tap_sensitivity);
         hasher.write_bool(self.cached.font_ready);
+        hasher.write_bool(self.cached.debug_hud);
         // Only hash live AboutSystem telemetry (battery / BLE) when AboutSystem is on-screen so
         // off-screen telemetry ticks never wake the GPU needlessly.
         if project_row(SettingRow::AboutSystem.index(), self.scroll_spring.value()).is_visible() {
@@ -936,11 +1128,11 @@ impl OrangeApp for SettingsApp {
         // `DirtyTracker` runs at 60 Hz while moving and immediately gates to zero idle redraws
         // once settled. Skip touching `AnimBank` while rendering as an outgoing `CloseToHub` layer.
         if !self.exiting {
+            let scroll_target = self.scroll_spring.target();
             if self.is_scroll_settled() {
-                anim.snap(ANIM_SCROLL_SYNC, self.selected_idx as f32);
+                anim.snap(ANIM_SCROLL_SYNC, scroll_target);
             } else {
-                let _ =
-                    anim.spring(ANIM_SCROLL_SYNC, self.selected_idx as f32, SpringPreset::Snappy);
+                let _ = anim.spring(ANIM_SCROLL_SYNC, scroll_target, SpringPreset::Snappy);
             }
         }
 
@@ -982,7 +1174,7 @@ impl OrangeApp for SettingsApp {
             projections[i] = project_row(i, scroll_pos);
         }
 
-        // Insertion sort by descending distance from `scroll_pos` (9 elements, zero allocation).
+        // Insertion sort by descending distance from `scroll_pos` (10 elements, zero allocation).
         for i in 1..SETTINGS_COUNT {
             let key = order[i];
             let key_dist = libm::fabsf((key as f32) - scroll_pos);
@@ -1305,7 +1497,7 @@ mod tests {
         settle_app(&mut app, &sys, &mut anim);
         assert!((app.scroll_position() - 3.0).abs() < 1e-6);
 
-        // Clamp at upper bound (8)
+        // Clamp at upper bound (9)
         app.on_input(AppInput::CrownRotate(100), &sys, &mut anim, &mut cmds);
         assert_eq!(app.selected_index(), SETTINGS_COUNT - 1);
         app.on_input(AppInput::CrownRotate(i16::MAX), &sys, &mut anim, &mut cmds);
@@ -1315,97 +1507,242 @@ mod tests {
         assert!((app.scroll_position() - (SETTINGS_COUNT - 1) as f32).abs() < 1e-6);
     }
 
+    fn imu_pitch_input(pitch_deg: f32, pitch_rate_dps: f32, dt_s: f32) -> AppInput {
+        AppInput::ImuMotion {
+            yaw_deg: 0.0,
+            pitch_deg,
+            roll_deg: 0.0,
+            yaw_rate_dps: 0.0,
+            pitch_rate_dps,
+            dt_s,
+        }
+    }
+
     #[test]
-    fn imu_head_pitch_deadzone_and_cooldown() {
+    fn imu_tilted_entry_posture_does_not_auto_scroll() {
         let mut app = SettingsApp::new();
         let sys = SystemSnapshot::default();
         let mut anim = DefaultAnimBank::new();
         let mut cmds = ShellCmdQueue::new();
-        app.on_enter(&sys);
+        let mut tracker = DirtyTracker::new();
+        let mut hits = HitTable::new();
 
-        // Subtle head movement & nod peak (-11.5°) inside ±12° deadzone must NOT scroll.
-        for pitch in [0.0, 5.0, -8.0, -11.5, 12.0, -12.0, f32::NAN, f32::INFINITY] {
-            app.on_input(
-                AppInput::ImuMotion {
-                    yaw_deg: 0.0,
-                    pitch_deg: pitch,
-                    roll_deg: 0.0,
-                    yaw_rate_dps: 0.0,
-                    pitch_rate_dps: 0.0,
-                    dt_s: 0.016,
-                },
-                &sys,
-                &mut anim,
-                &mut cmds,
-            );
+        app.on_enter(&sys);
+        // Commit initial settled frame at row 0.
+        let mut backend = MockBackend::default();
+        {
+            let mut painter = StereoPainter::new(&mut backend);
+            app.render(&mut painter, &sys, &mut anim, &mut hits);
+        }
+        let h0 = compute_hash(&app);
+        tracker.update(h0, anim.has_active(), app.capabilities().continuous_render);
+        tracker.mark_rendered();
+
+        // Non-finite samples before anchoring must be ignored cleanly.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            app.on_input(imu_pitch_input(bad, 0.0, 1.0 / 60.0), &sys, &mut anim, &mut cmds);
         }
         assert_eq!(app.selected_index(), 0);
 
-        // Decisive downward pitch (-15°) steps down by 1 row.
-        app.on_input(
-            AppInput::ImuMotion {
-                yaw_deg: 0.0,
-                pitch_deg: -15.0,
-                roll_deg: 0.0,
-                yaw_rate_dps: 0.0,
-                pitch_rate_dps: -20.0,
-                dt_s: 0.016,
-            },
-            &sys,
-            &mut anim,
-            &mut cmds,
-        );
-        assert_eq!(app.selected_index(), 1);
+        // Wearer enters Settings with a naturally tilted downward head posture (-15°),
+        // followed by 3 seconds of realistic MEMS micro-tremor (< 0.35°).
+        // Must NEVER auto-scroll or wake the GPU!
+        let jitter_pattern = [-15.0, -15.18, -14.82, -15.25, -14.78, -15.05];
+        for i in 0..180 {
+            let p = jitter_pattern[i % jitter_pattern.len()];
+            anim.begin_frame(1.0 / 60.0);
+            app.on_input(imu_pitch_input(p, 0.4, 1.0 / 60.0), &sys, &mut anim, &mut cmds);
+            app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+            anim.end_frame();
 
-        // Immediate repeated packet within cooldown must NOT step again.
-        app.on_input(
-            AppInput::ImuMotion {
-                yaw_deg: 0.0,
-                pitch_deg: -16.0,
-                roll_deg: 0.0,
-                yaw_rate_dps: 0.0,
-                pitch_rate_dps: 0.0,
-                dt_s: 0.10,
-            },
-            &sys,
-            &mut anim,
-            &mut cmds,
-        );
-        assert_eq!(app.selected_index(), 1);
+            assert_eq!(app.selected_index(), 0);
+            assert!((app.scroll_position() - 0.0).abs() < 1e-6);
+            assert_eq!(compute_hash(&app), h0);
+            tracker.update(
+                compute_hash(&app),
+                anim.has_active(),
+                app.capabilities().continuous_render,
+            );
+            assert!(
+                !tracker.needs_render(),
+                "holding tilted -15° posture with micro-tremor must not wake GPU"
+            );
+        }
+    }
 
-        // After cooldown elapses, another downward pitch steps to row 2.
-        app.tick(HEAD_PITCH_COOLDOWN_S, &sys, &mut anim, &mut cmds);
+    #[test]
+    fn imu_relative_pitch_glides_continuously_and_magnetically_snaps() {
+        let mut app = SettingsApp::new();
+        let sys = SystemSnapshot::default();
+        let mut anim = DefaultAnimBank::new();
+        let mut cmds = ShellCmdQueue::new();
+
+        app.on_enter(&sys);
+        // Anchor natural sitting posture at -15.0° on row 0.
+        app.on_input(imu_pitch_input(-15.0, 0.0, 1.0 / 60.0), &sys, &mut anim, &mut cmds);
+        assert_eq!(app.selected_index(), 0);
+
+        // Actively pitch downward by 2.35 rows (-15.0 - 2.35 * 4.2 = -24.87°) at -28°/s.
+        let active_pitch = -15.0 - 2.35 * PITCH_DEG_PER_ROW;
         app.on_input(
-            AppInput::ImuMotion {
-                yaw_deg: 0.0,
-                pitch_deg: -15.5,
-                roll_deg: 0.0,
-                yaw_rate_dps: 0.0,
-                pitch_rate_dps: 0.0,
-                dt_s: 0.016,
-            },
+            imu_pitch_input(active_pitch, -28.0, 1.0 / 60.0),
             &sys,
             &mut anim,
             &mut cmds,
         );
         assert_eq!(app.selected_index(), 2);
+        // While moving fast (> 15°/s), spring target tracks continuous fractional row `2.35`.
+        assert!(
+            (app.scroll_spring.target() - 2.35).abs() < 1e-3,
+            "expected fractional glide target 2.35, got {}",
+            app.scroll_spring.target()
+        );
+        assert!(app.scroll_position() > 0.0);
 
-        // Wait cooldown, then decisive upward pitch (+16°) steps back up to row 1.
-        app.tick(HEAD_PITCH_COOLDOWN_S, &sys, &mut anim, &mut cmds);
+        // Head slows down (<= 15°/s) -> magnetically snaps target cleanly onto integer row 2.0!
         app.on_input(
-            AppInput::ImuMotion {
-                yaw_deg: 0.0,
-                pitch_deg: 16.0,
-                roll_deg: 0.0,
-                yaw_rate_dps: 0.0,
-                pitch_rate_dps: 18.0,
-                dt_s: 0.016,
-            },
+            imu_pitch_input(active_pitch - 0.02, -4.0, 1.0 / 60.0),
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        assert_eq!(app.selected_index(), 2);
+        assert!((app.scroll_spring.target() - 2.0).abs() < 1e-6);
+
+        settle_app(&mut app, &sys, &mut anim);
+        assert!((app.scroll_position() - 2.0).abs() < 1e-6);
+        assert!(!app.capabilities().continuous_render);
+
+        // Now test magnetic snap via quiet settle timer when ImuMotion stops completely mid-glide:
+        // Move quickly down to ~3.40 rows and then stop sending ImuMotion packets altogether!
+        let flick_pitch = -15.0 - 3.40 * PITCH_DEG_PER_ROW;
+        app.on_input(
+            imu_pitch_input(flick_pitch, -32.0, 1.0 / 60.0),
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        assert_eq!(app.selected_index(), 3);
+        assert!((app.scroll_spring.target() - 3.40).abs() < 1e-3);
+        assert!(app.capabilities().continuous_render);
+
+        // Tick without ImuMotion: after IMU_DEADZONE_SETTLE_S (0.30s), snaps cleanly onto 3.0!
+        settle_app(&mut app, &sys, &mut anim);
+        assert_eq!(app.selected_index(), 3);
+        assert!((app.scroll_position() - 3.0).abs() < 1e-6);
+        assert!(!app.capabilities().continuous_render);
+
+        // Gently tilt back UP by 2 rows relative to -15.0° (to -15.0 - 1.0 * 4.2 = -19.2°) -> row 1.
+        let up_pitch = -15.0 - 1.0 * PITCH_DEG_PER_ROW;
+        app.on_input(
+            imu_pitch_input(up_pitch, 22.0, 1.0 / 60.0),
             &sys,
             &mut anim,
             &mut cmds,
         );
         assert_eq!(app.selected_index(), 1);
+        app.on_input(
+            imu_pitch_input(up_pitch, 0.0, 1.0 / 60.0),
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        settle_app(&mut app, &sys, &mut anim);
+        assert!((app.scroll_position() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn imu_edge_clamped_reanchoring_eliminates_wall_backlash() {
+        let mut app = SettingsApp::new();
+        let sys = SystemSnapshot::default();
+        let mut anim = DefaultAnimBank::new();
+        let mut cmds = ShellCmdQueue::new();
+
+        app.on_enter(&sys);
+        // Anchor at level pitch 0.0° on row 0.
+        app.on_input(imu_pitch_input(0.0, 0.0, 1.0 / 60.0), &sys, &mut anim, &mut cmds);
+
+        // Slam way past the bottom row (row 9 needs -37.8°; overshoot all the way to -65.0°!).
+        app.on_input(imu_pitch_input(-65.0, -45.0, 1.0 / 60.0), &sys, &mut anim, &mut cmds);
+        assert_eq!(app.selected_index(), SETTINGS_COUNT - 1);
+        assert_eq!(app.selected_row(), SettingRow::StockRollback);
+
+        // Arm StockRollback, then reverse head UP by just +5.0° (-65° -> -60°):
+        // Because bottom edge re-anchored cleanly at -65°, reversing +5° (> 1 row = 4.2°)
+        // IMMEDIATELY scrolls upward off row 9 with zero dead-zone backlash AND disarms rollback!
+        app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
+        assert!(app.is_rollback_armed());
+
+        app.on_input(imu_pitch_input(-60.0, 24.0, 1.0 / 60.0), &sys, &mut anim, &mut cmds);
+        assert_eq!(
+            app.selected_index(),
+            SETTINGS_COUNT - 2,
+            "reversing +5° off bottom wall must immediately leave StockRollback"
+        );
+        assert_eq!(app.selected_row(), SettingRow::AboutSystem);
+        assert!(!app.is_rollback_armed());
+
+        // Now slam way past the TOP row (pitch all the way up to +35.0°!).
+        app.on_input(imu_pitch_input(35.0, 45.0, 1.0 / 60.0), &sys, &mut anim, &mut cmds);
+        assert_eq!(app.selected_index(), 0);
+        assert_eq!(app.selected_row(), SettingRow::WakeMode);
+
+        // Reversing head DOWN by just -5.0° (+35° -> +30°) immediately scrolls down to row 1!
+        app.on_input(imu_pitch_input(30.0, -24.0, 1.0 / 60.0), &sys, &mut anim, &mut cmds);
+        assert_eq!(
+            app.selected_index(),
+            1,
+            "reversing -5° off top wall must immediately leave WakeMode"
+        );
+        assert_eq!(app.selected_row(), SettingRow::DistancePreset);
+    }
+
+    #[test]
+    fn imu_crown_coexistence_holds_steady_head_and_breaks_out_smoothly() {
+        let mut app = SettingsApp::new();
+        let sys = SystemSnapshot::default();
+        let mut anim = DefaultAnimBank::new();
+        let mut cmds = ShellCmdQueue::new();
+
+        app.on_enter(&sys);
+        // Anchor IMU at -10.0° on row 0.
+        app.on_input(imu_pitch_input(-10.0, 0.0, 1.0 / 60.0), &sys, &mut anim, &mut cmds);
+        assert_eq!(app.selected_index(), 0);
+
+        // Rotate optical crown down to row 4 (LightHome).
+        app.on_input(AppInput::CrownRotate(4), &sys, &mut anim, &mut cmds);
+        assert_eq!(app.selected_row(), SettingRow::LightHome);
+
+        // Steady head pose with realistic small tremor (< 1.2° and < 12°/s) must NEVER yank
+        // selection back toward row 0 while crown scroll settles cleanly onto row 4!
+        let steady_jitters = [-10.0, -10.6, -9.4, -10.9, -9.2, -10.4];
+        for i in 0..90 {
+            let p = steady_jitters[i % steady_jitters.len()];
+            anim.begin_frame(1.0 / 60.0);
+            app.on_input(imu_pitch_input(p, 3.5, 1.0 / 60.0), &sys, &mut anim, &mut cmds);
+            app.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+            anim.end_frame();
+            assert_eq!(app.selected_index(), 4);
+        }
+        assert!((app.scroll_position() - 4.0).abs() < 1e-4);
+
+        // Deliberate downward pitch past breakout (> 1.2°, here -4.2° -> -14.2°) seamlessly
+        // breaks out of crown hold and glides 1 row down from row 4 -> row 5 (TapSensitivity)!
+        app.on_input(
+            imu_pitch_input(-10.0 - PITCH_DEG_PER_ROW, -22.0, 1.0 / 60.0),
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        assert_eq!(app.selected_row(), SettingRow::TapSensitivity);
+        app.on_input(
+            imu_pitch_input(-10.0 - PITCH_DEG_PER_ROW, 0.0, 1.0 / 60.0),
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        settle_app(&mut app, &sys, &mut anim);
+        assert!((app.scroll_position() - 5.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1489,11 +1826,25 @@ mod tests {
         app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
         assert!(cmds.is_empty());
 
-        // Row 7: AboutSystem -> toggles battery vs BLE right-side badge (emits no ShellCmd)
+        // Row 7: DebugHud -> ToggleDebugHud with tactile pulse
+        cmds.clear();
+        app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
+        assert_eq!(app.selected_row(), SettingRow::DebugHud);
+        assert_eq!(app.selected_index(), 7);
+        settle_app(&mut app, &sys, &mut anim);
+        assert!(!anim.has_active());
+        app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
+        assert!(matches!(
+            cmds.as_slice(),
+            [ShellCmd::UpdateSetting(SettingDelta::ToggleDebugHud)]
+        ));
+        assert!(anim.has_active(), "toggling DebugHud must trigger tactile pulse");
+
+        // Row 8: AboutSystem -> toggles battery vs BLE right-side badge (emits no ShellCmd)
         cmds.clear();
         app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
         assert_eq!(app.selected_row(), SettingRow::AboutSystem);
-        assert_eq!(app.selected_index(), 7);
+        assert_eq!(app.selected_index(), 8);
         assert!(!app.about_shows_ble());
         app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
         assert!(cmds.is_empty());
@@ -1502,11 +1853,11 @@ mod tests {
         assert!(cmds.is_empty());
         assert!(!app.about_shows_ble());
 
-        // Row 8: StockRollback -> requires two confirmations
+        // Row 9: StockRollback -> requires two confirmations
         cmds.clear();
         app.on_input(AppInput::CrownRotate(1), &sys, &mut anim, &mut cmds);
         assert_eq!(app.selected_row(), SettingRow::StockRollback);
-        assert_eq!(app.selected_index(), 8);
+        assert_eq!(app.selected_index(), 9);
         app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
         assert!(cmds.is_empty());
         assert!(app.is_rollback_armed());
@@ -1526,7 +1877,7 @@ mod tests {
         let mut cmds = ShellCmdQueue::new();
 
         app.on_enter(&sys);
-        app.on_input(AppInput::CrownRotate(8), &sys, &mut anim, &mut cmds);
+        app.on_input(AppInput::CrownRotate(9), &sys, &mut anim, &mut cmds);
         assert_eq!(app.selected_row(), SettingRow::StockRollback);
 
         // First press arms without emitting rollback.
@@ -1618,7 +1969,7 @@ mod tests {
 
         // Every displayed setting field MUST change state_hash.
         let mut prev = h0;
-        let mutations: [fn(&mut SystemSnapshot); 7] = [
+        let mutations: [fn(&mut SystemSnapshot); 8] = [
             |s| s.wake_mode = WakeMode::HeadDown,
             |s| s.distance_preset = 2,
             |s| s.brightness = 140,
@@ -1626,6 +1977,7 @@ mod tests {
             |s| s.light_home = true,
             |s| s.tap_sensitivity = 2,
             |s| s.font_ready = true,
+            |s| s.debug_hud = true,
         ];
         for mutate in mutations {
             mutate(&mut sys);
@@ -1790,8 +2142,8 @@ mod tests {
             } if (*depth - depth::ELEVATED).abs() < 1e-4
         )));
 
-        // Scroll to bottom row (StockRollback, index 8) & arm confirmation -> renders "再次点击确认回退" + Rollback icon.
-        app.on_input(AppInput::CrownRotate(7), &sys, &mut anim, &mut cmds);
+        // Scroll to bottom row (StockRollback, index 9) & arm confirmation -> renders "再次点击确认回退" + Rollback icon.
+        app.on_input(AppInput::CrownRotate(8), &sys, &mut anim, &mut cmds);
         settle_app(&mut app, &sys, &mut anim);
         assert_eq!(app.selected_row(), SettingRow::StockRollback);
         app.on_input(AppInput::CrownPress, &sys, &mut anim, &mut cmds);
@@ -1813,26 +2165,30 @@ mod tests {
             c,
             MockCmd::DrawText { text, luma, .. } if text == "再次点击确认回退" && *luma == luma::BRIGHT
         )));
-        // Neighbor row 7 (关于系统) renders above StockRollback, and row 6 (离线中文字库) remains visible.
+        // Neighbor row 8 (关于系统) and row 7 (性能调试浮层) render above StockRollback.
         assert!(backend.cmds.iter().any(|c| matches!(
             c,
             MockCmd::DrawText { text, .. } if text == "关于系统"
         )));
         assert!(backend.cmds.iter().any(|c| matches!(
             c,
+            MockCmd::DrawText { text, .. } if text == "性能调试浮层"
+        )));
+        assert!(backend.cmds.iter().any(|c| matches!(
+            c,
             MockCmd::DrawIcon {
-                icon: Icon::AppReader,
+                icon: Icon::AppTimer,
                 ..
             }
         )));
         assert!(backend.cmds.iter().any(|c| matches!(
             c,
-            MockCmd::DrawText { text, .. } if text == "内置回退"
+            MockCmd::DrawText { text, .. } if text == "已关闭"
         )));
     }
 
     #[test]
-    fn all_nine_rows_render_expected_icons_labels_values_and_projection_curve() {
+    fn all_ten_rows_render_expected_icons_labels_values_and_projection_curve() {
         // Verify curved projection optical invariants across distances.
         let p0 = project_row(3, 3.0);
         let p1 = project_row(4, 3.0);
@@ -1855,14 +2211,15 @@ mod tests {
         assert_eq!(SettingsApp::brightness_to_pct(210), 82);
         assert_eq!(SettingsApp::brightness_to_pct(255), 100);
 
-        // Verify exact row indices: 0..=6 unchanged, AboutSystem = 7, StockRollback = 8.
-        assert_eq!(SETTINGS_COUNT, 9);
+        // Verify exact row indices: 0..=6 unchanged, DebugHud = 7, AboutSystem = 8, StockRollback = 9.
+        assert_eq!(SETTINGS_COUNT, 10);
         assert_eq!(SettingRow::Brightness.index(), 2);
         assert_eq!(SettingRow::OfflineFont.index(), 6);
-        assert_eq!(SettingKind::AboutSystem.index(), 7);
-        assert_eq!(SettingKind::StockRollback.index(), 8);
+        assert_eq!(SettingKind::DebugHud.index(), 7);
+        assert_eq!(SettingKind::AboutSystem.index(), 8);
+        assert_eq!(SettingKind::StockRollback.index(), 9);
 
-        // Verify every single one of the 9 rows renders its icon, Chinese label, and value.
+        // Verify every single one of the 10 rows renders its icon, Chinese label, and value.
         let mut app = SettingsApp::new();
         let sys = SystemSnapshot {
             wake_mode: WakeMode::HeadUp,
@@ -1872,6 +2229,7 @@ mod tests {
             light_home: true,   // 已开启
             tap_sensitivity: 2, // 高（灵敏）
             font_ready: true,   // 已就绪
+            debug_hud: true,    // 已开启
             ble_connected: true,
             battery_left_pct: 82,
             battery_right_pct: 82,
@@ -1886,6 +2244,7 @@ mod tests {
             (Icon::DoNotDisturb, "桌面轻打扰", "已开启"),
             (Icon::Handoff, "轻敲灵敏度", "高（灵敏）"),
             (Icon::AppReader, "离线中文字库", "已就绪"),
+            (Icon::AppTimer, "性能调试浮层", "已开启"),
             (Icon::Glasses, "关于系统", "L82% R82%"),
             (Icon::Rollback, "安全回退原厂 OS", "点击回退"),
         ];
@@ -1964,11 +2323,11 @@ mod tests {
         SettingsApp::format_about_summary(&sys, &mut buf);
         assert_eq!(buf.as_str(), "OS 0.5 · ASCII · BLE已连");
 
-        // Navigate to AboutSystem (index 7) and verify rendered battery badge + focused summary.
+        // Navigate to AboutSystem (index 8) and verify rendered battery badge + focused summary.
         sys.font_ready = true;
         sys.ble_connected = true;
         app.on_enter(&sys);
-        app.on_input(AppInput::CrownRotate(7), &sys, &mut anim, &mut cmds);
+        app.on_input(AppInput::CrownRotate(8), &sys, &mut anim, &mut cmds);
         settle_app(&mut app, &sys, &mut anim);
         assert_eq!(app.selected_row(), SettingRow::AboutSystem);
 

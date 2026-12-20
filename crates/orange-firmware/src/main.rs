@@ -1153,6 +1153,13 @@ fn apply_os_event(
             pitch_rate_dps,
             dt_s,
         } => {
+            if yaw_deg.is_finite() {
+                shell.system_mut().imu_yaw_x10 = (yaw_deg * 10.0).clamp(-3600.0, 3600.0) as i16;
+            }
+            if pitch_deg.is_finite() {
+                shell.system_mut().imu_pitch_x10 =
+                    (pitch_deg * 10.0).clamp(-1800.0, 1800.0) as i16;
+            }
             shell.handle_input(
                 ShellInput::ImuMotion {
                     yaw_deg,
@@ -1583,7 +1590,11 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
         }
 
         // 1. Drain wakeup event + all queued OS events into OrangeShell & apps.
+        let mut got_imu_motion = false;
         if let Some(ev) = pending_event.take() {
+            if matches!(ev, OsEvent::ImuMotion { .. }) {
+                got_imu_motion = true;
+            }
             apply_os_event(
                 ev,
                 shell,
@@ -1594,6 +1605,9 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
             );
         }
         while let Ok(ev) = OS_EVENT_CH.try_receive() {
+            if matches!(ev, OsEvent::ImuMotion { .. }) {
+                got_imu_motion = true;
+            }
             apply_os_event(
                 ev,
                 shell,
@@ -1708,6 +1722,19 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
             }
         }
 
+        // Keep live IMU angles fresh in the optional top-left Debug HUD even in apps that do
+        // not request continuous `ImuMotion` delivery (e.g. Music or Glance).
+        if shell.system().debug_hud && !got_imu_motion {
+            let d = snapshot_diag();
+            let sys = shell.system_mut();
+            if d.imu_yaw_deg.is_finite() {
+                sys.imu_yaw_x10 = (d.imu_yaw_deg * 10.0).clamp(-3600.0, 3600.0) as i16;
+            }
+            if d.imu_pitch_deg.is_finite() {
+                sys.imu_pitch_x10 = (d.imu_pitch_deg * 10.0).clamp(-1800.0, 1800.0) as i16;
+            }
+        }
+
         // 7. True Dirty-Driven Zero-Redraw Gate: sleep GPU & QSPI clocks whenever scene is static!
         if !shell.needs_render(apps) {
             if let Some(ref mut gpu) = gpu_opt {
@@ -1753,6 +1780,19 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                 Ok((stats, scan_us, replayed)) => {
                     gpu_consec_errors = 0;
                     shell.finish_frame(apps);
+
+                    {
+                        let sys = shell.system_mut();
+                        sys.perf_build_us = stats.build_us;
+                        sys.perf_gpu_us = stats.gpu_us;
+                        sys.perf_pack_us = stats.pack_us;
+                        sys.perf_scan_us = scan_us;
+                        sys.perf_draws = stats.draw_calls;
+                        sys.perf_replayed = replayed;
+                        sys.perf_atlas_hits = gfx.atlas.cache_hits();
+                        sys.perf_atlas_misses = gfx.atlas.cache_misses();
+                        sys.perf_atlas_evicts = gfx.atlas.evictions();
+                    }
 
                     update_diag(|s| {
                         s.gpu_last_build_us = stats.build_us;
@@ -1802,7 +1842,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                         fps_win_frames = 0;
                     }
 
-                    // Pace active animations (~60 Hz) / continuous apps (~30 Hz) while staying
+                    // Pace active animations & continuous apps (~60 Hz) while staying
                     // instantaneously interruptible by incoming OS events.
                     let target_ms = shell.recommended_sleep_ms() as u64;
                     let frame_ms = end_us.wrapping_sub(frame_start_us) / 1_000;

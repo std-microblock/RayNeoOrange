@@ -237,6 +237,7 @@ mod tests {
                 light_home: false,
                 tap_sensitivity: 3,
                 wake_angle_deg: 20,
+                debug_hud: false,
             }),
             SystemMessage::SettingsSync(SettingsSync {
                 wake_mode: WakeMode::HeadUp,
@@ -246,6 +247,7 @@ mod tests {
                 light_home: true,
                 tap_sensitivity: 5,
                 wake_angle_deg: 28,
+                debug_hud: true,
             }),
             SystemMessage::SettingsSync(SettingsSync {
                 wake_mode: WakeMode::HeadDown,
@@ -255,6 +257,7 @@ mod tests {
                 light_home: true,
                 tap_sensitivity: 1,
                 wake_angle_deg: 15,
+                debug_hud: false,
             }),
             SystemMessage::HandoffCmd(HandoffCmd::StartNav),
             SystemMessage::HandoffCmd(HandoffCmd::StartMusic),
@@ -286,11 +289,27 @@ mod tests {
                 msg.encode(&mut buf[..n - 1]),
                 Err(ProtoError::BufferTooSmall)
             );
-            // Truncated input must fail cleanly
-            assert_eq!(
-                SystemMessage::decode(&buf[..n - 1]),
-                Err(ProtoError::UnexpectedEof)
-            );
+            // Truncated input must fail cleanly (SettingsSync keeps trailing `debug_hud` byte
+            // optional for 9-byte backward compatibility, so test both 9B legacy and 8B EOF).
+            if let SystemMessage::SettingsSync(s) = msg {
+                let legacy = SystemMessage::decode(&buf[..n - 1]).unwrap();
+                assert_eq!(
+                    legacy,
+                    SystemMessage::SettingsSync(SettingsSync {
+                        debug_hud: false,
+                        ..s
+                    })
+                );
+                assert_eq!(
+                    SystemMessage::decode(&buf[..n - 2]),
+                    Err(ProtoError::UnexpectedEof)
+                );
+            } else {
+                assert_eq!(
+                    SystemMessage::decode(&buf[..n - 1]),
+                    Err(ProtoError::UnexpectedEof)
+                );
+            }
         }
     }
 

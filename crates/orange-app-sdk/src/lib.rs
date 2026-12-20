@@ -167,11 +167,26 @@ pub struct SystemSnapshot {
     pub tap_sensitivity: u8,
     /// Auto-wake pitch threshold angle in degrees (12..=32).
     pub wake_angle_deg: u8,
+    /// Top-left real-time FPS / GPU / Atlas / IMU debug overlay toggle.
+    pub debug_hud: bool,
 
     /// Active ear-touch handoff projection state & hardware telemetry.
     pub handoff_active: bool,
     pub font_ready: bool,
     pub fps_x10: u16,
+
+    /// Live render/hardware performance telemetry surfaced in the optional top-left Debug HUD.
+    pub perf_build_us: u32,
+    pub perf_gpu_us: u32,
+    pub perf_pack_us: u32,
+    pub perf_scan_us: u32,
+    pub perf_draws: u16,
+    pub perf_replayed: bool,
+    pub perf_atlas_hits: u32,
+    pub perf_atlas_misses: u32,
+    pub perf_atlas_evicts: u32,
+    pub imu_yaw_x10: i16,
+    pub imu_pitch_x10: i16,
 
     /// Optional ultra-minimal live activity lines for Glance / Hub footer.
     pub live_nav_hint: String<64>,
@@ -204,9 +219,21 @@ impl Default for SystemSnapshot {
             light_home: false,
             tap_sensitivity: 1,
             wake_angle_deg: 19,
+            debug_hud: false,
             handoff_active: false,
             font_ready: false,
             fps_x10: 600,
+            perf_build_us: 0,
+            perf_gpu_us: 0,
+            perf_pack_us: 0,
+            perf_scan_us: 0,
+            perf_draws: 0,
+            perf_replayed: true,
+            perf_atlas_hits: 0,
+            perf_atlas_misses: 0,
+            perf_atlas_evicts: 0,
+            imu_yaw_x10: 0,
+            imu_pitch_x10: 0,
             live_nav_hint: String::new(),
             live_music_hint: String::new(),
         }
@@ -286,6 +313,8 @@ pub enum SettingDelta {
     CycleParallax,
     SetParallaxPct(u8),
     ToggleLightHome,
+    ToggleDebugHud,
+    SetDebugHud(bool),
     CycleTapSensitivity,
     StepWakeAngle(i8),
     RequestStockRollback,

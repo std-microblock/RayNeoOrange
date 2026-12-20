@@ -897,14 +897,14 @@ fn dirty_tracker_gates_gpu_once_settled_and_wakes_immediately_on_change() {
     }
     assert!(!shell.needs_render(&reg));
 
-    // 3. Continuous-render foreground app (Nav) keeps needs_render == true at 30 Hz cadence
+    // 3. Continuous-render foreground app (Nav) keeps needs_render == true at full 60 Hz cadence
     shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::StartNav), &mut reg);
     step_and_render(&mut shell, &mut reg, &mut backend, 30, 0.016);
     assert!(!shell.has_active_animations());
     assert!(shell.needs_render(&reg));
     assert_eq!(
         shell.recommended_sleep_ms(),
-        DirtyTracker::DEFAULT_CONTINUOUS_FRAME_MS
+        DirtyTracker::DEFAULT_ACTIVE_FRAME_MS
     );
 }
 
@@ -1076,6 +1076,7 @@ fn protocol_forwarding_settings_sync_and_outbound_commands() {
         light_home: true,
         tap_sensitivity: 2,
         wake_angle_deg: 24,
+        debug_hud: true,
     };
     shell.on_system_message(SystemMessage::SettingsSync(sync), &mut reg);
     assert_eq!(shell.settings_sync(), sync);
@@ -1749,4 +1750,223 @@ fn quick_panel_click_pulse_bounces_icon_and_converges_cleanly_with_brightness_me
     assert!(!shell.quick_panel().is_animating());
     assert_eq!(shell.quick_panel().last_clicked_index(), None);
     assert!(!shell.needs_render(&reg));
+}
+
+#[test]
+fn debug_hud_setting_delta_sync_render_and_idle_power_gating() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new_active(&mut reg);
+    let mut backend = RecordingBackend::default();
+
+    // Settle initial wake transition on Hub with debug_hud = false (default)
+    step_and_render(&mut shell, &mut reg, &mut backend, 30, 0.016);
+    assert!(!shell.system().debug_hud);
+    assert!(!shell.needs_render(&reg));
+
+    // When debug_hud == false, mutating perf & IMU telemetry MUST NOT wake static idle power gate!
+    {
+        let sys = shell.system_mut();
+        sys.fps_x10 = 512;
+        sys.perf_build_us = 4_800;
+        sys.perf_gpu_us = 3_600;
+        sys.perf_pack_us = 4_000;
+        sys.perf_scan_us = 10_700;
+        sys.perf_replayed = true;
+        sys.perf_atlas_hits = 1_420;
+        sys.perf_atlas_misses = 24;
+        sys.perf_atlas_evicts = 0;
+        sys.imu_yaw_x10 = 123;
+        sys.imu_pitch_x10 = -42;
+        sys.battery_left_pct = 86;
+    }
+    // Note: battery_left_pct changed, so render once to absorb battery change, then mutate perf only
+    step_and_render(&mut shell, &mut reg, &mut backend, 1, 0.016);
+    assert!(!shell.needs_render(&reg));
+    {
+        let sys = shell.system_mut();
+        sys.fps_x10 = 599;
+        sys.perf_build_us = 9_200;
+        sys.perf_atlas_misses = 99;
+        sys.imu_yaw_x10 = -85;
+        sys.imu_pitch_x10 = 45;
+    }
+    assert!(
+        !shell.needs_render(&reg),
+        "perf/IMU counters must NOT wake GPU when debug_hud == false"
+    );
+
+    // Restore exact telemetry for visual verification and open Music app
+    {
+        let sys = shell.system_mut();
+        sys.fps_x10 = 512;
+        sys.perf_build_us = 4_800;
+        sys.perf_gpu_us = 3_600;
+        sys.perf_pack_us = 4_000;
+        sys.perf_scan_us = 10_700;
+        sys.perf_replayed = true;
+        sys.perf_atlas_hits = 1_420;
+        sys.perf_atlas_misses = 24;
+        sys.perf_atlas_evicts = 0;
+        sys.imu_yaw_x10 = 123;
+        sys.imu_pitch_x10 = -42;
+    }
+    reg.pending_cmd = Some(ShellCmd::OpenApp {
+        app: AppId::Music,
+        anchor: (VIEWPORT_CX, VIEWPORT_CY),
+    });
+    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+    step_and_render(&mut shell, &mut reg, &mut backend, 30, 0.016);
+    let _ = shell.drain_outbound();
+
+    // ToggleDebugHud via Settings app -> flips true, emits SyncSettings, marks dirty
+    reg.pending_cmd = Some(ShellCmd::UpdateSetting(SettingDelta::ToggleDebugHud));
+    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+    assert!(shell.system().debug_hud);
+    assert!(shell.settings_sync().debug_hud);
+    assert!(shell.needs_render(&reg));
+    let out = shell.drain_outbound();
+    assert!(out.contains(&ShellOutbound::SyncSettings(shell.settings_sync())));
+
+    // Render and verify top-left pill + exact 2 ASCII-only lines drawn LAST on depth::ELEVATED
+    backend.fill_rects.clear();
+    backend.text_draws.clear();
+    {
+        let mut painter = StereoPainter::new(&mut backend);
+        shell.render(&mut painter, &mut reg);
+    }
+    let last_rect = backend
+        .fill_rects
+        .last()
+        .copied()
+        .expect("debug HUD matte pill must be drawn");
+    assert_eq!(last_rect.0, RectF::new(6.0, 4.0, 248.0, 26.0));
+    assert!((last_rect.1 - 4.0).abs() < 1e-4);
+    assert_eq!(last_rect.2, luma::BG);
+    assert_eq!(last_rect.3, 180);
+    assert!((last_rect.4 - depth::ELEVATED).abs() < 1e-4);
+
+    assert!(backend.text_draws.len() >= 2);
+    let l1 = &backend.text_draws[backend.text_draws.len() - 2];
+    let l2 = &backend.text_draws[backend.text_draws.len() - 1];
+    assert_eq!(l1.0, "51.2FPS B4.8 G3.6 P4.0 S10.7 R1");
+    assert!((l1.1 - 11.0).abs() < 1e-4 && (l1.2 - 11.5).abs() < 1e-4);
+    assert_eq!(l2.0, "Mus ATL 1420/24/0 IMU +12,-4 86%");
+    assert!((l2.1 - 11.0).abs() < 1e-4 && (l2.2 - 23.0).abs() < 1e-4);
+    assert!(l1.0.is_ascii() && l2.0.is_ascii());
+
+    // When debug_hud == true, sub-quantization jitter does NOT wake static scenes...
+    assert!(!shell.needs_render(&reg));
+    shell.system_mut().perf_build_us = 4_950; // same / 500 bucket (9)
+    shell.system_mut().imu_yaw_x10 = 124; // same / 5 bucket (24)
+    assert!(!shell.needs_render(&reg));
+    // ...while meaningful changes DO refresh the HUD!
+    shell.system_mut().fps_x10 = 584;
+    assert!(shell.needs_render(&reg));
+    step_and_render(&mut shell, &mut reg, &mut backend, 1, 0.016);
+    assert!(!shell.needs_render(&reg));
+
+    // SetDebugHud(false) via SettingDelta disables HUD and syncs to phone
+    let _ = shell.drain_outbound();
+    reg.pending_cmd = Some(ShellCmd::UpdateSetting(SettingDelta::SetDebugHud(false)));
+    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+    assert!(!shell.system().debug_hud);
+    let out_off = shell.drain_outbound();
+    assert!(out_off.contains(&ShellOutbound::SyncSettings(shell.settings_sync())));
+
+    // Inbound SettingsSync enables debug_hud cleanly WITHOUT echoing SyncSettings back!
+    let mut incoming = shell.settings_sync();
+    incoming.debug_hud = true;
+    shell.on_system_message(SystemMessage::SettingsSync(incoming), &mut reg);
+    assert!(shell.system().debug_hud);
+    let out_in = shell.drain_outbound();
+    assert!(!out_in
+        .iter()
+        .any(|ev| matches!(ev, ShellOutbound::SyncSettings(_))));
+
+    // Debug HUD hides cleanly during PowerState::Off sleep collapse, and appears in Glance!
+    shell.sleep(false);
+    backend.text_draws.clear();
+    {
+        let mut painter = StereoPainter::new(&mut backend);
+        shell.render(&mut painter, &mut reg);
+    }
+    assert!(
+        !backend.text_draws.iter().any(|(t, ..)| t.contains("FPS")),
+        "Debug HUD must not render while PowerState::Off"
+    );
+
+    step_and_render(&mut shell, &mut reg, &mut backend, 30, 0.016);
+    shell.wake_to_glance();
+    backend.text_draws.clear();
+    {
+        let mut painter = StereoPainter::new(&mut backend);
+        shell.render(&mut painter, &mut reg);
+    }
+    assert!(
+        backend.text_draws.iter().any(|(t, ..)| t.contains("FPS")),
+        "Debug HUD must render in PowerState::Glance when enabled"
+    );
+}
+
+#[test]
+fn long_press_and_close_app_return_to_hub_invokes_on_enter_hub() {
+    let mut reg = MockRegistry::default();
+    let mut shell = OrangeShell::new_active(&mut reg);
+
+    // 1. Open Music from Hub -> on_exit(Hub), on_enter(Music)
+    reg.entered.clear();
+    reg.exited.clear();
+    reg.pending_cmd = Some(ShellCmd::OpenApp {
+        app: AppId::Music,
+        anchor: (180.0, 110.0),
+    });
+    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+    assert_eq!(shell.active_app(), AppId::Music);
+    assert_eq!(reg.exited, vec![AppId::Hub]);
+    assert_eq!(reg.entered, vec![AppId::Music]);
+
+    // Long-press exit from Music -> MUST call on_exit(Music) AND on_enter(AppId::Hub)!
+    reg.entered.clear();
+    reg.exited.clear();
+    shell.handle_input(ShellInput::CrownLongPressStart, &mut reg);
+    for _ in 0..60 {
+        shell.tick(0.016, &mut reg);
+    }
+    shell.handle_input(ShellInput::CrownLongPressEnd, &mut reg);
+    assert_eq!(shell.active_app(), AppId::Hub);
+    assert_eq!(reg.exited, vec![AppId::Music]);
+    assert_eq!(
+        reg.entered,
+        vec![AppId::Hub],
+        "Long-press return to Hub MUST invoke registry.on_enter(AppId::Hub) so HubApp resets focus to Center Clock"
+    );
+
+    // 2. Handoff StartNav -> Long-press End Handoff -> MUST call on_exit(Nav) AND on_enter(AppId::Hub)!
+    shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::StartNav), &mut reg);
+    assert_eq!(shell.active_app(), AppId::Nav);
+    reg.entered.clear();
+    reg.exited.clear();
+    shell.handle_input(ShellInput::CrownLongPressStart, &mut reg);
+    for _ in 0..60 {
+        shell.tick(0.016, &mut reg);
+    }
+    shell.handle_input(ShellInput::CrownLongPressEnd, &mut reg);
+    assert_eq!(shell.active_app(), AppId::Hub);
+    assert_eq!(reg.exited, vec![AppId::Nav]);
+    assert_eq!(reg.entered, vec![AppId::Hub]);
+
+    // 3. Open Settings -> ShellCmd::CloseApp -> MUST call on_exit(Settings) AND on_enter(AppId::Hub)!
+    reg.pending_cmd = Some(ShellCmd::OpenApp {
+        app: AppId::Settings,
+        anchor: (360.0, 110.0),
+    });
+    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+    assert_eq!(shell.active_app(), AppId::Settings);
+    reg.entered.clear();
+    reg.exited.clear();
+    reg.pending_cmd = Some(ShellCmd::CloseApp);
+    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+    assert_eq!(shell.active_app(), AppId::Hub);
+    assert_eq!(reg.exited, vec![AppId::Settings]);
+    assert_eq!(reg.entered, vec![AppId::Hub]);
 }

@@ -464,7 +464,6 @@ impl HubApp {
         painter: &mut StereoPainter<'_, B>,
         sys: &SystemSnapshot,
         focus_spring: f32,
-        reveal_01: f32,
         hits: &mut HitTable<32>,
     ) {
         let tr = self.camera.project_item(0.0, 0.0, focus_spring);
@@ -512,8 +511,9 @@ impl HubApp {
         let colon_alpha = 255u8;
         let date_luma = luma::lerp_luma(luma::SUBTLE, luma::TEXT, tr.focus_01);
 
-        // Live nav/music hint is shown cleanly underneath when not in airy light_home resting mode.
-        let show_live_hint = tr.focus_01 > 0.25 && (!sys.light_home || reveal_01 > 0.25);
+        // Always show an active live nav/music hint cleanly beneath the focused Center Clock,
+        // including at rest in `light_home` mode (while surrounding app icons stay whisper-faint).
+        let show_live_hint = tr.focus_01 > 0.25;
         let live_hint: Option<(Icon, &str)> = if show_live_hint {
             if !sys.live_nav_hint.is_empty() {
                 Some((Icon::AppNav, sys.live_nav_hint.as_str()))
@@ -834,13 +834,9 @@ impl OrangeApp for HubApp {
     fn on_enter(&mut self, sys: &SystemSnapshot) {
         self.sync_sys(sys);
         self.stepped_in_imu = false;
-        let node = HUB_NODES[self.focused_index];
-        self.camera.focus_on(node.world_x, node.world_y);
-        if self.has_imu_pose {
-            self.camera
-                .recenter_imu(self.unwrapped_imu_yaw, self.last_imu_pitch);
-            self.crown_hold_pose = Some((self.last_imu_yaw, self.last_imu_pitch));
-        }
+        // Always reset focus back to the Center Clock on re-entry so an accidental tap or nod
+        // immediately after returning home never re-opens the previous app.
+        self.recenter_to_clock();
     }
 
     fn on_exit(&mut self) {
@@ -979,7 +975,6 @@ impl OrangeApp for HubApp {
                 painter,
                 sys,
                 focus_springs[CLOCK_NODE_INDEX],
-                reveal_01,
                 hits,
             );
         }
@@ -995,7 +990,6 @@ impl OrangeApp for HubApp {
                 painter,
                 sys,
                 focus_springs[CLOCK_NODE_INDEX],
-                reveal_01,
                 hits,
             );
         } else {

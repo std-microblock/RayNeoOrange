@@ -8,7 +8,7 @@
 //! Message tags:
 //! - `0x01`: [`ClockSync`] (Phone -> Glasses, 10 bytes total)
 //! - `0x02`: [`PhoneState`] (Phone -> Glasses, 6 bytes total)
-//! - `0x03`: [`SettingsSync`] (Phone -> Glasses, 9 bytes total)
+//! - `0x03`: [`SettingsSync`] (Phone <-> Glasses, 9 or 10 bytes total; optional trailing `debug_hud`)
 //! - `0x04`: [`HandoffCmd`] (Phone -> Glasses, 3 bytes total)
 //! - `0x05`: [`GlassesStatus`] (Glasses -> Phone, 10 bytes total)
 
@@ -75,7 +75,7 @@ impl WakeMode {
     }
 }
 
-/// Glasses display / UX / gesture settings synchronized from Phone (`tag = 0x03`).
+/// Glasses display / UX / gesture settings synchronized between Phone and Glasses (`tag = 0x03`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettingsSync {
     pub wake_mode: WakeMode,
@@ -85,6 +85,8 @@ pub struct SettingsSync {
     pub light_home: bool,
     pub tap_sensitivity: u8,
     pub wake_angle_deg: u8,
+    /// Optional top-left real-time FPS / GPU / Atlas / IMU debug overlay toggle (wire byte 10).
+    pub debug_hud: bool,
 }
 
 /// Cross-device continuity / handoff command from Phone to Glasses (`tag = 0x04`).
@@ -173,6 +175,7 @@ impl SystemMessage {
                 w.write_bool(m.light_home)?;
                 w.write_u8(m.tap_sensitivity)?;
                 w.write_u8(m.wake_angle_deg)?;
+                w.write_bool(m.debug_hud)?;
             }
             Self::HandoffCmd(cmd) => {
                 w.write_u8(TAG_HANDOFF_CMD)?;
@@ -216,15 +219,30 @@ impl SystemMessage {
                 screen_on: r.read_bool()?,
                 rssi_dbm: r.read_i8()?,
             })),
-            TAG_SETTINGS_SYNC => Ok(Self::SettingsSync(SettingsSync {
-                wake_mode: WakeMode::from_u8(r.read_u8()?)?,
-                distance_preset: r.read_u8()?,
-                brightness: r.read_u8()?,
-                parallax_pct: r.read_u8()?,
-                light_home: r.read_bool()?,
-                tap_sensitivity: r.read_u8()?,
-                wake_angle_deg: r.read_u8()?,
-            })),
+            TAG_SETTINGS_SYNC => {
+                let wake_mode = WakeMode::from_u8(r.read_u8()?)?;
+                let distance_preset = r.read_u8()?;
+                let brightness = r.read_u8()?;
+                let parallax_pct = r.read_u8()?;
+                let light_home = r.read_bool()?;
+                let tap_sensitivity = r.read_u8()?;
+                let wake_angle_deg = r.read_u8()?;
+                let debug_hud = match r.read_bool() {
+                    Ok(v) => v,
+                    Err(ProtoError::UnexpectedEof) => false,
+                    Err(e) => return Err(e),
+                };
+                Ok(Self::SettingsSync(SettingsSync {
+                    wake_mode,
+                    distance_preset,
+                    brightness,
+                    parallax_pct,
+                    light_home,
+                    tap_sensitivity,
+                    wake_angle_deg,
+                    debug_hud,
+                }))
+            }
             TAG_HANDOFF_CMD => Ok(Self::HandoffCmd(HandoffCmd::from_u8(r.read_u8()?)?)),
             TAG_GLASSES_STATUS => Ok(Self::GlassesStatus(GlassesStatus {
                 screen_on: r.read_bool()?,

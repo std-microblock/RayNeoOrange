@@ -1629,7 +1629,7 @@ fn draw_lite_junction_banner<B: RenderBackend>(
     );
 }
 
-/// Render calm, zero-power idle state after `NavMessage::Stop`.
+/// Render calm, zero-power idle state after `NavMessage::Stop` in demo-capable builds.
 pub fn render_idle<B: RenderBackend>(painter: &mut StereoPainter<'_, B>) {
     painter.with_abs_depth(depth::SURFACE, |p| {
         p.draw_icon(Icon::NavCompass, VIEWPORT_CX, 92.0, 28.0, 0.0, luma::DIM, 200);
@@ -1644,6 +1644,31 @@ pub fn render_idle<B: RenderBackend>(painter: &mut StereoPainter<'_, B>) {
         );
         p.draw_text(
             "等待手机高德导航 · 按压表冠预览演示",
+            VIEWPORT_CX,
+            148.0,
+            12,
+            luma::DIM,
+            170,
+            TextAlign::Center,
+        );
+    });
+}
+
+/// Render calm, zero-power standby state when no phone navigation session is active.
+pub fn render_standby<B: RenderBackend>(painter: &mut StereoPainter<'_, B>) {
+    painter.with_abs_depth(depth::SURFACE, |p| {
+        p.draw_icon(Icon::NavCompass, VIEWPORT_CX, 92.0, 28.0, 0.0, luma::DIM, 200);
+        p.draw_text(
+            "未在导航",
+            VIEWPORT_CX,
+            126.0,
+            16,
+            luma::TEXT,
+            215,
+            TextAlign::Center,
+        );
+        p.draw_text(
+            "手机打开高德或百度导航后自动同步",
             VIEWPORT_CX,
             148.0,
             12,

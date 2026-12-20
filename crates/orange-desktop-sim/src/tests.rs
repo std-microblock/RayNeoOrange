@@ -959,6 +959,7 @@ fn bidirectional_local_settings_sync_emits_without_echo_loop() {
         light_home: false,
         tap_sensitivity: 2,
         wake_angle_deg: 24,
+        debug_hud: false,
     };
     shell.on_system_message(SystemMessage::SettingsSync(remote_sync), &mut apps);
     assert_eq!(shell.settings_sync(), remote_sync);

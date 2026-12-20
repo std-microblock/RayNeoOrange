@@ -727,8 +727,8 @@ fn light_home_keeps_surrounding_icons_very_faint_until_crown_or_head_turn() {
     assert_eq!(clock_alpha, 255);
     assert!(airy_frame.has_text("周日 · 12月20日"));
     assert!(
-        !airy_frame.has_text("七里香 · 周杰伦"),
-        "airy light_home resting clock omits extra live hint clutter"
+        airy_frame.has_text("七里香 · 周杰伦"),
+        "active live music hint must remain visible under the resting light_home clock"
     );
     assert!(
         !airy_frame.has_text("导航"),
@@ -978,4 +978,101 @@ fn hub_virtual_screen_wall_reanchoring_moves_back_immediately() {
         rev_tx > -115.0,
         "reversing +5° right off left wall must immediately pan right off Nav, got rev_tx={rev_tx}"
     );
+}
+
+#[test]
+fn on_enter_resets_focus_to_center_clock_and_targets_origin() {
+    let mut hub = HubApp::new();
+    let sys = SystemSnapshot::default();
+    let mut anim = DefaultAnimBank::new();
+    let mut cmds = ShellCmdQueue::new();
+
+    // Establish an IMU pose and focus Music (+148, -48) as if the user opened Music from Hub.
+    hub.on_input(
+        AppInput::ImuMotion {
+            yaw_deg: 10.0,
+            pitch_deg: -3.0,
+            roll_deg: 0.0,
+            yaw_rate_dps: 0.0,
+            pitch_rate_dps: 0.0,
+            dt_s: 1.0 / 60.0,
+        },
+        &sys,
+        &mut anim,
+        &mut cmds,
+    );
+    assert!(hub.focus_app(AppId::Music));
+    assert_eq!(hub.focused_app(), Some(AppId::Music));
+    for _ in 0..140 {
+        hub.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
+    let (pre_x, pre_y) = hub.camera().pan();
+    assert!((pre_x - 148.0).abs() < 0.05 && (pre_y - (-48.0)).abs() < 0.05);
+
+    // Returning to Hub via long-press invokes `on_enter`: MUST reset focus to Center Clock (0, 0).
+    hub.on_exit();
+    hub.on_enter(&sys);
+    assert_eq!(hub.focused_index(), CLOCK_NODE_INDEX);
+    assert_eq!(hub.focused_app(), None);
+    assert_eq!(hub.camera().target(), (0.0, 0.0));
+
+    // An immediate accidental tap or nod right after returning home must NOT re-open Music!
+    cmds.clear();
+    hub.on_input(AppInput::TempleTap, &sys, &mut anim, &mut cmds);
+    hub.on_input(AppInput::NodConfirm, &sys, &mut anim, &mut cmds);
+    assert!(
+        cmds.is_empty(),
+        "accidental tap/nod after returning to Hub must not re-open an app, got {cmds:?}"
+    );
+
+    // Steady IMU pose after re-entry must stay locked to (0, 0) rather than yanking back to Music.
+    for _ in 0..140 {
+        hub.on_input(
+            AppInput::ImuMotion {
+                yaw_deg: 10.0,
+                pitch_deg: -3.0,
+                roll_deg: 0.0,
+                yaw_rate_dps: 0.1,
+                pitch_rate_dps: 0.1,
+                dt_s: 1.0 / 60.0,
+            },
+            &sys,
+            &mut anim,
+            &mut cmds,
+        );
+        hub.tick(1.0 / 60.0, &sys, &mut anim, &mut cmds);
+    }
+    assert_eq!(hub.focused_index(), CLOCK_NODE_INDEX);
+    let (px, py) = hub.camera().pan();
+    assert!(px.abs() < 0.05 && py.abs() < 0.05, "expected settled origin, got ({px}, {py})");
+}
+
+#[test]
+fn light_home_displays_live_music_hint_immediately_at_rest() {
+    let mut hub = HubApp::new();
+    let mut sys = SystemSnapshot {
+        light_home: true,
+        ..SystemSnapshot::default()
+    };
+    let _ = sys.live_music_hint.push_str("♪ 晴天 - 周杰伦");
+    let mut anim = DefaultAnimBank::new();
+
+    hub.on_enter(&sys);
+    // Zero head movement and zero crown rotation: resting immediately on Center Clock.
+    let frame = settle_frames(&mut hub, &sys, &mut anim, 1);
+
+    assert!(
+        frame.has_text("♪ 晴天 - 周杰伦"),
+        "live music hint must render immediately at rest even when light_home == true"
+    );
+    assert!(
+        frame.find_icon(Icon::MusicNote).is_some(),
+        "live music note icon must render beside hint at rest in light_home"
+    );
+    // Surrounding app icons still remain whisper-faint until head turn or crown rotation.
+    let (_, _, _, _, nav_alpha, _) = frame
+        .find_icon(Icon::AppNav)
+        .expect("faint surrounding icon present");
+    assert!(nav_alpha < 35, "surrounding icons must stay faint, got {nav_alpha}");
+    assert!(!frame.has_text("导航"));
 }
