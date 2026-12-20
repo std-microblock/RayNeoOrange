@@ -4,6 +4,7 @@ import android.content.Context
 import com.rayneoorange.os.ble.GlassesBleClient
 import com.rayneoorange.os.nav.AmapRootLocRouteReader
 import com.rayneoorange.os.nav.AmapSdkMapEngine
+import com.rayneoorange.os.nav.AmapXposedBridge
 import com.rayneoorange.os.nav.GeoPoint
 import com.rayneoorange.os.nav.LocationFix
 import com.rayneoorange.os.nav.NavGeoMath
@@ -38,6 +39,7 @@ data class AmapTopPageInfo(
     val pageClass: String,
     val pageUrl: String,
     val pageObjAddr: String = "",
+    val pageParamsAddr: String = "",
 )
 
 /**
@@ -150,6 +152,7 @@ class AmapNavCollector(
             "carnavi", "footnavi", "ridenavi", "walknavi", "busnavi", "motornavi",
             "elecbikenavi", "arnavi", "trucknavi", "energynavi", "lightnavi",
             "navi_page", "navipage", "routeguide", "drive_navi",
+            "aiexplorer", "amap_bundle_kaleidoscope",
             "amap_bundle_footnavi", "amap_bundle_ridenavi", "amap_bundle_busnavi",
             "amap_bundle_drive/src/car/navi", "amap_bundle_drive/src/motor/navi",
             "amap_bundle_drive/src/truck/navi", "amap_bundle_drive/src/energy/navi",
@@ -435,8 +438,14 @@ class AmapNavCollector(
             ).firstOrNull { !it.isNullOrBlank() && it != "null" }?.trim().orEmpty()
 
             val pageObjAddr = pageObj?.optString("\$addr", "").orEmpty().trim()
+            val pageParamsAddr = metaObj?.optJSONObject("j")?.optString("\$addr", "").orEmpty().trim()
             if (pageClass.isBlank() && pageUrl.isBlank()) return null
-            return AmapTopPageInfo(pageClass = pageClass, pageUrl = pageUrl, pageObjAddr = pageObjAddr)
+            return AmapTopPageInfo(
+                pageClass = pageClass,
+                pageUrl = pageUrl,
+                pageObjAddr = pageObjAddr,
+                pageParamsAddr = pageParamsAddr,
+            )
         }
 
         /**
@@ -1288,6 +1297,8 @@ class AmapNavCollector(
         context?.let { AmapSdkMapEngine(it, onLog) }
     private val compassProvider: PhoneCompassProvider? =
         context?.let { PhoneCompassProvider(it) }
+    private val xposedBridge: AmapXposedBridge? =
+        context?.let { AmapXposedBridge(it, onLog).apply { register() } }
 
     private val _liveActive = MutableStateFlow(false)
     val liveActive: StateFlow<Boolean> = _liveActive.asStateFlow()
@@ -1332,6 +1343,14 @@ class AmapNavCollector(
         foregroundActivity: String?,
     ): Boolean {
         if (!isSupportedNavPackage(foregroundPackage)) return false
+        // Priority 0: UI-independent native Amap route pushed by embedded LSPosed module
+        val xposedState = xposedBridge?.state?.value
+        if (foregroundPackage == PKG_AMAP && xposedState != null &&
+            xposedState.active && xposedState.routePoints.size >= 2
+        ) {
+            onLog("[Nav] 贴耳检测命中 LSPosed 原生路径: pathId=${xposedState.pathId} (${xposedState.routePoints.size}点)")
+            return true
+        }
         if (isExplicitNavigationActivity(foregroundActivity)) return true
         if (isExplicitNonNavActivity(foregroundActivity)) return false
 
@@ -1353,11 +1372,12 @@ class AmapNavCollector(
                     false -> return false
                     null -> Unit
                 }
-                // Also accept active route/destination directly on Amap's live top page
+                // Also accept active route/destination directly on Amap's live top page / AJX PageBundle
                 val rootRoute = rootLocRouteReader?.readRouteFromTopNavPage(
                     pageObjAddr = topPage?.pageObjAddr,
                     pageClass = topPage?.pageClass.orEmpty(),
                     pageUrl = topPage?.pageUrl.orEmpty(),
+                    pageParamsAddr = topPage?.pageParamsAddr,
                 )
                 if (rootRoute != null && rootRoute.active) {
                     return true
@@ -1426,20 +1446,40 @@ class AmapNavCollector(
                 var emittedSummary: OrangeProtocol.NavSummary? = null
                 var emittedFrame: OrangeProtocol.NavVectorFrame? = null
 
+                // 0. Priority 0: UI-independent native Amap route & location from embedded LSPosed hook
+                //    Directly consumes Amap's exact pre-planned polyline vertices — NEVER re-routes!
+                val xposed = xposedBridge?.state?.value
+                val hasNativeXposedRoute = xposed != null && xposed.routePoints.size >= 2 &&
+                    (xposed.active || (now - xposed.lastRouteAtMs) < 30 * 60_000L)
+                if (xposed?.location != null && (now - xposed.lastLocationAtMs) < 8_000L) {
+                    val trueHeading = resolveTrueHeadingDeg(xposed.location)
+                    cachedLocation = xposed.location.copy(headingDeg = trueHeading)
+                    _currentLocation.value = cachedLocation
+                }
+                if (hasNativeXposedRoute && xposed != null) {
+                    cachedRoutePoints = xposed.routePoints
+                    cachedRouteSteps = xposed.steps
+                    cachedDestination = xposed.routePoints.lastOrNull()
+                    cachedRouteSourceLabel = "高德原生路径 (${xposed.routePoints.size}点) + SDK 地图"
+                    _activeRoutePoints.value = cachedRoutePoints
+                }
+
                 // 1. Read real ego location (Root Amap memory -> System GPS GCJ-02) + fuse phone compass true heading
                 val pollPeriod = if (hadActiveNav) ARTSEEK_ACTIVE_POLL_TICKS else ARTSEEK_IDLE_POLL_TICKS
                 val shouldPollRoot = forceResync || tick == 0 || (tick % pollPeriod == 0)
 
                 if (shouldPollRoot && rootLocRouteReader != null) {
-                    val rawFix = rootLocRouteReader.readCurrentLocation(useRoot)
-                    if (rawFix != null) {
-                        val trueHeading = resolveTrueHeadingDeg(rawFix)
-                        cachedLocation = rawFix.copy(headingDeg = trueHeading)
-                        _currentLocation.value = cachedLocation
+                    if (xposed?.location == null || (now - xposed.lastLocationAtMs) >= 8_000L) {
+                        val rawFix = rootLocRouteReader.readCurrentLocation(useRoot)
+                        if (rawFix != null) {
+                            val trueHeading = resolveTrueHeadingDeg(rawFix)
+                            cachedLocation = rawFix.copy(headingDeg = trueHeading)
+                            _currentLocation.value = cachedLocation
+                        }
                     }
 
-                    // 2. Check Amap PageStack top page + extract ONLY current route / destination from Root
-                    if (useRoot && artSeekClient.ensureConnected()) {
+                    // 2. Fallback when LSPosed native route is not yet active: check Amap PageStack + Route
+                    if (!hasNativeXposedRoute && useRoot && artSeekClient.ensureConnected()) {
                         val topPage = queryAmapTopPage()
                         val pageClassState = classifyAmapTopPage(topPage)
                         if (pageClassState == false) {
@@ -1453,6 +1493,7 @@ class AmapNavCollector(
                                 pageObjAddr = topPage?.pageObjAddr,
                                 pageClass = topPage?.pageClass.orEmpty(),
                                 pageUrl = topPage?.pageUrl.orEmpty(),
+                                pageParamsAddr = topPage?.pageParamsAddr,
                             )
                             if (rootRoute != null && rootRoute.active) {
                                 cachedTravelMode = rootRoute.travelMode

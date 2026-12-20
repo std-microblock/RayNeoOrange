@@ -130,6 +130,78 @@ class AmapRootLocRouteReader(
         }
 
         /**
+         * Parses Amap AJX3 `PageBundle.mMap` (`ArrayMap.mArray` key-value pairs) containing `"jsData"`
+         * (used by Amap 17.x `AIExplorer.page.js`, Foot/Ride/Car AJX3 navigation pages) into a
+         * [RootRouteSnapshot] with exact GCJ-02 destination coordinates and travel mode.
+         */
+        internal fun parseRouteFromAjxBundleMap(
+            mapDumpJson: JSONObject,
+            pageClassHint: String = "",
+            pageUrlHint: String = "",
+        ): RootRouteSnapshot? {
+            if (mapDumpJson.has("ok") && !mapDumpJson.optBoolean("ok", false)) return null
+            val data = mapDumpJson.optJSONObject("data") ?: mapDumpJson
+            val mArray = data.optJSONArray("mArray") ?: return null
+            var jsDataRaw: String? = null
+            var bundleUrl: String = pageUrlHint
+            var i = 0
+            while (i + 1 < mArray.length()) {
+                val key = mArray.optString(i, "")
+                if (key == "jsData") {
+                    jsDataRaw = mArray.optString(i + 1, "").takeIf { it.isNotBlank() && it != "null" }
+                } else if (key == "url" && bundleUrl.isBlank()) {
+                    bundleUrl = mArray.optString(i + 1, "").takeIf { it != "null" }.orEmpty()
+                }
+                i += 2
+            }
+            if (jsDataRaw.isNullOrBlank()) return null
+            return parseRouteFromAjxJsData(jsDataRaw, pageClassHint, bundleUrl)
+        }
+
+        internal fun parseRouteFromAjxJsData(
+            jsDataRaw: String,
+            pageClassHint: String = "",
+            pageUrlHint: String = "",
+        ): RootRouteSnapshot? {
+            val js = runCatching { JSONObject(jsDataRaw) }.getOrNull() ?: return null
+            val fromStr = js.optString("from", "").lowercase()
+            val combinedHint = "$pageClassHint $pageUrlHint $fromStr".lowercase()
+            val travelMode = when {
+                combinedHint.contains("foot") || combinedHint.contains("walk") -> NavTravelMode.WALK
+                combinedHint.contains("ride") || combinedHint.contains("bike") || combinedHint.contains("elec") -> NavTravelMode.RIDE
+                else -> NavTravelMode.DRIVE
+            }
+
+            // `pointInfo` may be a nested JSON string OR a JSONObject
+            val pointInfoObj: JSONObject? = when (val pi = js.opt("pointInfo")) {
+                is JSONObject -> pi
+                is String -> runCatching { JSONObject(pi) }.getOrNull()
+                else -> null
+            }
+
+            val endObj = pointInfoObj?.optJSONObject("endPoint")
+                ?: js.optJSONObject("endPoint")
+                ?: js.optJSONObject("endPoi")
+                ?: js.optJSONObject("toPoi")
+                ?: js.optJSONObject("toPOI")
+                ?: return null
+
+            val destPt = extractGeoPoint(endObj)
+                ?: endObj.optJSONObject("point")?.let { extractGeoPoint(it) }
+                ?: return null
+            val destName = endObj.optString("name", "").trim()
+
+            return RootRouteSnapshot(
+                active = true,
+                points = emptyList(),
+                destination = destPt,
+                destinationName = destName,
+                travelMode = travelMode,
+                sourceDetail = if (destName.isNotBlank()) "高德导航 -> $destName" else "高德 AJX 导航目的地",
+            )
+        }
+
+        /**
          * Extracts active navigation destination / route geometry directly from an ArtSeek `dumpobj`
          * of Amap's live top navigation page (e.g. `AjxRouteCarNaviPage`, `AjxFootNaviPage`,
          * `AjxRideNaviPage`), reading verified `toPOI` / `mSharedEndPOI` / `lastPoint` `GeoPoint`
@@ -420,8 +492,32 @@ class AmapRootLocRouteReader(
         pageObjAddr: String?,
         pageClass: String = "",
         pageUrl: String = "",
+        pageParamsAddr: String? = null,
     ): RootRouteSnapshot? {
-        if (!pageObjAddr.isNullOrBlank() && artSeekClient.ensureConnected()) {
+        if (!artSeekClient.ensureConnected()) return null
+
+        // 1. Primary for Amap 17.x AJX3 navigation pages (`AIExplorer.page.js`, Foot/Ride/Car AJX3):
+        //    PageParams (`a.j`) -> `b.CUSCTOM_BUNDLE.mMap` (`ArrayMap`) -> `"jsData"` JSON!
+        if (!pageParamsAddr.isNullOrBlank()) {
+            val paramsDump = artSeekClient.dumpobj(PKG_AMAP, pageParamsAddr, depth = 3).getOrNull()
+            val mMapAddr = paramsDump
+                ?.optJSONObject("data")
+                ?.optJSONObject("b")
+                ?.optJSONObject("CUSCTOM_BUNDLE")
+                ?.optJSONObject("mMap")
+                ?.optString("\$addr", "")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (mMapAddr != null) {
+                val mapDump = artSeekClient.dumpobj(PKG_AMAP, mMapAddr, depth = 2).getOrNull()
+                if (mapDump != null) {
+                    parseRouteFromAjxBundleMap(mapDump, pageClass, pageUrl)?.let { return it }
+                }
+            }
+        }
+
+        // 2. Native navigation page object (`AjxRouteCarNaviPage.toPOI` / `lastPoint`)
+        if (!pageObjAddr.isNullOrBlank()) {
             val dump = artSeekClient.dumpobj(PKG_AMAP, pageObjAddr, depth = 3).getOrNull()
             if (dump != null) {
                 parseRouteFromNavPageDump(dump, pageClass, pageUrl)?.let { return it }

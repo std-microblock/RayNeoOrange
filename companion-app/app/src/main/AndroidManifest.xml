@@ -58,6 +58,20 @@
         android:theme="@style/Theme.RayNeoOrangeOS"
         android:usesCleartextTraffic="true">
 
+        <!-- Embedded LSPosed / Xposed module for UI-independent native Amap route & location extraction -->
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="RayNeoOrange 高德原生路径读取模块：直接读取高德引擎规划的完整路径点与实时定位（与界面无关）" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="93" />
+        <meta-data
+            android:name="xposedscope"
+            android:resource="@array/xposed_scope" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

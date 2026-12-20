@@ -207,6 +207,47 @@ class NavGeoAndRootReaderTest {
             """.trimIndent(),
         )
         assertEquals("0x44e0a30", com.rayneoorange.os.root.AmapNavCollector.extractTopPageAddrFromPageStackQuery(ctxDump))
+
+        // Real Amap 17.00 AIExplorer.page.js CUSCTOM_BUNDLE.mMap jsData
+        val ajxMapDump = JSONObject(
+            """
+            {
+              "ok": true,
+              "data": {
+                "mArray": [
+                  "url", "path://amap_bundle_kaleidoscope/src/kaleidoscope/page/AIExplorer.page.js",
+                  "jsData", "{\"from\":\"footResult\",\"isAIExplorer\":\"1\",\"pointInfo\":\"{\\\"startPoint\\\":{\\\"lon\\\":120.18088,\\\"lat\\\":30.273954},\\\"endPoint\\\":{\\\"name\\\":\\\"毛源昌眼镜(体育场路店)\\\",\\\"lon\\\":120.1804076,\\\"lat\\\":30.2704256}}\",\"showNaviSetting\":\"true\"}"
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+        val parsedRoute = AmapRootLocRouteReader.parseRouteFromAjxBundleMap(
+            ajxMapDump,
+            pageUrlHint = "path://amap_bundle_kaleidoscope/src/kaleidoscope/page/AIExplorer.page.js",
+        )
+        assertNotNull(parsedRoute)
+        assertTrue(parsedRoute!!.active)
+        assertEquals(NavTravelMode.WALK, parsedRoute.travelMode)
+        assertEquals("毛源昌眼镜(体育场路店)", parsedRoute.destinationName)
+        assertEquals(30.2704256, parsedRoute.destination!!.lat, 1e-5)
+        assertEquals(120.1804076, parsedRoute.destination!!.lng, 1e-5)
+    }
+
+    @Test
+    fun `AmapXposedBridge decodes native double coords array and step actions accurately`() {
+        val raw = doubleArrayOf(30.273954, 120.18088, 30.272500, 120.18065, 30.270426, 120.180408)
+        val pts = AmapXposedBridge.parseCoordsArray(raw)
+        assertEquals(3, pts.size)
+        assertEquals(30.273954, pts[0].lat, 1e-6)
+        assertEquals(120.180408, pts[2].lng, 1e-6)
+
+        val steps = AmapXposedBridge.parseStepsJson(
+            """[{"lat":30.2725,"lng":120.18065,"action":2,"road":"体育场路"}]""",
+        )
+        assertEquals(1, steps.size)
+        assertEquals(OrangeProtocol.Maneuver.TURN_RIGHT, steps[0].maneuver)
+        assertEquals("体育场路", steps[0].roadName)
     }
 
     @Test
