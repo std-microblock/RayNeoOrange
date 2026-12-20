@@ -33,7 +33,7 @@ import time
 import zlib
 
 ROOT = Path(r"d:\RayNeoOrange")
-RUST_ROOT = ROOT / "RayNeoOrange"
+RUST_ROOT = ROOT / "firmware"
 LOCAL = ROOT / "emulator/.local"
 BASE_BOOT2_OUT = LOCAL / "runs/verify-mux-10813/boot2-stock-confirm/out"
 DUAL_AP = RUST_ROOT / "target/orange-10813-dual/nuttx_ap.bin"

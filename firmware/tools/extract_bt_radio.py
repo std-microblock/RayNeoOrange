@@ -34,7 +34,7 @@ def main():
     parser.add_argument(
         '--out',
         type=Path,
-        default=Path(r'd:\RayNeoOrange\RayNeoOrange\target\bt_radio.bin'),
+        default=Path(r'd:\RayNeoOrange\firmware\target\bt_radio.bin'),
     )
     args = parser.parse_args()
     extract(args.stock_ap, args.out)

@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 ROOT = Path(r"d:\RayNeoOrange")
-RUST_ROOT = ROOT / "RayNeoOrange"
+RUST_ROOT = ROOT / "firmware"
 LOCAL = ROOT / "emulator/.local"
 BASE_BOOT2_OUT = LOCAL / "runs/verify-mux-10813/boot2-stock-confirm/out"
 STOCK_813_AP = LOCAL / "firmware/strix-1.0.8.13/nuttx_ap.bin"

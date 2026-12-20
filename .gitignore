@@ -1,0 +1,38 @@
+# Local emulator, legacy companion app, stock firmware & temp files
+emulator/
+android-companion/
+.tmp-*/
+
+# Rust / Firmware build outputs
+target/
+firmware/target/
+firmware/crates/*/target/
+*.bin
+*.elf
+*.pgm
+*.log
+*.har
+
+# Android / Gradle build outputs & secrets
+companion-app/.gradle/
+companion-app/.kotlin/
+companion-app/build/
+companion-app/app/build/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+keystore.properties
+*.iml
+
+# Python
+**/__pycache__/
+*.pyc
+*.pyo
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
