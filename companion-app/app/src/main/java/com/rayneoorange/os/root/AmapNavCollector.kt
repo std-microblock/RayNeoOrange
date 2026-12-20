@@ -141,7 +141,7 @@ class AmapNavCollector(
         )
 
         private val EXPLICIT_NON_NAV_ACTIVITY_TOKENS = listOf(
-            "splashactivity", "searchactivity", "settingactivity", "settingsactivity",
+            "searchactivity", "settingactivity", "settingsactivity",
             "loginactivity", "webviewactivity", "mineactivity", "homeactivity",
             "routeplanactivity", "poilistactivity", "poidetailactivity", "favoractivity",
         )
@@ -284,6 +284,7 @@ class AmapNavCollector(
             val norm = activityName.trim().lowercase()
             if (isExplicitNonNavActivity(norm)) return false
             if (norm.endsWith(".newmapactivity") || norm == "newmapactivity" ||
+                norm.endsWith(".splashactivity") || norm == "splashactivity" ||
                 norm.endsWith(".mapsactivity") || norm == "mapsactivity" ||
                 norm.endsWith(".mapactivity") || norm == "mapactivity" ||
                 norm.endsWith(".mainactivity") || norm == "mainactivity"
@@ -306,10 +307,23 @@ class AmapNavCollector(
 
         /**
          * Extracts the live top `PageStack$b` address from an `artseek` `query` scanning
-         * `com.amap.pages.framework.PageStack`.
+         * `com.amap.pages.framework.PageStack` OR from a `dumpobj` containing a nested
+         * `com.amap.pages.framework.PageStack` (e.g. `NewMapActivity -> o -> d -> a`).
          */
         internal fun extractTopPageAddrFromPageStackQuery(queryJson: JSONObject): String? {
             if (queryJson.has("ok") && !queryJson.optBoolean("ok", false)) return null
+            val stackObj = findPageStackObject(queryJson.opt("data") ?: queryJson, maxDepth = 5)
+            if (stackObj != null) {
+                val base = stackObj.optJSONObject("fields") ?: stackObj
+                val entries = base.optJSONArray("d")
+                if (entries != null && entries.length() > 0) {
+                    for (i in entries.length() - 1 downTo 0) {
+                        val entry = entries.optJSONObject(i) ?: continue
+                        val addr = entry.optString("\$addr", "").trim()
+                        if (addr.isNotEmpty()) return addr
+                    }
+                }
+            }
             val stacks = ArrayList<JSONObject>()
             collectDumpedObjects(queryJson.opt("data"), stacks)
             for (stack in stacks) {
@@ -324,6 +338,78 @@ class AmapNavCollector(
                 }
             }
             return null
+        }
+
+        internal fun findPageStackObject(node: Any?, maxDepth: Int): JSONObject? {
+            if (node == null || maxDepth < 0) return null
+            when (node) {
+                is JSONObject -> {
+                    val cls = node.optString("\$class", node.optString("className", ""))
+                    if (cls == AMAP_PAGE_STACK_CLASS || cls.endsWith(".PageStack")) {
+                        return node
+                    }
+                    if (maxDepth > 0) {
+                        val keys = node.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            if (k.startsWith("$") || k == "meta" || k == "error") continue
+                            val child = node.opt(k)
+                            if (child is JSONObject || child is JSONArray) {
+                                findPageStackObject(child, maxDepth - 1)?.let { return it }
+                            }
+                        }
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length().coerceAtMost(16)) {
+                        findPageStackObject(node.opt(i), maxDepth - 1)?.let { return it }
+                    }
+                }
+            }
+            return null
+        }
+
+        internal fun extractNewMapActivityAddrFromRoots(rootsJson: JSONObject): String? {
+            if (rootsJson.has("ok") && !rootsJson.optBoolean("ok", false)) return null
+            val data = rootsJson.optJSONObject("data") ?: return null
+            val activities = data.optJSONArray("activities") ?: return null
+            var fallbackAddr: String? = null
+            for (i in 0 until activities.length()) {
+                val act = activities.optJSONObject(i) ?: continue
+                val cls = act.optString("className", "")
+                val addr = act.optString("addr", "").trim()
+                if (addr.isEmpty()) continue
+                if (cls == AMAP_MAIN_ACTIVITY || cls.endsWith(".NewMapActivity")) {
+                    if (act.optBoolean("resumed", false)) return addr
+                    if (fallbackAddr == null) fallbackAddr = addr
+                }
+            }
+            return fallbackAddr
+        }
+
+        internal fun extractMvpContextCandidateAddrs(activityDumpJson: JSONObject): List<String> {
+            if (activityDumpJson.has("ok") && !activityDumpJson.optBoolean("ok", false)) return emptyList()
+            val data = activityDumpJson.optJSONObject("data") ?: return emptyList()
+            val prioritized = ArrayList<String>(4)
+            // Known field names on Amap 17.00 / 17.03 (e.g. `o` = obfuscated MvpActivityContext, or explicit MvpActivityContext)
+            val preferredKeys = listOf("o", "mMvpActivityContext", "i", "mPageContext")
+            for (k in preferredKeys) {
+                val obj = data.optJSONObject(k) ?: continue
+                val addr = obj.optString("\$addr", "").trim()
+                if (addr.isNotEmpty()) prioritized += addr
+            }
+            val keys = data.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val obj = data.optJSONObject(k) ?: continue
+                val cls = obj.optString("\$class", "")
+                val addr = obj.optString("\$addr", "").trim()
+                if (addr.isEmpty() || addr in prioritized) continue
+                if (cls.contains("MvpActivityContext") || cls.contains("PageStack") || cls.contains("Pages")) {
+                    prioritized += addr
+                }
+            }
+            return prioritized
         }
 
         /**
@@ -1260,7 +1346,9 @@ class AmapNavCollector(
         if (settingsStore.state.value.artSeekAmapHookEnabled && artSeekClient.ensureConnected()) {
             if (pkg == PKG_AMAP) {
                 topPage = queryAmapTopPage()
-                when (classifyAmapTopPage(topPage)) {
+                val clsState = classifyAmapTopPage(topPage)
+                onLog("[Nav] 贴耳检测 PageStack: class=${topPage?.pageClass.orEmpty()} url=${topPage?.pageUrl.orEmpty()} -> $clsState")
+                when (clsState) {
                     true -> return true
                     false -> return false
                     null -> Unit
@@ -1731,7 +1819,48 @@ class AmapNavCollector(
         val sourceLabel: String,
     )
 
+    @Volatile private var cachedPageStackAddr: String? = null
+
     private suspend fun queryAmapTopPage(): AmapTopPageInfo? {
+        // Fast path 1: reuse cached PageStack address (1 dumpobj instead of full heap scan!)
+        val cachedAddr = cachedPageStackAddr
+        if (!cachedAddr.isNullOrBlank()) {
+            val stackDump = artSeekClient.dumpobj(PKG_AMAP, cachedAddr, depth = 1).getOrNull()
+            val topAddr = stackDump?.let { extractTopPageAddrFromPageStackQuery(it) }
+            if (topAddr != null) {
+                val topDump = artSeekClient.dumpobj(PKG_AMAP, topAddr, depth = 2).getOrNull()
+                val parsed = topDump?.let { parseAmapTopPageDump(it) }
+                if (parsed != null) return parsed
+            }
+            cachedPageStackAddr = null
+        }
+
+        // Fast path 2: traverse from `roots` -> `NewMapActivity` -> `MvpActivityContext` (`o`) -> `Pages.a` (`PageStack`)
+        // Works reliably on Android 15/16 HyperOS where heap `scan` misses CMC/AppImage regions!
+        val rootsJson = artSeekClient.roots(PKG_AMAP).getOrNull()
+        val actAddr = rootsJson?.let { extractNewMapActivityAddrFromRoots(it) }
+        if (actAddr != null) {
+            val actDump = artSeekClient.dumpobj(PKG_AMAP, actAddr, depth = 1).getOrNull()
+            val candidates = actDump?.let { extractMvpContextCandidateAddrs(it) }.orEmpty()
+            for (ctxAddr in candidates) {
+                val ctxDump = artSeekClient.dumpobj(PKG_AMAP, ctxAddr, depth = 3).getOrNull() ?: continue
+                val stackObj = findPageStackObject(ctxDump.opt("data") ?: ctxDump, maxDepth = 4)
+                if (stackObj != null) {
+                    val stackAddr = stackObj.optString("\$addr", "").trim()
+                    if (stackAddr.isNotEmpty()) {
+                        cachedPageStackAddr = stackAddr
+                    }
+                    val topAddr = extractTopPageAddrFromPageStackQuery(ctxDump)
+                    if (topAddr != null) {
+                        val topDump = artSeekClient.dumpobj(PKG_AMAP, topAddr, depth = 2).getOrNull()
+                        val parsed = topDump?.let { parseAmapTopPageDump(it) }
+                        if (parsed != null) return parsed
+                    }
+                }
+            }
+        }
+
+        // Fallback path 3: full heap scan for PageStack (works on Amap 17.03 / older ART)
         val stackSpec = ArtSeekWire.buildScanDumpQuerySpec(
             typePattern = AMAP_PAGE_STACK_CLASS,
             limit = 8,

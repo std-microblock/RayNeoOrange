@@ -165,6 +165,51 @@ class NavGeoAndRootReaderTest {
     }
 
     @Test
+    fun `SplashActivity alias is not rejected as non-nav and roots-to-PageStack finds nested stack on HyperOS`() {
+        // On Xiaomi HyperOS / Amap 17.00, SplashActivity is an activity-alias for NewMapActivity!
+        assertTrue(!com.rayneoorange.os.root.AmapNavCollector.isExplicitNonNavActivity("com.autonavi.map.activity.SplashActivity"))
+
+        val roots = JSONObject(
+            """
+            {
+              "ok": true,
+              "data": {
+                "activities": [
+                  {"addr": "0xa24a718", "className": "com.autonavi.map.activity.NewMapActivity", "resumed": true}
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals("0xa24a718", com.rayneoorange.os.root.AmapNavCollector.extractNewMapActivityAddrFromRoots(roots))
+
+        val ctxDump = JSONObject(
+            """
+            {
+              "ok": true,
+              "data": {
+                "${'$'}addr": "0x44e0950",
+                "${'$'}class": "il4",
+                "d": {
+                  "${'$'}addr": "0x44e09a0",
+                  "${'$'}class": "com.amap.pages.framework.Pages",
+                  "a": {
+                    "${'$'}addr": "0x44e09b0",
+                    "${'$'}class": "com.amap.pages.framework.PageStack",
+                    "d": [
+                      {"${'$'}addr": "0x44efcc0", "${'$'}class": "com.amap.pages.framework.PageStack${'$'}b"},
+                      {"${'$'}addr": "0x44e0a30", "${'$'}class": "com.amap.pages.framework.PageStack${'$'}b"}
+                    ]
+                  }
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals("0x44e0a30", com.rayneoorange.os.root.AmapNavCollector.extractTopPageAddrFromPageStackQuery(ctxDump))
+    }
+
+    @Test
     fun `protocol NavDisplayMode MAP_2D roundtrips cleanly`() {
         val msg = OrangeProtocol.NavMessage.Summary(
             OrangeProtocol.NavSummary(
