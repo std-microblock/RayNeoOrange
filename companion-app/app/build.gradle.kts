@@ -86,6 +86,14 @@ android {
         buildConfig = true
     }
 
+    packaging {
+        jniLibs {
+            // Keep bundled executables (libartseek_exec.so) extracted under nativeLibraryDir
+            // so root `su -c` can execute them directly without manual `adb push`.
+            useLegacyPackaging = true
+        }
+    }
+
     testOptions {
         unitTests.isReturnDefaultValues = true
     }

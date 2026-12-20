@@ -1,5 +1,6 @@
 package com.rayneoorange.os.root
 
+import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,6 +14,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.BufferedWriter
+import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.concurrent.TimeUnit
@@ -370,16 +372,29 @@ object ArtSeekWire {
 }
 
 /**
- * Native Root NDJSON IPC client wrapping `/data/local/tmp/.artseek/artseek` via `su`.
+ * Native Root NDJSON IPC client wrapping the bundled `libartseek_exec.so` binary (under
+ * `nativeLibraryDir`, with fallback to `/data/local/tmp/.artseek/artseek`) via `su`.
  * Maintains a persistent child process (`--idle-ms 0`) with auto-connect, throttled retry,
  * KernelSU output sanitization, and single-flight synchronized JSON line framing conforming
  * to live-verified `artseek v0.1.2`.
  */
 class ArtSeekClient(
+    private val bundledBinaryPath: String? = null,
+    private val defaultCacheDir: String = CACHE_DIR,
     private val onLog: (String) -> Unit = { Log.i(TAG, it) },
 ) {
+    constructor(
+        context: Context,
+        onLog: (String) -> Unit = { Log.i(TAG, it) },
+    ) : this(
+        bundledBinaryPath = File(context.applicationInfo.nativeLibraryDir, BUNDLED_LIB_NAME).absolutePath,
+        defaultCacheDir = File(context.noBackupFilesDir, "artseek").absolutePath,
+        onLog = onLog,
+    )
+
     companion object {
         private const val TAG = "RayNeoOrangeOS"
+        const val BUNDLED_LIB_NAME = "libartseek_exec.so"
         const val BINARY_PATH = "/data/local/tmp/.artseek/artseek"
         const val CACHE_DIR = "/data/local/tmp/.artseek"
         const val DEFAULT_RETRY_INTERVAL_MS: Long = 10_000L
@@ -565,8 +580,12 @@ class ArtSeekClient(
             return@withContext st
         }
 
-        // 2. Discover executable artseek binary across primary + fallback paths
-        val probeScript = FALLBACK_BINARY_PATHS.joinToString(" ; ") { p ->
+        // 2. Discover executable artseek binary (bundled APK jniLibs first, then fallback paths)
+        val candidatePaths = buildList {
+            bundledBinaryPath?.takeIf { it.isNotBlank() }?.let { add(it) }
+            addAll(FALLBACK_BINARY_PATHS)
+        }.distinct()
+        val probeScript = candidatePaths.joinToString(" ; ") { p ->
             "if [ -x \"$p\" ]; then echo \"FOUND:$p\"; exit 0; fi"
         } + " ; echo MISSING"
         val binCheck = runShellCheck("su", "-c", probeScript)?.let { ArtSeekWire.sanitizeLine(it) }
@@ -579,19 +598,20 @@ class ArtSeekClient(
             ?.takeIf { it.isNotEmpty() }
 
         if (foundPath == null) {
-            val st = ArtSeekStatus.MissingBinary(BINARY_PATH)
+            val expectedPath = bundledBinaryPath ?: BINARY_PATH
+            val st = ArtSeekStatus.MissingBinary(expectedPath)
             _status.value = st
-            log("Binary missing or not executable: $BINARY_PATH")
+            log("Binary missing or not executable: $expectedPath")
             return@withContext st
         }
 
         resolvedBinaryPath = foundPath
-        resolvedCacheDir = if (foundPath == BINARY_PATH) {
-            CACHE_DIR
-        } else {
-            foundPath.substringBeforeLast('/', CACHE_DIR).ifBlank { CACHE_DIR }
+        resolvedCacheDir = when {
+            foundPath == bundledBinaryPath -> defaultCacheDir
+            foundPath == BINARY_PATH -> CACHE_DIR
+            else -> foundPath.substringBeforeLast('/', defaultCacheDir).ifBlank { defaultCacheDir }
         }
-        val launchCmd = "$resolvedBinaryPath --cache-dir $resolvedCacheDir --idle-ms 0"
+        val launchCmd = "mkdir -p \"$resolvedCacheDir\" && exec \"$resolvedBinaryPath\" --cache-dir \"$resolvedCacheDir\" --idle-ms 0"
 
         // 3. Spawn persistent NDJSON daemon
         try {

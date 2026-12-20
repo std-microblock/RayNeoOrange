@@ -127,7 +127,7 @@ class OrangeApplication : Application() {
 
         settingsStore = OrangeSettingsStore(this)
         bleClient = GlassesBleClient(this) { line -> appendLog(line) }
-        artSeekClient = ArtSeekClient { line -> appendLog(line) }
+        artSeekClient = ArtSeekClient(this) { line -> appendLog(line) }
         powerController = RootPowerController(artSeekClient) { line -> appendLog(line) }
         navCollector = AmapNavCollector(bleClient, artSeekClient, settingsStore, appScope) { line -> appendLog(line) }
         musicCollector = MusicCollector(this, bleClient, artSeekClient, settingsStore, appScope) { line -> appendLog(line) }
