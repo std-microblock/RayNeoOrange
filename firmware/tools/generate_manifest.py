@@ -34,6 +34,11 @@ def main() -> None:
     parser.add_argument("--fast-json", type=Path, help="Path to orange-payload.json")
     parser.add_argument("--dual-ap", type=Path, help="Path to nuttx_ap.bin")
     parser.add_argument("--dual-info", type=Path, help="Path to OtaFileInfo.json")
+    parser.add_argument(
+        "--inherit-dual-from-url",
+        default="",
+        help="Optional existing manifest.json URL to inherit dualBundle from when --dual-ap is omitted",
+    )
     parser.add_argument("--companion-apk", type=Path, help="Path to RayNeoOrange-companion.apk")
     parser.add_argument("--out", type=Path, required=True, help="Output manifest.json path")
     args = parser.parse_args()
@@ -74,6 +79,15 @@ def main() -> None:
             dual_obj["otaInfoUrl"] = f"{base_url}/{args.dual_info.name}"
             dual_obj["otaInfo"] = json.loads(args.dual_info.read_text(encoding="utf-8"))
         manifest["dualBundle"] = dual_obj
+    elif args.inherit_dual_from_url:
+        import urllib.request
+        try:
+            with urllib.request.urlopen(args.inherit_dual_from_url, timeout=15) as resp:
+                prev = json.loads(resp.read().decode("utf-8"))
+                if isinstance(prev.get("dualBundle"), dict):
+                    manifest["dualBundle"] = prev["dualBundle"]
+        except Exception as exc:
+            print(f"Warning: could not inherit dualBundle from {args.inherit_dual_from_url}: {exc}")
 
     if args.companion_apk and args.companion_apk.exists():
         apk = args.companion_apk

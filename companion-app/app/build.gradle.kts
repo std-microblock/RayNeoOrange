@@ -47,8 +47,7 @@ android {
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                val f = java.io.File(releaseStoreFilePath!!)
-                storeFile = if (f.isAbsolute) f else rootProject.file(releaseStoreFilePath)
+                storeFile = rootProject.file(releaseStoreFilePath!!)
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword

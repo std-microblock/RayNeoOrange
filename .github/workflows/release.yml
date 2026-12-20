@@ -95,18 +95,24 @@ jobs:
             --changelog "${{ steps.meta.outputs.changelog }}" \
             --fast-payload dist/orange-payload.bin \
             --fast-json dist/orange-payload.json \
+            --inherit-dual-from-url "https://github.com/${{ github.repository }}/releases/latest/download/manifest.json" \
             --companion-apk dist/RayNeoOrange-companion.apk \
             --out dist/manifest.json
           cat dist/manifest.json
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: RayNeoOrange ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
-          files: |
-            dist/orange-payload.bin
-            dist/orange-payload.json
-            dist/RayNeoOrange-companion.apk
-            dist/manifest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "nuttx_ap.bin"; then
+            echo "Release $TAG already contains manually packed dual bundle (nuttx_ap.bin); skipping overwrite."
+            exit 0
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/orange-payload.bin dist/orange-payload.json dist/RayNeoOrange-companion.apk dist/manifest.json --clobber
+          else
+            gh release create "$TAG" dist/orange-payload.bin dist/orange-payload.json dist/RayNeoOrange-companion.apk dist/manifest.json \
+              --title "RayNeoOrange $TAG" \
+              --generate-notes
+          fi
