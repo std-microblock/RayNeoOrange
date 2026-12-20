@@ -1,38 +1,37 @@
-<div align="center">
+<p align="center">
+  <img src="assets/logo.svg" width="128" alt="RayNeoOrange" />
+</p>
 
-# RayNeoOrange
+<h1 align="center">RayNeoOrange</h1>
 
-Open-source custom OS & Android companion app for **RayNeo X3**.
+<p align="center">
+  <a href="https://github.com/std-microblock/RayNeoOrange/releases/latest">
+    <img src="https://img.shields.io/github/v/release/std-microblock/RayNeoOrange?label=Release&color=10b981&style=flat-square" alt="Release" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License: MIT" />
+  </a>
+</p>
 
-[![Release](https://img.shields.io/github/v/release/std-microblock/RayNeoOrange?label=Release&color=10b981)](https://github.com/std-microblock/RayNeoOrange/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-0ea5e9.svg)](LICENSE)
+<p align="center">
+  Modern third-party Rust firmware & companion app for RayNeo IO.
+</p>
 
-[简体中文](README.md) · **English**
+<p align="center">
+  <a href="README.md">简体中文</a> · <strong>English</strong>
+</p>
 
-<img src="./docs/screenshots/hero-waveguide.png" alt="RayNeoOrange" width="880" />
-
-</div>
+<p align="center">
+  <img src="./docs/screenshots/hero-waveguide.png" alt="RayNeoOrange Waveguide UI" width="840" />
+</p>
 
 ---
 
 - **60fps Waveguide UI**: Hub, 3D AR navigation, synced lyrics, Legado reader, and notifications.
-- **Dual-Boot & Fast OTA**: Coexists with stock Strix OS 1.0.8.13 with instant rollback and 5-second BLE updates.
-- **Zero-Friction Setup**: Companion app includes OOBE onboarding and GitHub auto-updates.
+- **Fail-Safe Dual-Boot**: Coexists with stock Strix OS 1.0.8.13 with rollback and 5-second BLE updates.
 
-## Screenshots
+<p align="center">
+  <img src="./docs/screenshots/app-glasses.png" alt="Companion App" width="260" />
+</p>
 
-| Hub | 3D Navigation |
-| :---: | :---: |
-| <img src="./docs/screenshots/glasses-hub.png" width="420" /> | <img src="./docs/screenshots/glasses-nav-3d.png" width="420" /> |
-
-| Lyrics | Reader |
-| :---: | :---: |
-| <img src="./docs/screenshots/glasses-music.png" width="420" /> | <img src="./docs/screenshots/glasses-reader.png" width="420" /> |
-
-<div align="center">
-<img src="./docs/screenshots/app-glasses.png" alt="Companion App" width="260" />
-</div>
-
-## Get Started
-
-Download `RayNeoOrange-companion.apk` from [Releases](https://github.com/std-microblock/RayNeoOrange/releases/latest) and follow the in-app setup guide.
+Download `RayNeoOrange-companion.apk` from [Releases](https://github.com/std-microblock/RayNeoOrange/releases/latest).

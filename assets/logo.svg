@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <!-- Minimalist tangerine & leaf (Orange) -->
+  <g stroke="#FF8A3D" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 40 55 A 24 21 0 0 1 88 55" />
+    <path d="M 64 34 C 64 25, 60 19, 54 16" />
+    <path d="M 64 28 C 71 18, 83 18, 87 25 C 80 31, 70 31, 64 28 Z" />
+  </g>
+
+  <!-- Minimalist waveguide smart glasses (RayNeo IO) -->
+  <g stroke="#3DDC84" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="16" y="66" width="38" height="28" rx="9" />
+    <rect x="74" y="66" width="38" height="28" rx="9" />
+    <path d="M 54 76 C 58 70, 70 70, 74 76" />
+  </g>
+  <circle cx="35" cy="80" r="3.5" fill="#3DDC84" />
+  <circle cx="93" cy="80" r="3.5" fill="#3DDC84" />
+</svg>
